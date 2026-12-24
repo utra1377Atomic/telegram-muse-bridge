@@ -1,0 +1,18 @@
+# telegram-muse-bridge keepalive timer (systemd user timer template).
+# Install with scripts/linux/install.sh.
+#
+# Runs telegram-muse-bridge-keepalive.service every 5 minutes so a
+# dead/wedged daemon is revived even while the agent runtime (and its
+# wake hook) is asleep. The keepalive never claims queue requests.
+
+[Unit]
+Description=Revive the Telegram Muse bridge daemon every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+Unit=telegram-muse-bridge-keepalive.service
+
+[Install]
+WantedBy=timers.target

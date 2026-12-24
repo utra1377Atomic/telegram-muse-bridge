@@ -1,0 +1,38 @@
+# telegram-muse-bridge daemon (systemd user service template).
+#
+# Install with scripts/linux/install.sh, which substitutes
+# __BRIDGE_DIR__ and __PYTHON__ and copies this to
+# ~/.config/systemd/user/. Do not copy it verbatim.
+#
+# This service owns the daemon lifecycle (Restart=always). The wake
+# hook and keepalive must therefore run with --daemon-managed so they
+# never spawn a second poller for the same bot token:
+#   hooks/queue_wake.py --daemon-managed     (agent hook, every ~5s)
+#   hooks/keepalive.py  --daemon-managed     (keepalive timer below)
+#
+# Token: TELEGRAM_BOT_TOKEN from the optional env file below
+# (chmod 600; never commit it) or bot_token in config.json.
+# Exactly one poller per bot token, across all machines/checkouts.
+
+[Unit]
+Description=Telegram Muse bridge daemon (file-queue bot poller)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__BRIDGE_DIR__
+ExecStart="__PYTHON__" -u "__BRIDGE_DIR__/daemon.py"
+Restart=always
+RestartSec=5
+Environment=BRIDGE_DIR=__BRIDGE_DIR__
+# Optional: TELEGRAM_BOT_TOKEN=... in this file (chmod 600).
+EnvironmentFile=-%h/.config/telegram-muse-bridge/env
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths="__BRIDGE_DIR__"
+
+[Install]
+WantedBy=default.target

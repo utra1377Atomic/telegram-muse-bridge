@@ -1,0 +1,29 @@
+# telegram-muse-bridge keepalive (systemd user service template).
+#
+# Install with scripts/linux/install.sh, which substitutes
+# __BRIDGE_DIR__ and __PYTHON__. Triggered every 5 minutes by
+# telegram-muse-bridge-keepalive.timer.
+#
+# Revive only, NEVER claims queue requests: claiming is the agent
+# runtime's 5-second wake hook (hooks/queue_wake.py). A keepalive that
+# claimed would steal the lease and discard the wake.
+# --daemon-managed: the daemon service owns the daemon, so a
+# heartbeat-stale daemon is killed here for systemd to restart
+# (Restart=always) instead of a second poller being spawned.
+
+[Unit]
+Description=Telegram Muse bridge keepalive (revive daemon only, never claims)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__BRIDGE_DIR__
+ExecStart="__PYTHON__" "__BRIDGE_DIR__/hooks/keepalive.py" --daemon-managed --bridge-dir "__BRIDGE_DIR__"
+Environment=BRIDGE_DIR=__BRIDGE_DIR__
+# Optional: TELEGRAM_BOT_TOKEN=... in this file (chmod 600).
+EnvironmentFile=-%h/.config/telegram-muse-bridge/env
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths="__BRIDGE_DIR__"

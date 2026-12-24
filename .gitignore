@@ -1,0 +1,48 @@
+# Secrets and local config (never commit a bot token)
+config.json
+config.json.bak
+*.bak
+.env
+.env.*
+!.env.example
+
+# Queue: plaintext requests/replies/claims/drafts/outbound/failed/media,
+# including raw updates when store_raw_updates is enabled and aggregated
+# album media. NOTE: if you set a custom "queue_dir" inside this repo,
+# add that folder here too — only the default queue/ is covered below.
+queue/
+*.claim
+cancelled.json
+drafts.json
+
+# Attachment outbox: files staged for sending (keep the folder, not contents).
+# If you point "attachment_root" at another folder inside this repo,
+# add that folder here too.
+outbox/*
+!outbox/.gitkeep
+
+# Runtime state, history and logs (including rotations and atomic-write temps)
+state.json
+thinking.json
+history.jsonl
+heartbeat
+daemon.pid
+.daemon.pid.tmp.*
+.daemon-spawn-attempt
+daemon.lock
+daemon.instance.lock
+daemon.log*
+keepalive.log*
+*.log
+.*.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+Desktop.ini

@@ -1,0 +1,52 @@
+{
+  "allowed_user_ids": [
+    123456789
+  ],
+  "allowed_chat_ids": [],
+  "bot_token": "PUT_YOUR_BOT_TOKEN_HERE_OR_USE_TELEGRAM_BOT_TOKEN_ENV",
+  "queue_dir": "./queue",
+  "attachment_root": "outbox",
+  "history_limit": 4,
+  "history_char_cap": 600,
+  "history_max_total_chars": 20000,
+  "history_retention_days": 30,
+  "media_retention_days": 7,
+  "failed_retention_days": 7,
+  "max_workers": 2,
+  "lease_seconds": 300,
+  "hook_interval_seconds": 5,
+  "album_debounce_ms": 1200,
+  "album_max_items": 10,
+  "edited_message_mode": "ignore",
+  "inline_mode": "echo",
+  "inline_answer_timeout_seconds": 8,
+  "streaming_enabled": true,
+  "draft_can_stop": true,
+  "store_raw_updates": false,
+  "thinking_text": "thinking...",
+  "rich_rtl": false,
+  "max_download_mb": 20,
+  "max_upload_mb": 50,
+  "bot_commands": [
+    {
+      "command": "start",
+      "description": "Start"
+    },
+    {
+      "command": "help",
+      "description": "Help"
+    },
+    {
+      "command": "status",
+      "description": "Bridge status"
+    },
+    {
+      "command": "cancel",
+      "description": "Cancel queue"
+    },
+    {
+      "command": "rich",
+      "description": "Render text as Rich"
+    }
+  ]
+}

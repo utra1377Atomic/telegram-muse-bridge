@@ -1,2 +1,188 @@
-# telegram-muse-bridge
-Telegram to Muse bridge: file-queue daemon, wake hook, Rich Messages, Windows and Linux support
+# Telegram Muse Bridge
+
+A file-queue bridge between a Telegram bot and a personal agent (Muse or
+any runtime that can wake a worker from a hook). A small Python daemon polls
+Telegram and writes each accepted message as a JSON file in a queue folder; a
+hook checks that folder every 5 seconds and wakes an agent worker **only**
+when work exists. Idle time therefore costs zero agent tokens: no AI API is
+called by the daemon, and `{"wake": false}` wakes nobody.
+
+Persian documentation: [README.fa.md](README.fa.md) ·
+Install: [INSTALL.md](INSTALL.md) ·
+Design: [ARCHITECTURE.md](ARCHITECTURE.md) ·
+Security: [SECURITY.md](SECURITY.md) ·
+Changes: [CHANGELOG.md](CHANGELOG.md)
+
+> **Status — read this first**
+>
+> - Real Windows and live Telegram end-to-end behaviour have **not** been
+>   tested in the development environment for this project. The Windows path
+>   (Task Scheduler keepalive, `msvcrt` instance lock) and the live bot flow
+>   must be verified on your own machine/account before you rely on them.
+> - **Exactly-once delivery is not guaranteed.** The design aims for
+>   at-least-once with per-part dedupe, but a crash or an expired claim lease
+>   can still produce a duplicate reply, and a Telegram-side failure can lose
+>   one. See [ARCHITECTURE.md](ARCHITECTURE.md#delivery-semantics).
+
+## How it works
+
+```text
+Telegram user ──message──▶ daemon ──▶ queue/requests/<id>.json
+hook (every 5s) ──claims──▶ {"wake": true, "request_ids": [...]} ──▶ agent worker
+agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegram user
+```
+
+- **Daemon + file queue.** `daemon.py` (Python 3.10+, standard library only)
+  long-polls `getUpdates`, applies the allowlist, downloads media, aggregates
+  albums, and delivers replies/outbound files from the queue.
+- **5-second wake hook.** The hook atomically claims pending requests and
+  prints one JSON object. On `{"wake": false}` no worker is woken; on
+  `{"wake": true, ...}` one worker is woken with the claimed request ids.
+- **Bounded concurrency.** At most `max_workers` (default **2**) requests are
+  claimed at once. Each claim is a lease of `lease_seconds` (default **300**)
+  measured from the claim file's mtime; the worker must touch its claim
+  immediately and at least every 60 seconds, or another worker may reclaim
+  the request (and duplicate the reply).
+- **Second keepalive layer.** The 5-second hook revives a dead/stale daemon;
+  an independent 5-minute keepalive (cron on Linux, Task Scheduler on
+  Windows, `--keepalive-only`) revives it even if the hook/runtime slept. The
+  keepalive never claims requests.
+- **One poller per token.** Never run the same bot token in two places:
+  Telegram answers `409 Conflict` and messages are lost or duplicated. Use a
+  separate bot per install.
+
+## Features
+
+- **Two-way allowlist.** Inbound: only `allowed_user_ids`, and only in their
+  private chat or an explicitly listed `allowed_chat_ids` chat (empty means
+  private chats only, never "any group"). Outbound: replies, proactive
+  messages and actions may only target allowlisted chats (allowed chats plus
+  allowed users' private chats); anything else is parked in `queue/failed/`.
+- **Commands:** `/start`, `/help`, `/status` (queue/claim/heartbeat summary),
+  `/cancel` (immediate stop; tombstones suppress late replies, topic-scoped
+  inside a forum topic), `/rich` (reformat the following text — or the replied
+  message — as a Rich message, chosen from the content itself).
+- **Album aggregation.** Photos/videos sent as an album (`media_group_id`) are
+  debounced (`album_debounce_ms`, default 1200 ms after the last item) and
+  delivered to the worker as **one** request with all items, capped at
+  `album_max_items` (default 10); overflow starts a further aggregated
+  request instead of being dropped.
+- **Official Rich messages (Bot API 10.5).** Replies with `"rich": true` are
+  sent with `sendRichMessage` (`rich_message` markdown/html/blocks,
+  `is_rtl` from `rich_rtl`). If Telegram rejects a Rich chunk, that chunk
+  falls back to plain text so the answer still arrives.
+- **Streaming drafts, private chats only.** With `streaming_enabled`, a worker
+  can stream progress via `sendRichMessageDraft`. Drafts are ephemeral
+  previews and are only ever sent to an allowlisted user's **private** chat —
+  never to groups. With `draft_can_stop` the draft carries `can_stop`, so
+  Telegram shows its native Stop button; a resulting
+  `stopped_message_generation` update tombstones the request and suppresses
+  any late draft/reply. The final answer is still sent as a normal
+  (Rich or plain) message.
+- **Inline queries.** `inline_mode: "echo"` (default) answers allowlisted
+  users immediately by echoing the query; strangers get an empty answer.
+  `inline_mode: "queue"` queues the query for a worker but waits at most
+  `inline_answer_timeout_seconds` (default 8) before answering with a
+  fallback, so the inline UI never hangs; a late worker answer is discarded,
+  not posted to the private chat. `"disabled"` answers empty.
+- **Edited messages.** `edited_message_mode: "ignore"` (default): edits never
+  retrigger work. `"queue"`: an edit is queued as a new, clearly marked
+  request — expect possible duplicate answers.
+- **Short history.** Each request carries recent history from the same
+  chat/thread: `history_limit` messages (default **4**), each capped at
+  `history_char_cap` characters (default **600**), with an overall
+  `history_max_total_chars` cap and `history_retention_days` pruning.
+- **Outbox confinement.** Outbound attachments must resolve (symlinks
+  included) to inside `attachment_root` (default `outbox/`). Bridge files —
+  config, logs, history, state, queue — are hard-denied even if
+  `attachment_root` is mispointed at the bridge folder.
+- **Retention.** Downloaded media, failed deliveries and history are pruned
+  after `media_retention_days` / `failed_retention_days` /
+  `history_retention_days` (defaults 7 / 7 / 30; `0` disables pruning for
+  that class — the disk then grows until you clean it).
+- **Raw updates off by default.** `store_raw_updates: false` stores only the
+  normalized request payload; enabling it keeps the raw Telegram update in
+  the queue file (more plaintext on disk — see [SECURITY.md](SECURITY.md)).
+
+## Quick start
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) and note your
+   numeric Telegram user id (a number, not your username).
+2. Copy `config.example.json` to `config.json`, set `allowed_user_ids` to
+   your id as a JSON number, and supply the token via the
+   `TELEGRAM_BOT_TOKEN` environment variable (preferred) or `bot_token`.
+3. Register the 5-second wake hook and the 5-minute keepalive for your
+   platform — full Linux/systemd and Windows/Task Scheduler steps are in
+   [INSTALL.md](INSTALL.md).
+4. Message the bot without opening the agent app; a request should appear in
+   `queue/requests/`, a worker should wake, and the reply should arrive in
+   Telegram. (This live flow is exactly the part not yet verified in the
+   development environment — see Status above.)
+
+## Configuration
+
+All keys live in `config.json` (see `config.example.json`); startup
+validation is strict and fails loudly on a placeholder token, a non-integer
+or empty allowlist, or out-of-range values.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `allowed_user_ids` | — (required) | Numeric Telegram user ids allowed to use the bot |
+| `allowed_chat_ids` | `[]` | Extra allowed group/forum chats; empty = private only |
+| `bot_token` | `""` | Prefer `TELEGRAM_BOT_TOKEN` env; placeholder is rejected |
+| `queue_dir` | `./queue` | Queue folder (requests/replies/claims/drafts/outbound/failed/media) |
+| `attachment_root` | `outbox` | Only root outbound attachments may come from |
+| `history_limit` / `history_char_cap` | `4` / `600` | History messages per request / chars per message |
+| `history_max_total_chars` | `20000` | Overall history size cap |
+| `history_retention_days` | `30` | Prune history older than this (`0` = keep) |
+| `media_retention_days` / `failed_retention_days` | `7` / `7` | Prune media / failed files (`0` = keep) |
+| `max_workers` | `2` | Max concurrently claimed requests |
+| `lease_seconds` | `300` | Claim lease from claim-file mtime |
+| `hook_interval_seconds` | `5` | Wake-hook poll interval |
+| `album_debounce_ms` / `album_max_items` | `1200` / `10` | Album aggregation wait / items per request |
+| `edited_message_mode` | `"ignore"` | `"ignore"` or `"queue"` |
+| `inline_mode` | `"echo"` | `"echo"`, `"queue"` or `"disabled"` |
+| `inline_answer_timeout_seconds` | `8` | Max wait for a queued inline answer |
+| `streaming_enabled` | `true` | Allow `sendRichMessageDraft` streaming (private only) |
+| `draft_can_stop` | `true` | Send `can_stop` so the user can stop generation |
+| `store_raw_updates` | `false` | Keep raw Telegram updates in queue files |
+| `thinking_text` | `"thinking..."` | Thinking-indicator text |
+| `rich_rtl` | `false` | `is_rtl` for Rich messages/drafts |
+| `max_download_mb` / `max_upload_mb` | `20` / `50` | Media size caps |
+| `bot_commands` | start/help/status/cancel/rich | Command menu (registration overwrites the whole menu) |
+
+## Worker reply format
+
+The woken worker touches `queue/claims/<id>.claim` first (and at least every
+60 s), reads `queue/requests/<id>.json`, then atomically writes
+`queue/replies/<id>.json` (temp file in the same folder + rename). If the
+request file no longer exists, it was cancelled — write nothing. Omit
+`chat_id` so the reply goes to the request's own chat.
+
+```json
+{
+  "text": "hello",
+  "rich": false,
+  "reply_to_message_id": 42,
+  "buttons": [[{"text": "OK", "callback_data": "ok"}]],
+  "attachments": [{"type": "photo", "file_path": "/path/to/bridge/outbox/img.jpg"}]
+}
+```
+
+Proactive messages are JSON files dropped in `queue/outbound/` with an
+allowlisted `chat_id` and `text` (attachments/actions follow the same rules).
+
+## Security in one paragraph
+
+The queue is plaintext on disk, the worker is an LLM reading untrusted
+Telegram content, and anyone who can write to the queue can message
+allowlisted chats and send files from `outbox/` — but cannot reach arbitrary
+chats or attach files outside `outbox/` (including the config/token). Keep
+the token in a secret store, run the worker with least privilege, and read
+[SECURITY.md](SECURITY.md) before installing.
+
+## Attribution & license
+
+Based on [bni016/telegram-muse-bridge](https://github.com/bni016/telegram-muse-bridge),
+used under the MIT License. This project is likewise MIT-licensed; see
+[LICENSE](LICENSE).

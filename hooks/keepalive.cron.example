@@ -1,0 +1,23 @@
+# Keepalive cron: revive the daemon every 5 minutes if it died.
+#
+# --keepalive-only is essential: this run must NEVER claim queue requests.
+# Claiming is the 5-second wake hook's job (see hook-definition.example.json);
+# a cron run that claimed a request would hold its 300s lease, discard the
+# wake, and delay (or, with no other hook, silently eat) the reply.
+#
+# Adjust the two /path/to/telegram-muse-bridge occurrences to your install.
+# Notes:
+#   * PATH is set explicitly: cron's default PATH is minimal and may lack
+#     python3/flock/setsid. Add your python's directory if it lives elsewhere.
+#   * Output is appended to keepalive.log (not discarded) so config/token/
+#     daemon-start failures are visible. Rotate/truncate that log yourself.
+#   * TELEGRAM_BOT_TOKEN: if the token is not in config.json, cron must
+#     provide it in the environment (e.g. from your secret store) or the
+#     revived daemon will fail validation and log why.
+#   * Paths with spaces: wrap the command, e.g.
+#       */5 * * * * bash -c 'BRIDGE_DIR="/path with spaces" exec "/path with spaces/hooks/queue-wake.sh" --keepalive-only' >>"/path with spaces/keepalive.log" 2>&1
+#   * Linux only, like queue-wake.sh itself.
+#   * This only revives the daemon. Answering messages still needs the
+#     5-second wake hook (or WAKE_CMD) running in your agent runtime.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+*/5 * * * * BRIDGE_DIR=/path/to/telegram-muse-bridge /path/to/telegram-muse-bridge/hooks/queue-wake.sh --keepalive-only >>/path/to/telegram-muse-bridge/keepalive.log 2>&1

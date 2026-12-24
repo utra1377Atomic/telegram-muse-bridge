@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Byte-compile daemon, hooks and tests
+        run: python -m compileall -q daemon.py hooks tests
+
+      - name: Hook entry points load on this platform
+        run: |
+          python hooks/queue_wake.py --help
+          python hooks/keepalive.py --help
+
+      - name: Offline tests (no network, no real token)
+        run: |
+          python tests/test_offline.py
+          python -m unittest discover -s tests
+
+      - name: Shell scripts parse (Linux)
+        if: runner.os == 'Linux'
+        run: bash -n hooks/queue-wake.sh scripts/linux/install.sh
+
+      - name: PowerShell scripts parse (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          foreach ($file in @(
+            "scripts/windows/install-task.ps1",
+            "scripts/windows/uninstall-task.ps1",
+            "scripts/windows/run-daemon.ps1")) {
+            [void][scriptblock]::Create((Get-Content -LiteralPath $file -Raw))
+            Write-Host "parsed $file"
+          }

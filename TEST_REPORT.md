@@ -7,7 +7,7 @@ calls to Telegram and no real bot token were used for the local suites.
 
 | Suite | Command | Result |
 |---|---|---|
-| Unit + integration (mock Telegram API) | `python3 -m unittest discover -s tests` | **272 tests, OK** (120 baseline + 44 input/recovery + 65 output/security + 43 supervisor/update/status) |
+| Unit + integration (mock Telegram API) | `python3 -m unittest discover -s tests` | **278 tests, OK** (120 baseline + 44 input/recovery + 65 output/security + 43 supervisor/update/status + 6 CI-failure regressions) |
 | Offline regression script | `python3 tests/test_offline.py` | **ALL PASS** (38 checks) |
 | Byte-compile | `python3 -m py_compile daemon.py hooks/queue_wake.py hooks/keepalive.py tests/test_bridge.py` | OK |
 | GitHub Actions CI (baseline) | [CI run #9, commit 67c5d6b](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51690913396) | **Success — all 4 jobs passed, 56 s** |
@@ -22,7 +22,7 @@ below). CI jobs in that run, all successful:
 - `test (windows-latest, Python 3.11)`
 - `test (windows-latest, Python 3.12)`
 
-Test categories at audit close (272 total, all mocked, no network, no
+Test categories at audit close (278 total, all mocked, no network, no
 real bot token):
 
 | File | Tests | Covers |
@@ -63,16 +63,17 @@ fake kernel32.
 
 ## Final CI
 
-**Not yet run.** The A–U audit fixes and this documentation were still in
-the local working tree when this report was written; no final push had
-happened, so there is no final CI link to report and none is claimed.
-
-- Final CI run: _<link to be filled in after push — pending>_
-- Final commit: _<to be filled in after push — pending>_
-- Expected matrix in the final tree's workflow: ubuntu/windows/macos ×
-  Python 3.11/3.12/3.13, SHA-pinned actions, shell/PowerShell parse,
-  hook entry points, `systemd-analyze verify` — expected, **not** a
-  result. Do not cite the baseline CI #9 above as final-tree evidence.
+- Final code CI run: [CI run #22, commit 41279a6](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51721809444)
+  — **Success, all 9 jobs passed** (ubuntu/windows/macos × Python
+  3.11/3.12/3.13), 6 m 42 s.
+- Final code commit: `41279a6719563498a9deaf0bfa5ee03121568cf0`
+  (web-upload commits; local equivalent `b14a1f8`).
+- The first final-tree CI (run #15) failed all 9 jobs and run #19
+  failed Windows 3.11/3.12; root causes (shell exec bit lost on web
+  upload, Windows sharing violations on replace/read, macOS zombie
+  reaping) were fixed with regression tests before run #22 went green.
+  A later docs-only commit updating this section does not change code.
+- Do not cite the baseline CI #9 above as final-tree evidence.
 
 ## NOT TESTED (explicit)
 
@@ -130,8 +131,8 @@ byte-compile of daemon/hooks/tests.
   logon behaviour, ACL hardening via icacls, Store-stub rejection,
   keepalive kill + task restart) — NOT TESTED on a real Windows
   10/11 machine; PowerShell scripts are parse-checked in CI only.
-- **macOS** — CI matrix includes `macos-latest` (3.11/3.12/3.13) but
-  no macOS run was executed from this environment; daemon identity
+- **macOS** — `macos-latest` CI jobs (3.11/3.12/3.13) passed in final
+  CI run #22; no real Mac desktop was tested and daemon identity
   verification there is weaker (no `/proc`).
 - **Live Telegram** for the new update paths (inline callback edit,
   game answer, join approve, business reply) — mocked only.

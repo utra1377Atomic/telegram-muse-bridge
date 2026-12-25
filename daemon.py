@@ -2359,7 +2359,11 @@ def _cleanup_history_locked():
             return 0
         cutoff = time.time() - int(CFG.get("history_retention_days", 30)) * 86400
         keep = []
-        history_text = (_history_read_bytes().decode("utf-8", errors="replace")\n                        if _history_storage_enabled()\n                        else _read_text_with_retry(HISTORY, errors="replace"))\n        for x in history_text.splitlines():
+        history_text = (
+            _history_read_bytes().decode("utf-8", errors="replace")
+            if _history_storage_enabled()
+            else _read_text_with_retry(HISTORY, errors="replace"))
+        for x in history_text.splitlines():
             try:
                 e = json.loads(x)
             except Exception:

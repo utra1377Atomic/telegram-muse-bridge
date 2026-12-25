@@ -1,5 +1,35 @@
 # Test Report
 
+## Current PR branch evidence — `feat/production-hardening-1.2.0`
+
+Head: `1794803d953c4f024c6960e9441e30ac42d3a7e8`
+PR #1 remains Draft and unmerged. No live Worker or bot was changed.
+
+Latest CI: [run 51834723773](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51834723773).
+- Gitleaks full-history job: **success**. Gitleaks v8.24.2 scanned
+  `--all`: **156 commits**, approximately **1.33 MB**, **0 findings**.
+  Only allowlisted redacted metadata is uploaded:
+  [redacted report artifact](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51834723773/artifacts/17867272056).
+- Cross-platform matrix: **7/9 jobs successful** at last check:
+  Ubuntu and Windows on Python 3.11/3.12/3.13, plus macOS Python 3.12.
+  Each completed matrix job ran **394 unittest cases** (one skip).
+  macOS Python 3.11 and 3.13 remain queued; therefore the full workflow
+  is **not green yet** and must not be reported as complete.
+- The Worker Node regression suite is invoked by the Python test wrapper.
+  It covers HMAC/timestamp/nonce, replay, allowlists, file/query/join
+  capabilities, update cursor placeholders, multipart streaming, rate
+  limits and AI/TG secret separation.
+- Durable Object state tests use a deterministic SQLite API stub. They
+  do not replace a real Cloudflare Workers runtime/deployment test.
+
+Not verified: live Telegram Test Bot E2E, deployed Worker/daemon parity,
+actual Durable Object runtime behavior, Windows 10 desktop/Task
+Scheduler acceptance, queue/history/media encryption at rest, crash
+injection at Telegram send/receipt boundaries, and end-to-end Muse
+prompt-injection abuse testing.
+
+---
+
 ## Current production-hardening branch evidence
 
 Branch: `feat/production-hardening-1.2.0`

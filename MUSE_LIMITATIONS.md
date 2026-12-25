@@ -27,17 +27,27 @@ Explicit limitations of the Muse deployment on branch
   recovery.
 - **CPU/RAM quota**: no definite quota established; long/heavy worker
   tasks may hit unknown limits.
-- **CI for this branch**: not yet run. Previous CI #22/#23 (all 9 jobs
-  green, commits `41279a6`/`456186a`) cover the pre-branch tree only.
+- **CI for this branch**: final [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115), head
+  `aab82e7`, **all 9 jobs green**. (History: run #29 failed the 3
+  Windows jobs on the WSL `bash` stub; CI #22/#23 cover the pre-branch
+  tree and main CI #24 passed all 9 jobs.)
 
 ## Accepted design limitations
 
-- **Token in `config.json`** (0600, folder 0700): hooks run without
-  secrets and there is no verified official secret injection into a
-  long-lived daemon (`BLOCKED`). A same-user worker can read the token;
-  prompt rules, attachment denylist and outgoing scrubbing reduce but do
-  not eliminate exfiltration risk. Use a dedicated bot. See
-  [MUSE_SECURITY.md](MUSE_SECURITY.md).
+- **⚠️ Token in `config.json` — read this first** (0600, folder 0700):
+  hooks run without secrets and there is no verified official secret
+  injection into a long-lived daemon (`BLOCKED`). The worker and the
+  daemon run as the **same OS user**, so the worker **can read the
+  token file**; the prompt instruction not to reveal it is **not a
+  hard security boundary**, especially against prompt injection.
+  Prompt rules, attachment denylist and outgoing scrubbing reduce but
+  do not eliminate exfiltration risk. Therefore: use only a dedicated
+  separate bot; **never put `@utra_muse_bot`'s token in this
+  environment**; never send sensitive information through this bot;
+  keep the outbox free of confidential files; never paste the token
+  into any chat — enter it yourself directly in `config.json` inside
+  the Secure VM. This is an honestly documented limitation, not full
+  security. See [MUSE_SECURITY.md](MUSE_SECURITY.md).
 - **Secure ≠ Confidential, not E2EE**: the conversation may be
   logged/reviewed by Meta. Message content processed by the worker is
   subject to that.

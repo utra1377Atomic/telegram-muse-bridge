@@ -70,10 +70,21 @@ Consequences:
   paths. They do not stop a worker that deliberately reads the file and
   encodes the token into a reply in a form the scrubber does not
   recognise.
-- Therefore: use a **dedicated bot** for this install whose compromise
-  you can afford, keep the allowlist to yourself, and revoke the token
-  with @BotFather immediately if you suspect leakage. Never put a
-  production bot's token (e.g. `@utra_muse_bot`'s) in this VM.
+- Therefore, non-negotiable operating rules:
+  - Use only a **dedicated, separate bot** for this install whose
+    compromise you can afford; keep the allowlist to yourself.
+  - **Never put `@utra_muse_bot`'s (or any production bot's) token in
+    this environment.**
+  - **Never send sensitive information through this bot**, and keep
+    the outbox free of confidential files.
+  - **Never paste the token into any chat** (including a Muse
+    chat): enter it yourself, directly in `config.json` inside the
+    Secure VM.
+  - The prompt rule "do not reveal the token" is **not a hard
+    security boundary**, especially against prompt injection; do not
+    mistake this documented limitation for full security.
+  - Revoke the token with @BotFather immediately if you suspect
+    leakage.
 
 ## Prompt injection
 

@@ -95,11 +95,18 @@ log (`VERIFIED_OFFICIAL`). Therefore, in this deployment the bot token
 lives in `config.json` (`bot_token`), mode `0600`, inside the bridge
 folder at `0700`.
 
-This is an **explicitly accepted limitation**, not a vault: any process
-running as the same user — including a woken worker — can read that file.
-The worker prompt forbids revealing it and attachments of bridge files are
-hard-denied, but those are policy/code barriers, not an OS boundary. See
-[MUSE_SECURITY.md](MUSE_SECURITY.md) before proceeding.
+This is an **explicitly accepted limitation**, not a vault: the worker
+and the daemon run as the **same OS user**, so any same-user process —
+including a woken worker — **can read that token file**. The worker
+prompt forbids revealing it and attachments of bridge files are
+hard-denied, but those are policy/code barriers, **not a hard security
+boundary**, especially against prompt injection. Therefore: use only a
+dedicated separate bot; **never put `@utra_muse_bot`'s token in this
+environment**; never send sensitive information through this bot; keep
+the outbox free of confidential files; and never paste the token into
+any chat — enter it yourself directly in `config.json` inside the
+Secure VM. Do not mistake this documented limitation for full
+security. See [MUSE_SECURITY.md](MUSE_SECURITY.md) before proceeding.
 
 Edit `config.json` yourself (do not paste the token into a chat):
 

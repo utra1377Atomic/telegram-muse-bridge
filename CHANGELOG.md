@@ -13,8 +13,10 @@ All notable changes to this project are documented here. The format follows
 
 Muse Secure VM deployment. Tests on this branch: **294** unittest
 (120 + 49 + 65 + 44 + 16 new `tests/test_muse_runtime.py`) + 38 offline
-checks. CI for this branch has **not run yet**; CI #22/#23 (all 9 jobs
-green) cover the pre-branch tree only. Runtime probe in a Secure VM
+checks. Final branch [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115) (head `aab82e7`) passed
+all 9 jobs (history: run #29 failed the 3 Windows jobs on the WSL
+`bash` stub; CI #22/#23 cover the pre-branch tree, main CI #24 passed
+all 9 jobs). Runtime probe in a Secure VM
 (2026-12-25): harmless test hook registered disabled, dry run OK with
 workspace visible, adapter dry run `silent` with `pending=1` and no claim
 created (temporary queue, fake token; hook and test data removed),

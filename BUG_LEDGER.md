@@ -89,5 +89,6 @@ same-user worker can read it — accepted limitation,
 - Tests: **294** on branch `feat/muse-secure-vm-runtime` (120 baseline +
   49 input/recovery + 65 output/security + 44 supervisor/update/status +
   16 Muse runtime, MUSE-REG-001…008) and `test_offline.py` **ALL PASS**
-  (38 checks), all with a mocked Telegram API. Branch CI not yet run;
-  CI #22/#23 green are pre-branch evidence.
+  (38 checks), all with a mocked Telegram API. Final branch [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115)
+  (head `aab82e7`) passed all 9 jobs; CI #22/#23 green are pre-branch
+  evidence and main CI #24 passed all 9 jobs.

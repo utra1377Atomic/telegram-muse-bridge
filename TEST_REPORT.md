@@ -5,12 +5,14 @@ calls to Telegram and no real bot token were used for the local suites.
 
 > **Branch `feat/muse-secure-vm-runtime`:** unittest total is now **294**
 > (278 below + 16 new `tests/test_muse_runtime.py`), offline still 38
-> checks. Branch CI run #29 passed all 6 Ubuntu/macOS jobs but failed
-> all 3 Windows jobs: the 5 shell-execution tests in
+> checks. Branch CI history: run #29 passed all 6 Ubuntu/macOS jobs but
+> failed all 3 Windows jobs: the 5 shell-execution tests in
 > `test_muse_runtime.py` invoked `bash`, which on Windows is the WSL
 > stub. Those scripts are Linux/Muse Secure VM only, so the 5 tests
 > now skip explicitly on Windows (static contract checks still run
-> there); the fix awaits a green branch CI re-run. On Windows,
+> there). Final branch [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115) (workflow run id
+> 51766640115, branch head `aab82e7`) **succeeded — all 9 jobs green**.
+> On Windows,
 > **13 of 294 tests skip** (8 pre-existing platform skips + these 5),
 > so 281 execute. Main CI #24 passed all 9 jobs. Secure VM
 > runtime-probe evidence and the four-level matrix are in
@@ -195,6 +197,7 @@ hook (only dry-run `silent` observed); live Telegram end-to-end
 PC-off operation in practice; logout; VM sleep/stop; 24/7 guarantee;
 definite CPU/RAM quota; official secret injection into the daemon
 (BLOCKED — token in `config.json` 0600/0700 is the accepted limitation);
-real VM restart recovery. Branch CI has not run; CI #22/#23 above are
-pre-branch evidence only. Full matrix:
+real VM restart recovery. Final branch [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115)
+(head `aab82e7`) passed all 9 jobs; CI #22/#23 above are pre-branch
+evidence and main CI #24 passed all 9 jobs. Full matrix:
 [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md).

@@ -45,9 +45,9 @@ Muse Secure VM: [MUSE_SETUP.md](MUSE_SETUP.md) ·
 >   **not yet verified**; only hook registration (disabled), dry-run
 >   (`silent`, no claim), workspace visibility, Telegram egress and
 >   detached-process survival were observed in a Secure VM on 2026-12-25.
->   Test count on this branch: **294** unittest + 38 offline checks; CI for
->   this branch has not run yet (CI #22/#23 green covers the pre-branch
->   tree). Start with [MUSE_SETUP.md](MUSE_SETUP.md) and
+> >   Test count on this branch: **294** unittest + 38 offline checks;
+>   final branch [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115) (head `aab82e7`) passed all
+>   9 jobs. Start with [MUSE_SETUP.md](MUSE_SETUP.md) and
 >   [MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md), and first-test only with a
 >   dedicated bot, never a production token.
 > - Deferred by design: no DPAPI token storage on Windows (env var/config
@@ -196,7 +196,8 @@ and honest NOT TESTED list: [MUSE_SETUP.md](MUSE_SETUP.md),
 [MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md),
 [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md),
 [MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md). Tests on this branch: 294
-unittest + 38 offline checks; branch CI not yet run.
+unittest + 38 offline checks; final branch [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115)
+passed all 9 jobs.
 
 ## Configuration
 

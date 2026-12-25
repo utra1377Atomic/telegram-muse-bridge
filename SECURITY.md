@@ -141,8 +141,7 @@ constrain a direct caller of that Worker endpoint.
 The PR branch proposes a stricter protocol: Authorization header,
 timestamp/HMAC/nonce, explicit method allowlist, Worker-side user/chat
 allowlists, filtered `getUpdates`, and file-ID/path capabilities. The
-nonce cache uses Cloudflare KV and is best-effort because KV is not a
-linearizable store. These are not protections of the live Worker until
+nonce replay checks, per-minute/daily counters, update cursor and capability records use a SQLite-backed Durable Object with synchronous transactions. This provides atomic single-object state; it remains subject to Cloudflare Free plan request/storage quotas. These are not protections of the live Worker until
 the revised Worker is reviewed, configured and deployed by the operator.
 Do not deploy automatically from CI.
 

@@ -1363,10 +1363,23 @@ class ClaimHookTests(unittest.TestCase):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env=self.env) for _ in range(4)]
         payloads = []
-        for p in procs:
-            out, _err = p.communicate(timeout=30)
-            self.assertEqual(p.returncode, 0)
-            payloads.append(json.loads(out.strip()))
+        try:
+            # Keep all four contenders alive concurrently. Windows runners
+            # can be slow to start Python processes under load; the lock
+            # wait is bounded in production, but this test allows enough
+            # time for every contender to observe the same queue state.
+            for p in procs:
+                out, err = p.communicate(timeout=60)
+                self.assertEqual(
+                    p.returncode, 0,
+                    f"claim worker exited {p.returncode}; stdout={out!r}; "
+                    f"stderr={err!r}")
+                payloads.append(json.loads(out.strip()))
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.communicate(timeout=10)
         winners = [p for p in payloads if p.get("wake")]
         self.assertEqual(len(winners), 1, payloads)   # exactly one claimer
         self.assertEqual(winners[0]["request_ids"], [rid])

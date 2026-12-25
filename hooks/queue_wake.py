@@ -867,8 +867,8 @@ def _claim_once(info, max_workers, lease):
     now = time.time()
     claimed_ids = []
     lock = FileLock(queue / "claims.lock")
-    if not lock.acquire(blocking=True, timeout=10.0):
-        raise BridgeError("could not acquire claims.lock; nothing claimed")
+    if not lock.acquire(blocking=True, timeout=30.0):
+        raise BridgeError("could not acquire claims.lock within 30s; nothing claimed")
     try:
         active = 0
         held = set()

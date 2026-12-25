@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import delivery_intent
@@ -125,6 +126,73 @@ class DeliveryIntentTests(unittest.TestCase):
                                               lambda: sent.append("duplicate") or {"ok": True})
         self.assertTrue(result["ok"])
         self.assertEqual(sent, ["first", "second"])
+
+    def test_draft_prepared_intent_resumes_after_restart_with_stable_key(self):
+        sent = []
+
+        @delivery_intent.decorate("draft")
+        def deliver(path):
+            return delivery_intent.call(
+                "sendMessage", {"chat_id": 5, "text": "draft"}, None,
+                lambda: sent.append("sent") or {"ok": True})
+
+        draft = Path("drafts") / "draft-456.json"
+        def crash(point):
+            if point == "after_prepared":
+                raise SimulatedCrash()
+        delivery_intent.set_crash_hook(crash)
+        with self.assertRaises(SimulatedCrash):
+            deliver(draft)
+        delivery_intent.set_crash_hook(None)
+        delivery_intent.configure(self.journal)
+        self.assertTrue(deliver(draft)["ok"])
+        self.assertEqual(sent, ["sent"])
+
+    def test_compaction_keeps_latest_confirmed_and_ambiguous_tombstones(self):
+        sent = []
+        with delivery_intent.scope("reply:confirmed"):
+            delivery_intent.call("sendMessage", {"text": "ok"}, None,
+                                 lambda: sent.append("confirmed") or {"ok": True})
+        def crash(point):
+            if point == "after_sender_before_confirm":
+                raise SimulatedCrash()
+        delivery_intent.set_crash_hook(crash)
+        with self.assertRaises(SimulatedCrash):
+            with delivery_intent.scope("outbound:ambiguous"):
+                delivery_intent.call("sendDocument", {"chat_id": 2},
+                                     (b"payload", "multipart"),
+                                     lambda: sent.append("accepted") or {"ok": True})
+        delivery_intent.set_crash_hook(None)
+        before = self.journal.read_text(encoding="utf-8").count("\\n")
+        kept = delivery_intent.compact()
+        after = self.journal.read_text(encoding="utf-8").count("\\n")
+        self.assertEqual(kept, 2)
+        self.assertEqual(after, 2)
+        self.assertLess(after, before)
+        delivery_intent.configure(self.journal)
+        with delivery_intent.scope("reply:confirmed"):
+            confirmed = delivery_intent.call(
+                "sendMessage", {"text": "ok"}, None,
+                lambda: sent.append("duplicate-confirmed") or {"ok": True})
+        with delivery_intent.scope("outbound:ambiguous"):
+            ambiguous = delivery_intent.call(
+                "sendDocument", {"chat_id": 2}, (b"payload", "multipart"),
+                lambda: sent.append("duplicate-ambiguous") or {"ok": True})
+        self.assertTrue(confirmed["ok"])
+        self.assertTrue(ambiguous["ambiguous"])
+        self.assertEqual(sent, ["confirmed", "accepted"])
+
+    def test_compaction_replace_failure_preserves_original_journal(self):
+        with delivery_intent.scope("reply:stable"):
+            delivery_intent.call("sendMessage", {"text": "x"}, None,
+                                 lambda: {"ok": True})
+        original = self.journal.read_bytes()
+        with mock.patch.object(delivery_intent.os, "replace",
+                               side_effect=OSError("simulated power loss")):
+            with self.assertRaises(OSError):
+                delivery_intent.compact()
+        self.assertEqual(self.journal.read_bytes(), original)
+        self.assertEqual(list(self.journal.parent.glob(".delivery-intents.*.tmp")), [])
 
     def test_draft_scope_identity_is_stable_for_same_queue_file(self):
         @delivery_intent.decorate("draft")

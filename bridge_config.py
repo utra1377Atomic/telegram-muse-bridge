@@ -51,6 +51,7 @@ DEFAULTS = {
     "delivery_transient_max_seconds": 86400,
     "allow_hardlinked_attachments": False,
     "storage_encryption_enabled": False,
+    "delivery_intent_retention_days": 90,
     "game_url": "",
     # Fast path: OFF by default; enabling needs provider+model (+
     # base_url for cloudflare/custom) and FAST_PATH_API_KEY in env.

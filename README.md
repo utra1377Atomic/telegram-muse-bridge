@@ -234,7 +234,8 @@ or empty allowlist, or out-of-range values.
 | `store_raw_updates` | `false` | Keep raw Telegram updates in queue files |
 | `delivery_transient_max_attempts` / `delivery_transient_max_seconds` | `60` / `86400` | Retry budget for transient (5xx / pre-send network) delivery failures |
 | `allow_hardlinked_attachments` | `false` | Permit hardlinked files in the outbox (bridge-file hardlinks always refused) |
-| `thinking_text` | `"thinking..."` | Thinking-indicator text |
+| `thinking_indicator` | `"typing"` | `"typing"` (Telegram chat action, renewed while work is pending), `"message"` (legacy thinking message), or `"off"` |
+| `thinking_text` | `"thinking..."` | Text used only when `thinking_indicator: "message"` |
 | `rich_rtl` | `false` | `is_rtl` for Rich messages/drafts |
 | `max_download_mb` / `max_upload_mb` | `20` / `50` | Media size caps |
 | `game_url` | `""` | https URL answering game callbacks (`answerCallbackQuery` url); empty = games answered "not configured" |

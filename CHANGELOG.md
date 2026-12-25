@@ -15,6 +15,19 @@ All notable changes to this project are documented here. The format follows
 > mocked suites and the CI evidence named in
 > [TEST_REPORT.md](TEST_REPORT.md) — not live verification.
 
+### Typing indicator reliability
+
+- Telegram `sendChatAction(typing)` responses are now checked; API rejections
+  and request failures are visible in sanitized daemon logs rather than
+  silently ignored.
+- The renewal loop advances its last-success timestamp only after Telegram
+  confirms success, honors `retry_after`, uses bounded backoff, and recovers
+  from transient loop errors.
+- The renewal thread is checked for liveness on each new request and can be
+  restarted if it has stopped.
+- Added regression tests for API rejection, rate-limit backoff, renew timing,
+  reply-queued shutdown and renewal-loop survival.
+
 ### Fast Path implementation (integrated into 1.2.0-rc.1)
 
 Opt-in zero-cost fast path (default OFF; old configs unchanged and

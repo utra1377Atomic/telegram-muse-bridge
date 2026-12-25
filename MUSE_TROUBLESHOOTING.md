@@ -1,5 +1,31 @@
 # Muse Secure VM troubleshooting
 
+## Telegram does not show “typing…”
+
+The default is `thinking_indicator: "typing"`. This sends Telegram's
+`sendChatAction` API action after a 1.2-second grace period, then renews it
+approximately every 4 seconds while the request is still pending. Telegram
+does not provide a persistent typing state or a cancel method, so the bridge
+stops renewing as soon as a reply file is queued.
+
+Check these points in order:
+
+1. In `config.json`, confirm `thinking_indicator` is absent or exactly
+   `"typing"`. `"message"` selects the legacy “thinking...” message;
+   `"off"` disables both indicators.
+2. Restart the daemon after changing config.
+3. Check `daemon.log` for `typing action failed`. A 400/403 response usually
+   means Telegram rejected the chat/action context; 429 includes Telegram's
+   retry delay. A network error should also be visible now.
+4. Confirm the daemon process remains alive while Muse works. The hook wakes
+   the worker; it is the long-running daemon that sends and renews typing.
+5. Check the current release commit and test with a dedicated Test Bot. Do
+   not use the production bot to diagnose this.
+
+Typing is best-effort: if Telegram rejects the action or its API is
+unreachable, the reply itself continues and is not blocked by the indicator.
+
+
 Symptom → likely cause → how to diagnose → fix, for the Muse deployment
 (hook owns the daemon; see [MUSE_SETUP.md](MUSE_SETUP.md)). Generic
 bridge failures (corrupt state, dead letters, ambiguous delivery) are in

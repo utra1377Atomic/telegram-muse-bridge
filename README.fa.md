@@ -128,7 +128,8 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 | `store_raw_updates` | `false` | نگه داشتن آپدیت خام تلگرام در فایل صف |
 | `delivery_transient_max_attempts` / `delivery_transient_max_seconds` | `60` / `86400` | بودجهٔ retry خطاهای گذرای تحویل (5xx / شبکهٔ پیش از ارسال) |
 | `allow_hardlinked_attachments` | `false` | اجازهٔ فایل hardlink در outbox (hardlink به فایل‌های بریج همیشه رد است) |
-| `thinking_text` | `"thinking..."` | متن نشانگر فکر کردن |
+| `thinking_indicator` | `"typing"` | `"typing"` (وضعیت نوشتن تلگرام و تمدید حین پردازش)، `"message"` (پیام قدیمی thinking)، یا `"off"` |
+| `thinking_text` | `"thinking..."` | فقط وقتی `thinking_indicator: "message"` باشد |
 | `rich_rtl` | `false` | مقدار `is_rtl` پیام و draft ریچ |
 | `max_download_mb` / `max_upload_mb` | `20` / `50` | سقف اندازه مدیا |
 | `game_url` | `""` | آدرس https پاسخ به callback بازی؛ خالی یعنی بازی با «پیکربندی نشده» جواب داده می‌شود |

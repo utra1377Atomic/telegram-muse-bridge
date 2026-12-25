@@ -24,6 +24,7 @@
   "draft_can_stop": true,
   "store_raw_updates": false,
   "thinking_text": "thinking...",
+  "thinking_indicator": "typing",
   "rich_rtl": false,
   "max_download_mb": 20,
   "max_upload_mb": 50,

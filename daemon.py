@@ -2174,54 +2174,38 @@ def clear_thinking(rid):
 _HISTORY_MAX_LINES = 5000
 
 
-def _history_tail_lines(n, chat_id, thread):
-    """Read only the END of history.jsonl: start with a 64KiB window
-    and double it until *n* matching (chat, thread) entries are in
-    view or the whole file has been read. The common case (recent
-    conversation) never parses the full file. Caller holds
-    _history_lock. Returns raw lines oldest-first."""
-    try:
-        size = HISTORY.stat().st_size
-    except OSError:
-        return []
-    window = 65536
-    while True:
-        start = max(0, size - window)
-        # Bounded sharing-violation retry (Windows): history.jsonl is
-        # atomically replaced by cleanup/rotation, and a read landing
-        # in that instant must not raise into the request path. A
-        # permission error that survives the retry still raises.
-        for delay in _REPLACE_RETRY_DELAYS:
-            try:
-                with open(HISTORY, "rb") as f:
-                    f.seek(start)
-                    raw = f.read()
-                break
-            except PermissionError:
-                time.sleep(delay)
-        else:
-            with open(HISTORY, "rb") as f:
-                f.seek(start)
-                raw = f.read()
-        text = raw.decode("utf-8", errors="replace")
-        lines = text.splitlines()
-        if start > 0 and lines:
-            lines = lines[1:]  # first line may be cut in half
-        if start == 0:
-            return lines
-        matches = 0
-        for x in lines:
-            try:
-                e = json.loads(x)
-            except Exception:
-                continue
-            if isinstance(e, dict) and e.get("chat_id") == chat_id \
-                    and e.get("thread") == thread:
-                matches += 1
-        if matches >= n:
-            return lines
-        window *= 4
+def _history_storage_enabled():
+    return bool(CFG.get("storage_encryption_enabled", False))
 
+
+def _history_read_bytes():
+    """Read authenticated history or migrate legacy plaintext atomically."""
+    try:
+        raw = _read_bytes_with_retry(HISTORY)
+    except FileNotFoundError:
+        return b""
+    if not _history_storage_enabled():
+        return raw
+    plain = storage_crypto.open_sealed(raw, _storage_key(), "history-jsonl")
+    if plain is None:
+        raw.decode("utf-8")  # reject malformed legacy bytes before replacement
+        _history_write_bytes(raw)
+        return raw
+    return plain
+
+
+def _history_write_bytes(plain):
+    payload = (storage_crypto.seal(plain, _storage_key(), "history-jsonl")
+               if _history_storage_enabled() else plain)
+    storage_crypto.atomic_replace_bytes(HISTORY, payload, mode=0o600)
+
+
+def _history_tail_lines(n, chat_id, thread):
+    """History is capped at 1MiB plaintext; decrypt the complete blob."""
+    try:
+        return _history_read_bytes().decode("utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
 
 def history_tail(n=None, chat_id=None, thread=None):
     """Exact chat AND thread matching: thread=None returns only
@@ -2252,27 +2236,9 @@ def history_tail(n=None, chat_id=None, thread=None):
 
 
 def _rewrite_history(lines):
-    """Replace history.jsonl with *lines* via tmp+fsync+replace in the
-    same directory (never O_TRUNC in place: a crash mid-rotation must
-    not destroy the whole history). Caller holds _history_lock."""
-    tmp = None
-    try:
-        candidate = HISTORY.with_name(f".history.{uuid.uuid4().hex[:8]}.tmp")
-        fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        tmp = candidate
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + ("\n" if lines else ""))
-            f.flush(); os.fsync(f.fileno())
-        _replace_with_retry(tmp, HISTORY)
-        tmp = None
-        try:
-            _fsync_dir(HISTORY.parent)
-        except Exception:
-            pass
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
-
+    """Atomically replace history; encrypted mode seals before rename."""
+    payload = "\n".join(lines) + ("\n" if lines else "")
+    _history_write_bytes(payload.encode("utf-8"))
 
 def history_add(role, text, chat_id=None, thread=None):
     try:
@@ -2297,15 +2263,14 @@ def _history_add_locked(role, text, chat_id=None, thread=None):
                            "text": scrub(text or "")[:cap],
                            "chat_id": chat_id, "thread": thread},
                           ensure_ascii=False) + "\n"
-        fd = os.open(HISTORY, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(line)
-        os.chmod(HISTORY, 0o600)
-        # Cap/rotate: keep the newest lines once the file grows large.
-        if HISTORY.stat().st_size > 1024 * 1024:
-            lines = _read_text_with_retry(HISTORY, errors="replace").splitlines()
+        # Authenticated encryption cannot safely append in place.
+        combined = _history_read_bytes() + line.encode("utf-8")
+        if len(combined) > 1024 * 1024:
+            lines = combined.decode("utf-8", errors="replace").splitlines()
             if len(lines) > _HISTORY_MAX_LINES:
-                _rewrite_history(lines[-(_HISTORY_MAX_LINES // 2):])
+                combined = ("\n".join(
+                    lines[-(_HISTORY_MAX_LINES // 2):]) + "\n").encode("utf-8")
+        _history_write_bytes(combined)
     except Exception:
         raise
 
@@ -2322,7 +2287,7 @@ def _cleanup_history_locked():
             return 0
         cutoff = time.time() - int(CFG.get("history_retention_days", 30)) * 86400
         keep = []
-        for x in _read_text_with_retry(HISTORY, errors="replace").splitlines():
+        for x in _history_read_bytes().decode("utf-8", errors="replace").splitlines():
             try:
                 e = json.loads(x)
             except Exception:

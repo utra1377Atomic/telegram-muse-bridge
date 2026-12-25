@@ -40,8 +40,14 @@ def prepare(source, queue_root, key, request_id, index):
     source = Path(source).resolve(strict=True)
     if not source.is_file():
         raise OutboxDescriptorError("Outbox source is not a regular file")
-    root = _private_dir(Path(queue_root) / "outbox-owned")
-    item_dir = _private_dir(root / str(request_id))
+    root_path = Path(queue_root) / "outbox-owned"
+    if root_path.is_symlink():
+        raise OutboxDescriptorError("Outbox storage root must not be a symlink")
+    root = _private_dir(root_path)
+    item_path = root / str(request_id)
+    if item_path.is_symlink():
+        raise OutboxDescriptorError("Outbox request directory must not be a symlink")
+    item_dir = _private_dir(item_path)
     destination = item_dir / (str(int(index)) + ".enc")
     # Open the exact source object without following a last-component
     # symlink. Encrypt bytes read from that descriptor, then atomically
@@ -82,8 +88,14 @@ def prepare_bytes(payload, source_name, queue_root, key, request_id, index):
     if not isinstance(payload, (bytes, bytearray, memoryview)):
         raise OutboxDescriptorError("Outbox payload must be bytes")
     payload = bytes(payload)
-    root = _private_dir(Path(queue_root) / "outbox-owned")
-    item_dir = _private_dir(root / str(request_id))
+    root_path = Path(queue_root) / "outbox-owned"
+    if root_path.is_symlink():
+        raise OutboxDescriptorError("Outbox storage root must not be a symlink")
+    root = _private_dir(root_path)
+    item_path = root / str(request_id)
+    if item_path.is_symlink():
+        raise OutboxDescriptorError("Outbox request directory must not be a symlink")
+    item_dir = _private_dir(item_path)
     destination = item_dir / (str(int(index)) + ".enc")
     ciphertext = storage_crypto.seal(payload, key, STORAGE_KIND)
     storage_crypto.atomic_replace_bytes(destination, ciphertext, mode=0o600)
@@ -115,8 +127,14 @@ def validate_descriptor(descriptor, queue_root):
             or descriptor.get("state") != "READY"
             or descriptor.get("source_delete_authorized") is not False):
         raise OutboxDescriptorError("Unsupported or unsafe Outbox descriptor")
-    root = (Path(queue_root) / "outbox-owned").resolve()
-    candidate = (Path(queue_root) / str(descriptor.get("encrypted_path", ""))).resolve()
+    root_path = Path(queue_root) / "outbox-owned"
+    if root_path.is_symlink():
+        raise OutboxDescriptorError("Outbox storage root is a symlink")
+    root = root_path.resolve()
+    raw_candidate = Path(queue_root) / str(descriptor.get("encrypted_path", ""))
+    if raw_candidate.is_symlink() or raw_candidate.parent.is_symlink():
+        raise OutboxDescriptorError("Encrypted Outbox path contains a symlink")
+    candidate = raw_candidate.resolve()
     try:
         candidate.relative_to(root)
     except Exception as exc:

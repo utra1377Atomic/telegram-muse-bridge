@@ -76,7 +76,7 @@ def prepare(source, queue_root, key, request_id, index):
         "source_path": str(source),
         "source_delete_authorized": False,
         "name": source.name,
-        "size": source.stat().st_size,
+        "size": st.st_size,
     }
 
 

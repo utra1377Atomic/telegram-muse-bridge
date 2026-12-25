@@ -22,40 +22,18 @@ Muse Secure VM: [MUSE_SETUP.md](MUSE_SETUP.md) ·
 [MUSE_RECOVERY.md](MUSE_RECOVERY.md) ·
 [MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md) ·
 [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md) ·
-[MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md)
+[MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md) · [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) · [RELEASE_NOTES.md](RELEASE_NOTES.md)
 
 > **Status — read this first**
 >
-> - Real Windows and live Telegram end-to-end behaviour have **not** been
->   tested in the development environment for this project. The Windows path
->   (Task Scheduler keepalive, `msvcrt` instance lock) and the live bot flow
->   must be verified on your own machine/account before you rely on them.
-> - **Neither exactly-once nor at-least-once delivery is guaranteed.**
->   Identifiable transient failures get durable retries and duplicate
->   suppression is best-effort, but ambiguous outcomes are parked for
->   operator review instead of being resent automatically. A reply can
->   therefore be lost or duplicated. See
->   [ARCHITECTURE.md](ARCHITECTURE.md#delivery-semantics).
-> - **Muse Secure VM deployment** (branch `feat/muse-secure-vm-runtime`):
->   the 5-second Muse hook owns the daemon (no keepalive/cron), claims one
->   request per wake (`MAX_WORKERS=1`, lease 900 s), and the token lives in
->   `config.json` (0600) because hooks run without secrets — an accepted
->   limitation, since a same-user worker can read it. A real worker wake,
->   live Telegram end-to-end, PC-off operation and VM-restart recovery are
->   **not yet verified**; only hook registration (disabled), dry-run
->   (`silent`, no claim), workspace visibility, Telegram egress and
->   detached-process survival were observed in a Secure VM on 2026-12-25.
-> >   Test count on this branch: **305** unittest + 38 offline checks;
->   final branch [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115) (head `aab82e7`) passed all
->   9 jobs. Start with [MUSE_SETUP.md](MUSE_SETUP.md) and
->   [MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md), and first-test only with a
->   dedicated bot, never a production token.
-> - Deferred by design: no DPAPI token storage on Windows (env var/config
->   are plaintext — see [SECURITY.md](SECURITY.md)), no queue TTL (media is
->   deleted on delivery/cancel and undated entries expire instead),
->   sequential delivery (a long upload delays later replies), and Widget
->   queries are deliberately unsupported.
-
+> - **Current candidate:** `v1.2.0-rc.1` on branch `release/v1.2.0-rc.1` (built from Muse runtime + Fast Path). This is an RC, not a stable release.
+> - Automated CI run [#51](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51812353918) passed all 9 Ubuntu/Windows/macOS × Python 3.11/3.12/3.13 jobs on commit `82ed2df899bc1921d4d96969391a02a0ca6953ea`. Later RC commits are re-tested by the current Actions run; see `RELEASE_CHECKLIST.md`.
+> - CI uses mocked Telegram APIs. Real Windows desktop/Task Scheduler, a live Telegram Test Bot, a real Muse worker wake and VM restart recovery still require separate acceptance testing.
+> - **Neither exactly-once nor at-least-once delivery is guaranteed.** Ambiguous sends are parked and may be lost or duplicated.
+> - The Muse Secure VM profile runs the daemon and worker under the same root identity; file modes do not isolate the bot token from that worker.
+> - Queue, history and downloaded media are plaintext at rest; they are not an encrypted vault. Read `SECURITY.md` before use.
+> - The optional Fast Path is OFF by default and Muse remains fallback. Remote routing sends message text and history outside the VM. Free-tier request caps are not billing guarantees.
+> - Deferred for this RC: DPAPI integration, encryption at rest, queue TTL, concurrent per-chat delivery and exactly-once semantics.
 ## How it works
 
 ```text
@@ -199,6 +177,34 @@ and honest NOT TESTED list: [MUSE_SETUP.md](MUSE_SETUP.md),
 unittest + 38 offline checks; final branch [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115)
 passed all 9 jobs.
 
+## Optional Fast Path (OFF by default)
+
+The existing Muse queue/worker path remains the default and is always
+available as fallback. The optional OpenAI-compatible Fast Path can
+answer eligible operator text through Cloudflare Workers AI, Groq,
+OpenRouter or a local llama.cpp server. It is disabled until
+`fast_path_enabled: true`; use `/fast` and `/muse` for manual routing.
+Automatic routing should be enabled only after quality and latency tests.
+
+- **Privacy:** on a remote provider, message text and recent history leave
+  the VM. Do not use remote routing for confidential content unless the
+  provider's data policy is acceptable.
+- **Secrets:** never put `FAST_PATH_API_KEY` in `config.json`, the hook, Git,
+  an issue or a chat. POSIX supports a private `.fast-path.env` owned by
+  the daemon user with mode 0600; Windows requires protected process-
+  environment injection. In Muse Secure VM the worker shares root identity
+  and can still read the key.
+- **Cost:** the default cap is 150 requests/day, not a Neuron or billing
+  ceiling. Cloudflare documents 10,000 Neurons/day as a free allocation;
+  usage varies with prompts and outputs. Above the free allocation, a Paid
+  plan is billable. Keep the account on the Free plan if paid usage is
+  unacceptable.
+- **Fallback:** provider errors, timeouts, 429/503 and exhausted local quota
+  leave the request on Muse. No provider is contacted while idle.
+
+See [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md),
+[PROVIDER_COMPARISON.md](PROVIDER_COMPARISON.md) and
+[PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md).
 ## Configuration
 
 All keys live in `config.json` (see `config.example.json`); startup

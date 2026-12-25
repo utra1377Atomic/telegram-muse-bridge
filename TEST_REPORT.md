@@ -1,5 +1,23 @@
 # Test Report
 
+## Release candidate CI evidence — v1.2.0-rc.1
+
+GitHub Actions run [#51](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51812353918)
+passed all **9/9** Ubuntu, Windows and macOS jobs on Python 3.11, 3.12
+and 3.13 for commit `82ed2df899bc1921d4d96969391a02a0ca6953ea`.
+Each matrix job ran **360 unittest cases**; Ubuntu/macOS representative
+jobs reported one platform skip and Windows Python 3.11 reported 16
+platform skips. `tests/test_offline.py` reported **ALL PASS** in the
+checked jobs. Later RC commits (including conservative cap changes) are
+not covered by run #51; see the latest Actions run before treating the
+current branch head as green.
+
+CI uses mocked Telegram APIs. It does not establish a live Telegram
+conversation, real Muse worker wake, VM restart recovery, real Windows
+Task Scheduler behaviour or a deployed Worker matching the source tree.
+Those remain separate acceptance gates in `RELEASE_CHECKLIST.md`.
+
+---
 > **Branch `feat/fast-path-zero-cost`:** unittest total is now
 > **339** (306 below + 33 new `tests/test_fast_path.py`: config
 > backward compatibility incl. old-schema config validity,

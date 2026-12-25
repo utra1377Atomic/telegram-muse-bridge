@@ -19,15 +19,18 @@ Muse Secure VM: ‏[MUSE_SETUP.md](MUSE_SETUP.md) ·
 [MUSE_RECOVERY.md](MUSE_RECOVERY.md) ·
 [MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md) ·
 [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md) ·
-[MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md)
+[MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md) · [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) · [RELEASE_NOTES.md](RELEASE_NOTES.md)
 
-> **وضعیت — اول این را بخوان**
+> **وضعیت — کاندید انتشار 1.2.0-rc.1 (نه نسخه پایدار)**
 >
-> - رفتار روی Windows واقعی و جریان زنده سرتاسری تلگرام در محیط توسعه این پروژه تست نشده‌اند. مسیر Windows (keepalive با Task Scheduler و قفل نمونه با `msvcrt`) و جریان زنده بات را باید روی سیستم و حساب خودت بررسی کنی و بعد به آن‌ها تکیه کنی.
-> - **نه تحویل Exactly Once (دقیقاً یک بار) و نه تحویل At-least-once (دست‌کم یک بار) تضمین نمی‌شود.** خطاهای موقت و قابل‌تشخیص retry پایدار دارند و جلوگیری از ارسال تکراری در حد امکان انجام می‌شود، اما نتیجه‌های مبهم برای بررسی اپراتور متوقف و پارک می‌شوند و خودکار دوباره ارسال نمی‌شوند؛ در نتیجه بعضی پاسخ‌ها ممکن است از دست بروند یا تکراری شوند. جزئیات در [ARCHITECTURE.md](ARCHITECTURE.md) است.
-> - **استقرار Muse Secure VM** (شاخه `feat/muse-secure-vm-runtime`): هوک ۵ ثانیه‌ای Muse مالک دیمن است (بدون keepalive/cron)، در هر بیدارباش یک درخواست claim می‌کند (`MAX_WORKERS=1`، lease ‏۹۰۰ ثانیه) و توکن در `config.json` با دسترسی 0600 است، چون هوک‌ها بدون secret اجرا می‌شوند — محدودیتی پذیرفته‌شده، چون ورکر هم‌کاربر می‌تواند آن را بخواند. بیدار شدن واقعی ورکر، جریان زنده سرتاسری تلگرام، کارکرد با PC خاموش و بازیابی بعد از restart ماشین مجازی هنوز **بررسی نشده‌اند**؛ فقط ثبت هوک (غیرفعال)، dry-run (‏`silent`، بدون claim)، دیده شدن workspace از داخل هوک، اتصال خروجی به تلگرام و زنده ماندن پروسس detached در 2026-12-25 در یک Secure VM مشاهده شده‌اند. تعداد تست این شاخه: **305** unittest + ‏38 چک offline؛ CI نهایی این شاخه [run #31، تلاش دوم](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115) هر ۹ Job سبز شد. از [MUSE_SETUP.md](MUSE_SETUP.md) و [MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md) شروع کن و تست اول را فقط با یک بات اختصاصی جدا انجام بده، هرگز با توکن بات اصلی.
-- موارد آگاهانه به تعویق افتاده: ذخیره توکن با DPAPI در ویندوز پیاده نشده (env var و کانفیگ متن ساده‌اند — [SECURITY.md](SECURITY.md))، TTL صف وجود ندارد (به‌جای آن مدیا هنگام تحویل/کنسل حذف و ورودی‌های بدون تاریخ منقضی می‌شوند)، تحویل سریالی است (آپلود طولانی پاسخ‌های بعدی را عقب می‌اندازد) و Widget آگاهانه پشتیبانی نمی‌شود.
-
+> - شاخه `release/v1.2.0-rc.1` از شاخه Muse + Fast Path ساخته شده؛ تا تأیید نهایی، `main` تغییر نکرده است.
+> - اجرای CI شماره [51](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51812353918) برای commit `82ed2df899bc1921d4d96969391a02a0ca6953ea` هر ۹ Job روی Ubuntu/Windows/macOS و Pythonهای 3.11/3.12/3.13 را گذراند. commitهای بعدی کاندید باید دوباره CI شوند.
+> - تست خودکار از API شبیه‌سازی‌شده تلگرام استفاده می‌کند. Windows Desktop واقعی، Task Scheduler، بات آزمایشی زنده، wake واقعی Muse و بازیابی restart VM جداگانه تست می‌خواهند.
+> - **نه Exactly-once و نه At-least-once تضمین نمی‌شود.** ارسال مبهم ممکن است گم یا تکراری شود.
+> - در Secure VM فعلی daemon و worker با هویت root مشترک اجرا می‌شوند؛ مجوز فایل توکن را از worker جدا نمی‌کند.
+> - صف، تاریخچه و فایل‌های مدیا روی دیسک رمزگذاری نشده‌اند و متن ساده‌اند.
+> - Fast Path اختیاری و پیش‌فرض خاموش است؛ در حالت remote متن و تاریخچه از VM خارج می‌شوند. سقف درخواست، تضمین هزینه صفر نیست.
+> - محدودیت‌های باقی‌مانده: DPAPI، رمزگذاری at-rest، TTL صف، تحویل هم‌زمان per-chat و exactly-once.
 ## چطور کار می‌کند؟
 
 </div>
@@ -76,6 +79,28 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 
 اجرا داخل Muse Secure VM یک استقرار جداست: هوک Muse (اسکریپت Bash inline، ‏`poll_interval_secs=5`، ‏`script_timeout_secs=60`، ثبت از مسیر چت — ثبت دستی از UI مستند نیست) فایل `hooks/muse-hook.sh` را اجرا می‌کند که دیمن را احیا و در هر بیدارباش یک درخواست claim می‌کند (`MAX_WORKERS=1`، ‏`LEASE=900`)؛ pollهای بیکار با `silent` تمام می‌شوند و کسی را بیدار نمی‌کنند، پس لایه keepalive/cron استفاده نمی‌شود. ورکر از پرامپت ثابت `hooks/muse-worker-prompt.md` پیروی می‌کند؛ نصب با `scripts/muse/install-muse.sh` است. هوک‌ها بدون secret اجرا می‌شوند، پس توکن در `config.json` است (0600، پوشه 0700) — ورکر هم‌کاربر می‌تواند آن را بخواند و این محدودیتی صریحاً پذیرفته‌شده است که با بات اختصاصی، denylist پیوست، scrub خروجی‌ها و علامت `actor_trust` محدود می‌شود. پیش‌فرض `inline_mode` برابر `"disabled"` است. روش کامل، برچسب‌های شواهد و فهرست صادقانه NOT TESTED در [MUSE_SETUP.md](MUSE_SETUP.md)، [MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md)، [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md) و [MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md) است. تست‌های این شاخه: 305 unittest + ‏38 چک offline؛ CI نهایی شاخه [run #31، تلاش دوم](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115) هر ۹ Job سبز شد.
 
+## مسیر سریع اختیاری (پیش‌فرض خاموش)
+
+مسیر صف و ورکر Muse بدون تغییر، مسیر اصلی و fallback باقی می‌ماند. مسیر
+اختیاری Fast Path برای متن واجد شرایط از API سازگار OpenAI استفاده می‌کند
+(Cloudflare Workers AI، Groq، OpenRouter یا سرور محلی llama.cpp). این قابلیت
+تا فعال‌کردن `fast_path_enabled` خاموش است؛ هدایت دستی با `/fast` و `/muse` انجام می‌شود.
+
+- **حریم خصوصی:** در Provider راه‌دور، متن پیام و تاریخچه اخیر از VM خارج
+  می‌شوند؛ سیاست داده و نگهداری Provider را پیش از استفاده بررسی کن.
+- **کلید:** `FAST_PATH_API_KEY` را در config، hook، Git یا تلگرام نگذار.
+  در POSIX فایل `.fast-path.env` فقط با مالک daemon و مجوز 0600 پذیرفته
+  می‌شود؛ در Windows این فایل نادیده گرفته می‌شود. در Muse Secure VM
+  چون daemon و worker هر دو root هستند، worker همچنان به کلید دسترسی دارد.
+- **هزینه:** سقف پیش‌فرض ۱۵۰ درخواست روزانه، سقف Neuron یا تضمین صورتحساب
+  صفر نیست. سهمیه رایگان Workers AI برابر ۱۰٬۰۰۰ Neuron روزانه است؛ مصرف
+  به متن ورودی و خروجی بستگی دارد. روی پلن Paid مصرف بیشتر قابل پرداخت است.
+- **بازگشت:** خطا، timeout، 429/503 یا تمام‌شدن سهمیه محلی مسیر را به Muse
+  برمی‌گرداند؛ در حالت بیکار هیچ API هوش مصنوعی فراخوانی نمی‌شود.
+
+راهنما: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md)،
+[PROVIDER_COMPARISON.md](PROVIDER_COMPARISON.md)،
+[PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md).
 ## پیکربندی
 
 همه کلیدها در `config.json` هستند (نمونه در `config.example.json`)؛ اعتبارسنجی شروع سخت‌گیر است و با توکن placeholder، allowlist خالی/غیرعددی یا مقدار بیرون از بازه، با پیام واضح می‌ایستد.

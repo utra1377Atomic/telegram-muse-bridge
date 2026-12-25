@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.2.0-rc.1] - 2026-12-25
+
+Release candidate combining the Muse Secure VM runtime and optional Fast Path.
+See [RELEASE_NOTES.md](RELEASE_NOTES.md) and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
+
+
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
@@ -9,7 +15,7 @@ All notable changes to this project are documented here. The format follows
 > mocked suites and the CI evidence named in
 > [TEST_REPORT.md](TEST_REPORT.md) — not live verification.
 
-## [Unreleased] - branch `feat/fast-path-zero-cost`
+### Fast Path implementation (integrated into 1.2.0-rc.1)
 
 Opt-in zero-cost fast path (default OFF; old configs unchanged and
 still valid). In-daemon worker races the 5 s hook using the same
@@ -24,7 +30,7 @@ PERFORMANCE_REPORT.md; provider figures UNVERIFIED — see
 PROVIDER_COMPARISON.md. New docs: PROVIDER_COMPARISON.md,
 MIGRATION_GUIDE.md, PERFORMANCE_REPORT.md.
 
-## [Unreleased] - branch `feat/muse-secure-vm-runtime`
+### Muse Secure VM runtime integration (integrated into 1.2.0-rc.1)
 
 Muse Secure VM deployment. Tests on this branch: **305** unittest
 (120 + 49 + 65 + 44 + 16 new `tests/test_muse_runtime.py`) + 38 offline

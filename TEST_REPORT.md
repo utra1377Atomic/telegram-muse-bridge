@@ -1,3 +1,5 @@
+> **Current PR-branch addendum (2026-12-26):** Durable Delivery Intent was added after the earlier CI evidence documented below. New module: `delivery_intent.py`; integration in `daemon.py`; regression tests: `tests/test_delivery_intent.py` (six tests). Coverage: PREPARED-before-send recovery, crash after possible Telegram acceptance before CONFIRMED, restart recovery of IN_FLIGHT to AMBIGUOUS, suppression of already-confirmed sends, safe retry of known pre-send transient failures, and fail-closed fingerprint mismatch. The current commit's Actions run must complete before these tests are called verified. The historical CI runs below do not include this change.
+
 # Test Report
 
 ## Latest verified CI evidence — code state `1ccdbf3` (report-only updates may follow)

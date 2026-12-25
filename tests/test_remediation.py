@@ -248,6 +248,39 @@ class QueueFencingTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_current_claim_token_reply_delivered_no_warning(self):
+        # Live bug 2026-12-25: worker prompt example omitted
+        # claim_token, so the reply was parked as stale; and a reply
+        # carrying it warned as an unknown field.
+        prompt = (ROOT / "hooks" / "muse-worker-prompt.md").read_text()
+        self.assertIn('"claim_token": "<exact claim_token', prompt)
+        self.assertIn("REQUIRED", prompt)
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            d = load_daemon(tmp)
+            d.api = mock.Mock(return_value={"ok": True, "result": {}})
+            rid = "req-current"
+            (tmp / "queue" / "requests" / f"{rid}.json").write_text(
+                json.dumps({"id": rid, "chat_id": 111, "text": "hi"}))
+            (tmp / "queue" / "claims" / f"{rid}.claim").write_text(
+                "123 currentgeneration\n")
+            reply = tmp / "queue" / "replies" / f"{rid}.json"
+            reply.write_text(json.dumps(
+                {"text": "fresh answer",
+                 "claim_token": "currentgeneration"}))
+            logs = []
+            orig_log = d.log
+            d.log = lambda msg: logs.append(str(msg))
+            try:
+                self.assertTrue(d.deliver_reply(reply))
+            finally:
+                d.log = orig_log
+            d.api.assert_called()
+            self.assertFalse(
+                any("unknown top-level" in m for m in logs), logs)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 class HookErrorAndDeliveryTests(unittest.TestCase):
     """MUSE-REG-019/020/021: error branch wakes (not silent idle),

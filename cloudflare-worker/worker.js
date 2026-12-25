@@ -116,6 +116,8 @@ export class BridgeState {
       value INTEGER NOT NULL,
       expires_at INTEGER NOT NULL
     )`);
+    this.sql.exec("CREATE INDEX IF NOT EXISTS bridge_state_expiry ON bridge_state(expires_at)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS bridge_counters_expiry ON bridge_counters(expires_at)");
   }
 
   _get(key, now) {

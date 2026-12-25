@@ -95,9 +95,10 @@ def open_sealed(blob, key, expected_kind):
         return None  # legacy plaintext; caller decides whether to migrate
     try:
         header = json.loads(blob[len(MAGIC):].decode("utf-8"))
-        if not isinstance(header, dict) or header.get("v") != VERSION \\
-                or header.get("alg") != ALGORITHM \\
-                or header.get("kind") != expected_kind:
+        if (not isinstance(header, dict)
+                or header.get("v") != VERSION
+                or header.get("alg") != ALGORITHM
+                or header.get("kind") != expected_kind):
             raise StorageIntegrityError("encrypted storage envelope metadata is invalid")
         if header.get("kid") != key_id(key):
             raise StorageKeyMismatch(

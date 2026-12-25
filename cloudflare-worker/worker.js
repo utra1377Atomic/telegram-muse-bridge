@@ -288,6 +288,109 @@ async function verifyTgAuth(request, env, pathname, now) {
   return true;
 }
 
+
+const TG_CHAT_METHODS = new Set([
+  "sendMessage", "sendChatAction", "sendPhoto", "sendVideo", "sendVoice",
+  "sendAudio", "sendAnimation", "sendSticker", "sendVideoNote",
+  "sendDocument", "sendLocation", "sendVenue", "sendContact", "sendPoll",
+  "sendDice", "setMessageReaction", "editMessageReplyMarkup",
+  "editMessageCaption", "editMessageText", "approveChatJoinRequest",
+  "declineChatJoinRequest", "copyMessage", "forwardMessage", "deleteMessage",
+  "pinChatMessage", "unpinChatMessage", "sendMediaGroup", "sendRichMessage",
+  "sendRichMessageDraft", "setChatMenuButton",
+]);
+
+function parseIdSet(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return new Set();
+  const values = raw.split(",").map((x) => x.trim());
+  if (values.some((x) => !/^-?\\d{1,20}$/.test(x))) return null;
+  return new Set(values);
+}
+
+function getTgAllowlist(env) {
+  const users = parseIdSet(env.TG_ALLOWED_USER_IDS || "");
+  const chats = parseIdSet(env.TG_ALLOWED_CHAT_IDS || "");
+  if (!users || !chats || (!users.size && !chats.size)) return null;
+  return { users, chats };
+}
+
+function allowedChatId(value, allow) {
+  if (value === undefined || value === null ||
+      !/^-?\\d{1,20}$/.test(String(value))) return false;
+  const id = String(value);
+  return allow.users.has(id) || allow.chats.has(id);
+}
+
+function extractFormFields(bytes, contentType) {
+  if (contentType.startsWith("application/json")) {
+    try {
+      const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+    } catch { return null; }
+  }
+  if (contentType.startsWith("multipart/form-data;")) {
+    const prefix = new TextDecoder("latin1").decode(bytes.subarray(0, Math.min(bytes.length, 131072)));
+    const fields = {};
+    for (const name of ["chat_id", "from_chat_id"]) {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const match = prefix.match(new RegExp('name="' + escaped + '"\\r\\n(?:[^\\r\\n]*\\r\\n)*\\r\\n(-?\\d{1,20})\\r\\n'));
+      if (match) fields[name] = match[1];
+    }
+    return fields;
+  }
+  return null;
+}
+
+function hex(bytes) {
+  return [...bytes].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+async function cacheOpaqueId(env, kind, value) {
+  if (typeof value !== "string" || !value || value.length > 1024) return;
+  const key = `tg:${kind}:${hex(await sha256(value))}`;
+  await env.LIMITS.put(key, "1", { expirationTtl: 86400 });
+}
+
+async function hasOpaqueId(env, kind, value) {
+  if (typeof value !== "string" || !value || value.length > 1024) return false;
+  const key = `tg:${kind}:${hex(await sha256(value))}`;
+  return Boolean(await env.LIMITS.get(key));
+}
+
+function updateAllowed(update, allow) {
+  if (!update || typeof update !== "object") return false;
+  for (const value of Object.values(update)) {
+    if (!value || typeof value !== "object") continue;
+    const chatId = value.chat && value.chat.id;
+    if (chatId !== undefined && allowedChatId(chatId, allow)) return true;
+    const userIds = [
+      value.from && value.from.id,
+      value.user && value.user.id,
+      value.new_chat_member && value.new_chat_member.user && value.new_chat_member.user.id,
+      value.old_chat_member && value.old_chat_member.user && value.old_chat_member.user.id,
+      value.voter_chat && value.voter_chat.id,
+      value.actor_chat && value.actor_chat.id,
+      value.business_connection && value.business_connection.user && value.business_connection.user.id,
+    ];
+    if (userIds.some((id) => id !== undefined && allow.users.has(String(id)))) return true;
+  }
+  return false;
+}
+
+async function rememberUpdateCapabilities(update, env) {
+  const visit = async (value, depth = 0) => {
+    if (!value || typeof value !== "object" || depth > 12) return;
+    if (typeof value.file_id === "string") await cacheOpaqueId(env, "fileid", value.file_id);
+    for (const [key, child] of Object.entries(value)) {
+      if ((key === "inline_query" || key === "callback_query") &&
+          child && typeof child.id === "string") {
+        await cacheOpaqueId(env, key, child.id);
+      }
+      await visit(child, depth + 1);
+    }
+  };
+  await visit(update);
+}
 export async function handleTgRequest(request, env, now = new Date(),
                                     fetchFn = fetch) {
   const url = new URL(request.url);
@@ -296,6 +399,8 @@ export async function handleTgRequest(request, env, now = new Date(),
   if (!env.TG_SHARED_SECRET || !env.TELEGRAM_BOT_TOKEN || !env.LIMITS) {
     return json(500, { ok: false, description: "worker is not configured" });
   }
+  const allow = getTgAllowlist(env);
+  if (!allow) return json(503, { ok: false, description: "Telegram allowlist is not configured" });
   const expectedMethod = route.kind === "file" ? "GET" : "POST";
   if (request.method !== expectedMethod) {
     return json(405, { ok: false, description: "method not allowed" },
@@ -326,11 +431,25 @@ export async function handleTgRequest(request, env, now = new Date(),
                 { "Retry-After": "60" });
   }
 
+  if (route.kind === "file") {
+    let decodedPath;
+    try { decodedPath = route.filePath.split("/").map(decodeURIComponent).join("/"); }
+    catch { return json(400, { ok: false, description: "invalid file path" }); }
+    try {
+      if (!(await hasOpaqueId(env, "filepath", decodedPath))) {
+        return json(403, { ok: false, description: "file path was not issued by an authorized getFile request" });
+      }
+    } catch {
+      return json(503, { ok: false, description: "file authorization unavailable" });
+    }
+  }
+
   const upstream = route.kind === "method"
     ? `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${route.method}`
     : `https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${route.filePath}`;
 
   let body;
+  let fields = null;
   if (route.kind === "method") {
     const ctype = request.headers.get("Content-Type") || "";
     if (!(ctype.startsWith("application/json") ||
@@ -358,8 +477,32 @@ export async function handleTgRequest(request, env, now = new Date(),
       } else {
         body = new Uint8Array();
       }
+      fields = extractFormFields(body, ctype);
     } catch {
       return json(400, { ok: false, description: "invalid request body" });
+    }
+    if (route.method === "getFile") {
+      if (!fields || !(await hasOpaqueId(env, "fileid", fields.file_id))) {
+        return json(403, { ok: false, description: "file_id was not observed in an authorized update" });
+      }
+    } else if (TG_CHAT_METHODS.has(route.method)) {
+      if (!fields || !allowedChatId(fields.chat_id, allow)) {
+        return json(403, { ok: false, description: "target chat is not allowlisted" });
+      }
+      if ((route.method === "copyMessage" || route.method === "forwardMessage") &&
+          !allowedChatId(fields.from_chat_id, allow)) {
+        return json(403, { ok: false, description: "source chat is not allowlisted" });
+      }
+    } else if (route.method === "answerInlineQuery" || route.method === "answerCallbackQuery") {
+      const key = route.method === "answerInlineQuery" ? "inline_query" : "callback_query";
+      const field = route.method === "answerInlineQuery" ? "inline_query_id" : "callback_query_id";
+      if (!fields || !(await hasOpaqueId(env, key, fields[field]))) {
+        return json(403, { ok: false, description: "query id was not observed in an authorized update" });
+      }
+    } else if (route.method === "setMyCommands" && fields && fields.scope &&
+               fields.scope.chat_id !== undefined &&
+               !allowedChatId(fields.scope.chat_id, allow)) {
+      return json(403, { ok: false, description: "command scope chat is not allowlisted" });
     }
   }
 
@@ -374,6 +517,36 @@ export async function handleTgRequest(request, env, now = new Date(),
   } catch {
     return json(502, { ok: false, description: "upstream request failed" });
   }
+
+  if (route.kind === "method" && route.method === "getUpdates" && resp.ok) {
+    let data;
+    try { data = await resp.json(); }
+    catch { return json(502, { ok: false, description: "invalid Telegram update response" }); }
+    if (data && data.ok === true) {
+      if (!Array.isArray(data.result)) return json(502, { ok: false, description: "invalid Telegram update result" });
+      const accepted = data.result.filter((item) => updateAllowed(item, allow));
+      try {
+        for (const item of accepted) await rememberUpdateCapabilities(item, env);
+      } catch {
+        return json(503, { ok: false, description: "update capability cache unavailable" });
+      }
+      data.result = accepted;
+    }
+    return json(resp.status, data, { "Cache-Control": "no-store" });
+  }
+
+  if (route.kind === "method" && route.method === "getFile" && resp.ok) {
+    let data;
+    try { data = await resp.json(); }
+    catch { return json(502, { ok: false, description: "invalid Telegram file response" }); }
+    if (data && data.ok === true && data.result &&
+        typeof data.result.file_path === "string") {
+      try { await cacheOpaqueId(env, "filepath", data.result.file_path); }
+      catch { return json(503, { ok: false, description: "file capability cache unavailable" }); }
+    }
+    return json(resp.status, data, { "Cache-Control": "no-store" });
+  }
+
   const outHeaders = { "Cache-Control": "no-store" };
   const rctype = resp.headers.get("Content-Type");
   if (rctype) outHeaders["Content-Type"] = rctype;

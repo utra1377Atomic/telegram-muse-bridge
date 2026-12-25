@@ -209,6 +209,60 @@ class DeliveryIntentTests(unittest.TestCase):
         self.assertTrue(second["ambiguous"])
         self.assertEqual(sent, ["possibly-accepted"])
 
+    def test_retention_expires_only_old_confirmed_without_source(self):
+        with delivery_intent.scope("reply:expired"):
+            delivery_intent.call("sendMessage", {"text": "old"}, None,
+                                 lambda: {"ok": True})
+        with delivery_intent.scope("outbound:ambiguous-retained"):
+            delivery_intent.call("sendMessage", {"text": "maybe"}, None,
+                                 lambda: {"ok": False, "ambiguous": True})
+        # Age the confirmed event and ensure its source queue file is absent.
+        confirmed_op = next(op for op, event in delivery_intent._latest.items()
+                            if event.get("delivery_id") == "reply:expired")
+        delivery_intent._latest[confirmed_op]["at"] = 1
+        result = delivery_intent.compact(retention_seconds=1)
+        self.assertEqual(result["expired"], 1)
+        self.assertEqual(result["kept"], 1)
+        self.assertNotIn(confirmed_op, delivery_intent._latest)
+        self.assertTrue(any(event.get("state") == "AMBIGUOUS"
+                            for event in delivery_intent._latest.values()))
+
+    def test_retention_keeps_old_confirmed_while_source_queue_item_exists(self):
+        source_dir = self.journal.parent / "requests"
+        source_dir.mkdir(parents=True, exist_ok=True)
+        (source_dir / "active.json").write_text("{}", encoding="utf-8")
+        with delivery_intent.scope("reply:active"):
+            delivery_intent.call("sendMessage", {"text": "active"}, None,
+                                 lambda: {"ok": True})
+        op = next(op for op, event in delivery_intent._latest.items()
+                  if event.get("delivery_id") == "reply:active")
+        delivery_intent._latest[op]["at"] = 1
+        result = delivery_intent.compact(retention_seconds=1)
+        self.assertEqual(result["expired"], 0)
+        self.assertIn(op, delivery_intent._latest)
+
+    def test_journal_key_rotation_requires_old_key_and_reads_with_new_key(self):
+        key1 = bytes(range(32))
+        key2 = bytes(reversed(range(32)))
+        with mock.patch.dict(os.environ, {
+                storage_crypto.KEY_ENV: base64.b64encode(key1).decode()}):
+            delivery_intent.configure(self.journal, encrypt=True)
+            with delivery_intent.scope("reply:rotate"):
+                delivery_intent.call("sendMessage", {"text": "rotate"}, None,
+                                     lambda: {"ok": True})
+            count = delivery_intent.rotate_key(key1, key2)
+            self.assertGreaterEqual(count, 1)
+        with mock.patch.dict(os.environ, {
+                storage_crypto.KEY_ENV: base64.b64encode(key2).decode()}):
+            delivery_intent.configure(self.journal, encrypt=True)
+            with delivery_intent.scope("reply:rotate"):
+                result = delivery_intent.call(
+                    "sendMessage", {"text": "rotate"}, None,
+                    lambda: self.fail("rotated confirmed operation resent"))
+            self.assertTrue(result["ok"])
+        with self.assertRaises(storage_crypto.StorageKeyMismatch):
+            delivery_intent.rotate_key(key1, bytes([9]) * 32)
+
     def test_draft_prepared_intent_resumes_after_restart_with_stable_key(self):
         sent = []
 
@@ -248,7 +302,8 @@ class DeliveryIntentTests(unittest.TestCase):
         before = self.journal.read_text(encoding="utf-8").count("\n")
         kept = delivery_intent.compact()
         after = self.journal.read_text(encoding="utf-8").count("\n")
-        self.assertEqual(kept, 2)
+        self.assertEqual(kept["kept"], 2)
+        self.assertEqual(kept["expired"], 0)
         self.assertEqual(after, 2)
         self.assertLess(after, before)
         delivery_intent.configure(self.journal)

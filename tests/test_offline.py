@@ -13,6 +13,7 @@ shutil.copy(ROOT / "daemon.py", TMP / "daemon.py")
 shutil.copy(ROOT / "bridge_config.py", TMP / "bridge_config.py")
 shutil.copy(ROOT / "storage_crypto.py", TMP / "storage_crypto.py")
 shutil.copy(ROOT / "delivery_intent.py", TMP / "delivery_intent.py")
+shutil.copy(ROOT / "outbox_store.py", TMP / "outbox_store.py")
 TOKEN = "123456789:" + "A" * 35
 (TMP / "config.json").write_text(json.dumps({
     "allowed_user_ids": [111], "allowed_chat_ids": [-1001],

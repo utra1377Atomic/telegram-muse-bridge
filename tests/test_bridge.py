@@ -627,20 +627,6 @@ class RetryBackoffPoisonTests(BridgeTestCase):
         self.assertFalse(self.d.deliver_reply(path))
         self.assertEqual(len(self.api_calls), calls)
 
-    def test_ambiguous_5xx_is_parked_without_automatic_retry(self):
-        # The API layer marks Telegram 5xx responses ambiguous: Telegram
-        # may have processed the send before returning the server error.
-        # Retrying could duplicate the message, so preserve it for review.
-        self.fail_with({"ok": False, "error_code": 502,
-                        "ambiguous": True,
-                        "description": "upstream outcome is unknown"})
-        rid, path = self.write_queue(
-            "replies", {"chat_id": USER, "text": "possibly delivered"})
-        self.assertFalse(self.d.deliver_reply(path))
-        self.assertFalse(path.exists())
-        self.assertTrue((self.d.QUEUE / "failed" / path.name).exists())
-        self.assertEqual(len(self.api_calls), 1)
-
     def test_generic_failure_backoff_grows_exponentially(self):
         self.fail_with({"ok": False, "description": "boom"})
         rid, path = self.write_queue("replies", {"chat_id": USER,

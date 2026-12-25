@@ -49,6 +49,8 @@ check("utf16 chunk limit", all(len(c.encode("utf-16-le")) // 2 <= 100
 cfg = d.load_config(TMP / "config.json")
 check("config loads", cfg["bot_token"] == TOKEN)
 check("valid config passes", d.validate_config(dict(cfg)) is not None)
+check("intent retention bounds reject zero", raises_systemexit(
+    lambda: d.validate_config(dict(cfg, delivery_intent_retention_days=0))))
 check("placeholder token rejected", raises_systemexit(
     lambda: d.validate_config(dict(cfg, bot_token="PUT_YOUR_BOT_TOKEN_HERE"))))
 check("string user id rejected", raises_systemexit(

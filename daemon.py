@@ -2898,10 +2898,14 @@ def _process_media_pending_claimed(rid, now=None):
                 if isinstance(prev, dict) and prev.get("too_big"):
                     items.append(prev)
                     continue
-                if isinstance(prev, dict) and prev.get("path") \
-                        and Path(prev["path"]).exists():
-                    items.append(prev)  # keep earlier successes
-                    continue
+                if isinstance(prev, dict) and prev.get("path"):
+                    prev_path = Path(prev["path"])
+                    prev_encrypted = prev_path.with_name(prev_path.name + ".enc")
+                    if prev_path.exists() or (
+                            CFG.get("storage_encryption_enabled")
+                            and prev_encrypted.is_file()):
+                        items.append(prev)  # keep earlier successes/sidecars
+                        continue
                 if not _valid_media_source(src):
                     items.append({
                         "kind": (src or {}).get("kind") or "media",

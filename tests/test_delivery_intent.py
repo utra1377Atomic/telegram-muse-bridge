@@ -126,6 +126,17 @@ class DeliveryIntentTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(sent, ["first", "second"])
 
+    def test_draft_scope_identity_is_stable_for_same_queue_file(self):
+        @delivery_intent.decorate("draft")
+        def capture(path):
+            return delivery_intent._local.scope["id"]
+
+        draft = Path("drafts") / "draft-123.json"
+        first = capture(draft)
+        second = capture(draft)
+        self.assertEqual(first, "draft:draft-123")
+        self.assertEqual(second, first)
+
     def test_immediate_inline_update_has_stable_update_identity(self):
         sent = []
         @delivery_intent.decorate_update("update")

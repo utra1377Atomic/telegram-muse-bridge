@@ -31,7 +31,7 @@ production-hardening work already on the PR branch.
 
 PR-branch integration includes:
 - unified Worker name `telegram-bridge`, AI route `/ai/v1`, Telegram
-  proxy route `/tg`, Workers AI `AI` binding and `LIMITS` KV binding;
+  proxy route `/tg`, Workers AI `AI` binding and SQLite Durable Object `STATE`;
 - daemon proxy mode via `telegram_api_base` and
   `TELEGRAM_PROXY_SECRET`, while retaining direct-token mode for
   compatibility; in proxy mode the real `bot_token` must be empty;
@@ -62,7 +62,7 @@ protection.
 - Queue requests, replies, history, downloaded media, drafts, outbound payloads and failed archives remain plaintext at rest in the current repository implementation.
 - A prompt-injected worker with queue write access may forge replies or outbound actions inside allowlisted chats, read conversation history/media, or stage permitted outbox attachments. Allowlisting limits destinations; it does not make worker output trustworthy.
 - The Cloudflare Worker receives message content needed for Telegram proxying and/or model inference. This is a data-processing trust boundary and must be documented; no claim of end-to-end encryption is made.
-- Cloudflare KV counters in the checked-in AI proxy are explicitly approximate and are not an atomic spend ledger. A request cap is not a guaranteed zero-cost ceiling.
+- The PR branch replaces per-request KV counters with a SQLite-backed Durable Object for atomic nonce, quota, cursor and capability state. Free-plan limits still apply; application caps do not guarantee zero cost if the account is moved to a paid plan.
 - Same-UID compromise can still disrupt the daemon, alter queue state, or cause denial of service even if it cannot recover the Telegram token.
 
 ## Required verification before raising the security score above 9.5

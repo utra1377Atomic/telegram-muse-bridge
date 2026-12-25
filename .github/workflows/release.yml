@@ -1,0 +1,101 @@
+name: Publish source release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Compile Python sources
+        run: python -m compileall -q daemon.py bridge_config.py fast_path.py hooks tests
+      - name: Offline regression suite
+        run: python tests/test_offline.py
+      - name: Unit and integration suite
+        run: python -m unittest discover -s tests -v
+      - name: Shell syntax
+        if: runner.os != 'Windows'
+        run: bash -n hooks/queue-wake.sh scripts/linux/install.sh
+      - name: PowerShell syntax
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          foreach ($file in @(
+            "scripts/windows/install-task.ps1",
+            "scripts/windows/uninstall-task.ps1",
+            "scripts/windows/run-daemon.ps1")) {
+            [void][scriptblock]::Create((Get-Content -LiteralPath $file -Raw))
+            Write-Host "parsed $file"
+          }
+      - name: Cloudflare Worker syntax and tests
+        run: node --test cloudflare-worker/worker.test.mjs
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tagged source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Verify tag and daemon version match
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          source = Path("daemon.py").read_text(encoding="utf-8")
+          match = re.search(r'^__version__ = "([^"]+)"$', source, re.M)
+          if not match:
+              raise SystemExit("daemon.py has no __version__")
+          expected = os.environ["RELEASE_TAG"].removeprefix("v").replace("-rc.", "rc")
+          if match.group(1) != expected:
+              raise SystemExit(f"tag {expected!r} does not match daemon version {match.group(1)!r}")
+          PY
+      - name: Build source archives and SHA-256 checksums
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          name="${GITHUB_REPOSITORY##*/}-${RELEASE_TAG}"
+          git archive --format=tar.gz --prefix="${name}/" "${GITHUB_SHA}" > "${name}.tar.gz"
+          git archive --format=zip --prefix="${name}/" "${GITHUB_SHA}" > "${name}.zip"
+          sha256sum "${name}.tar.gz" "${name}.zip" > SHA256SUMS
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          name="${GITHUB_REPOSITORY##*/}-${RELEASE_TAG}"
+          args=()
+          if [[ "${RELEASE_TAG}" == *-* ]]; then args+=(--prerelease); fi
+          gh release create "${RELEASE_TAG}" \
+            "${name}.tar.gz" "${name}.zip" SHA256SUMS \
+            --verify-tag \
+            --title "Telegram Muse Bridge ${RELEASE_TAG}" \
+            --notes-file RELEASE_NOTES.md \
+            "${args[@]}"

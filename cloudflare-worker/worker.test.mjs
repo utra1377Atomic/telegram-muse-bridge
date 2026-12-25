@@ -216,8 +216,10 @@ test("TG: file downloads require an allowlisted update and prior getFile capabil
     ],
   }), { status: 200, headers: { "Content-Type": "application/json" } }));
   const filtered = await updateResp.json();
-  assert.equal(filtered.result.length, 1);
+  assert.equal(filtered.result.length, 2);
   assert.equal(filtered.result[0].update_id, 1);
+  assert.equal(filtered.result[1].update_id, 2);
+  assert.deepEqual(filtered.result[1], { update_id: 2, bridge_filtered: true });
 
   const getFilePath = "/tg/api/getFile";
   const getFileReq = await tgReq(getFilePath, env, { now, body: JSON.stringify({ file_id: "file-id-authorized" }) });
@@ -235,6 +237,36 @@ test("TG: file downloads require an allowlisted update and prior getFile capabil
   assert.equal(r.status, 200);
   assert.equal(seen.url, "https://api.telegram.org/file/bot123456:REALTOKEN/photos/x.jpg");
   assert.equal(seen.init.method, "GET");
+});
+test("TG: getUpdates cursor cannot jump past the highest observed update", async () => {
+  const env = tgEnv();
+  const now = new Date();
+  let calls = 0;
+  const first = await tgReq("/tg/api/getUpdates", env, {
+    now, body: JSON.stringify({ offset: 0 }),
+  });
+  const firstResult = await handleRequest(first, env, now, async () => {
+    calls++;
+    return new Response(JSON.stringify({ ok: true, result: [
+      { update_id: 10, message: { from: { id: 1 }, chat: { id: 1 }, text: "ok" } },
+    ] }), { status: 200, headers: { "Content-Type": "application/json" } });
+  });
+  assert.equal(firstResult.status, 200);
+  const jumped = await tgReq("/tg/api/getUpdates", env, {
+    now, body: JSON.stringify({ offset: 10000 }),
+  });
+  assert.equal((await handleRequest(jumped, env, now, async () => {
+    calls++;
+    return new Response('{"ok":true,"result":[]}', { status: 200 });
+  })).status, 409);
+  const next = await tgReq("/tg/api/getUpdates", env, {
+    now, body: JSON.stringify({ offset: 11 }),
+  });
+  assert.equal((await handleRequest(next, env, now, async () => {
+    calls++;
+    return new Response('{"ok":true,"result":[]}', { status: 200 });
+  })).status, 200);
+  assert.equal(calls, 2);
 });
 test("TG: unauthorized file IDs and target chats are denied before upstream", async () => {
   const env = tgEnv();

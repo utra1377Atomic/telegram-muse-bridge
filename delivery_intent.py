@@ -72,7 +72,7 @@ def compact():
                 for op in sorted(_latest):
                     event = _latest[op]
                     raw = (json.dumps(event, sort_keys=True,
-                                      separators=(",", ":")) + "\\n").encode()
+                                      separators=(",", ":")) + "\n").encode()
                     stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())

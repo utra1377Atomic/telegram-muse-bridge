@@ -414,11 +414,11 @@ async function verifyTgAuth(request, env, pathname, now) {
   const ts = request.headers.get("X-Bridge-Timestamp") || "";
   const nonce = request.headers.get("X-Bridge-Nonce") || "";
   const signature = request.headers.get("X-Bridge-Signature") || "";
-  if (!/^\d{10}$/.test(ts) || !/^[a-f0-9]{32}$/.test(nonce) ||
+  if (!/^\\d{10}$/.test(ts) || !/^[a-f0-9]{32}$/.test(nonce) ||
       !/^[a-f0-9]{64}$/.test(signature)) return false;
   const seconds = Number(ts);
   if (!Number.isSafeInteger(seconds) || Math.abs(Math.floor(now.getTime()/1000)-seconds) > 60) return false;
-  const canonical = [ts, nonce, request.method, pathname].join("\n");
+  const canonical = [ts, nonce, request.method, pathname].join("\\n");
   const key = await crypto.subtle.importKey(
     "raw", new TextEncoder().encode(env.TG_SHARED_SECRET),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -427,17 +427,8 @@ async function verifyTgAuth(request, env, pathname, now) {
   const supplied = Uint8Array.from(signature.match(/../g), (x) => parseInt(x, 16));
   let diff = 0;
   for (let i=0;i<expected.length;i++) diff |= expected[i] ^ supplied[i];
-  if (diff !== 0) return false;
-  // KV is an eventually-consistent replay brake, not a linearizable
-  // nonce ledger. A Durable Object would be required for strict global
-  // single-use semantics; do not claim stronger guarantees than this.
-  const replayKey = `tg:nonce:${nonce}`;
-  if (await env.LIMITS.get(replayKey)) return false;
-  await env.LIMITS.put(replayKey, "1", { expirationTtl: 120 });
-  return true;
+  return diff === 0;
 }
-
-
 const TG_CHAT_METHODS = new Set([
   "sendMessage", "sendChatAction", "sendPhoto", "sendVideo", "sendVoice",
   "sendAudio", "sendAnimation", "sendSticker", "sendVideoNote",
@@ -494,29 +485,37 @@ function hex(bytes) {
   return [...bytes].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
-async function cacheOpaqueId(env, kind, value) {
-  if (typeof value !== "string" || !value || value.length > 1024) return;
-  const key = `tg:${kind}:${hex(await sha256(value))}`;
-  const ttl = kind === "fileid" ? 604800 : 86400;
-  await env.LIMITS.put(key, "1", { expirationTtl: ttl });
+async function makeCapability(kind, value, ttl = 86400) {
+  if (typeof value !== "string" || !value || value.length > 1024) return null;
+  return { kind, digest: hex(await sha256(value)), ttl };
 }
 
-async function hasOpaqueId(env, kind, value) {
-  if (typeof value !== "string" || !value || value.length > 1024) return false;
-  const key = `tg:${kind}:${hex(await sha256(value))}`;
-  return Boolean(await env.LIMITS.get(key));
-}
-
-async function cacheJoinCapability(env, chatId, userId) {
-  if (chatId === undefined || userId === undefined) return;
-  const key = `tg:join:${hex(await sha256(String(chatId) + ":" + String(userId)))}`;
-  await env.LIMITS.put(key, "1", { expirationTtl: 604800 });
-}
-
-async function hasJoinCapability(env, chatId, userId) {
-  if (chatId === undefined || userId === undefined) return false;
-  const key = `tg:join:${hex(await sha256(String(chatId) + ":" + String(userId)))}`;
-  return Boolean(await env.LIMITS.get(key));
+async function collectUpdateCapabilities(update) {
+  const capabilities = [];
+  const visit = async (value, depth = 0) => {
+    if (!value || typeof value !== "object" || depth > 12) return;
+    if (typeof value.file_id === "string") {
+      const cap = await makeCapability("fileid", value.file_id, 604800);
+      if (cap) capabilities.push(cap);
+    }
+    for (const [key, child] of Object.entries(value)) {
+      if ((key === "inline_query" || key === "callback_query") &&
+          child && typeof child.id === "string") {
+        const cap = await makeCapability(key, child.id, 86400);
+        if (cap) capabilities.push(cap);
+      }
+      if (key === "chat_join_request" && child &&
+          child.chat && child.chat.id !== undefined &&
+          child.from && child.from.id !== undefined) {
+        const cap = await makeCapability("join",
+          String(child.chat.id) + ":" + String(child.from.id), 604800);
+        if (cap) capabilities.push(cap);
+      }
+      await visit(child, depth + 1);
+    }
+  };
+  await visit(update);
+  return capabilities;
 }
 
 function updateAllowed(update, allow) {

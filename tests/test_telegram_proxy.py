@@ -1,5 +1,10 @@
 """Telegram proxy Worker and daemon proxy-mode regression tests."""
+import ast
+import hashlib
+import hmac
 import os
+import time
+import uuid
 import shutil
 import subprocess
 import sys
@@ -42,6 +47,25 @@ class WorkerSourceInvariants(unittest.TestCase):
     def test_no_content_logging(self):
         self.assertNotIn("console.log", self.src)
         self.assertNotIn("console.error", self.src)
+
+    def test_daemon_proxy_signature_matches_worker_canonical_format(self):
+        tree = ast.parse(self.daemon)
+        fn = next(node for node in tree.body
+                  if isinstance(node, ast.FunctionDef)
+                  and node.name == "_telegram_proxy_headers")
+        module = ast.Module(body=[fn], type_ignores=[])
+        namespace = {"TOKEN": "test-proxy-secret", "time": time,
+                     "uuid": uuid, "hmac": hmac, "hashlib": hashlib}
+        exec(compile(module, "<proxy-header-test>", "exec"), namespace)
+        headers = namespace["_telegram_proxy_headers"]("POST", "/tg/api/sendMessage")
+        canonical = "\n".join((headers["X-Bridge-Timestamp"],
+                               headers["X-Bridge-Nonce"],
+                               "POST", "/tg/api/sendMessage"))
+        expected = hmac.new(b"test-proxy-secret", canonical.encode(),
+                            hashlib.sha256).hexdigest()
+        self.assertEqual(headers["X-Bridge-Signature"], expected)
+        self.assertEqual(headers["Authorization"], "Bearer test-proxy-secret")
+        self.assertEqual(len(headers["X-Bridge-Nonce"]), 32)
 
     def test_no_telegram_secret_in_worker_route(self):
         self.assertIn('request.headers.get("Authorization")', self.src)

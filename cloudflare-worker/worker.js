@@ -249,7 +249,7 @@ export function parseRoute(pathname) {
     try { decoded = parts.map((p) => decodeURIComponent(p)); }
     catch { return null; }
     if (decoded.some((p) => p === "." || p === ".." ||
-        p.includes("\\") ||
+        p.includes("/") || p.includes("\\") ||
         [...p].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127))) {
       return null;
     }

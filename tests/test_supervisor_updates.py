@@ -653,6 +653,19 @@ class HookSupervisorTests(unittest.TestCase):
         proc.wait(timeout=5)
         self.assertIsNotNone(proc.poll())
 
+    @unittest.skipIf(os.name == "nt", "POSIX zombie reaping")
+    def test_pid_alive_reaps_zombie_child_without_proc(self):
+        # macOS CI: a killed daemon that is our child stays a zombie
+        # answering kill(pid, 0); without /proc the hook reported
+        # "would not die". _pid_alive must reap and report dead.
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "pass"])
+        self.procs.append(proc)
+        deadline = time.time() + 5
+        while time.time() < deadline and self.hook._pid_alive(proc.pid):
+            time.sleep(0.05)
+        self.assertFalse(self.hook._pid_alive(proc.pid))
+
     @unittest.skipIf(os.name == "nt", "POSIX process identity")
     def test_managed_fresh_daemon_left_alone(self):
         proc, _ = self._spawn_fake_daemon()
@@ -706,6 +719,16 @@ class ScriptStaticTests(unittest.TestCase):
         for line in ci.splitlines():
             if "uses:" in line:
                 self.assertRegex(line, r"@[0-9a-f]{40}\b", line)
+        # Web uploads drop the exec bit: shell scripts must be run
+        # via bash explicitly, never executed bare.
+        self.assertIn("bash scripts/linux/install.sh", ci)
+        for line in ci.splitlines():
+            stripped = line.strip()
+            self.assertFalse(
+                stripped.startswith(("scripts/", "hooks/"))
+                and stripped.endswith(".sh")
+                or stripped.startswith("scripts/linux/install.sh "),
+                f"bare shell-script execution in CI: {line}")
 
     def test_python_minimum_consistent(self):
         for rel in ("README.md", "INSTALL.md", "ARCHITECTURE.md",

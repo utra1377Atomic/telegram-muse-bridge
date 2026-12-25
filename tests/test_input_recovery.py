@@ -795,6 +795,44 @@ class AtomicWriteTests(RecoveryTestCase):
             self.d._fsync_dir(self.tmp)
         os_open.assert_not_called()
 
+    def test_atomic_write_survives_transient_sharing_violation(self):
+        # Windows CI: os.replace raised PermissionError (sharing
+        # violation) during the final album-state write, leaving
+        # media_pending=True forever. Transient violations retry.
+        path = self.tmp / "req.json"
+        self.d.atomic_write(path, {"media_pending": True})
+        real_replace = self.d.os.replace
+        calls = {"n": 0}
+
+        def flaky(src, dst):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise PermissionError(13, "sharing violation")
+            return real_replace(src, dst)
+        with mock.patch.object(self.d, "_REPLACE_RETRY_DELAYS",
+                               (0, 0, 0)), \
+                mock.patch.object(self.d.os, "replace", flaky):
+            self.d.atomic_write(path, {"media_pending": False})
+        self.assertEqual(calls["n"], 3)
+        self.assertFalse(json.loads(path.read_text())["media_pending"])
+
+    def test_load_json_survives_transient_sharing_violation(self):
+        path = self.tmp / "req.json"
+        path.write_text('{"media_pending": false}', encoding="utf-8")
+        real_read = pathlib.Path.read_text
+        calls = {"n": 0}
+
+        def flaky(self_path, *a, **kw):
+            if self_path == path:
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    raise PermissionError(13, "sharing violation")
+            return real_read(self_path, *a, **kw)
+        with mock.patch.object(pathlib.Path, "read_text", flaky):
+            status, value = self.d.load_json_status(path, None)
+        self.assertEqual(status, "ok")
+        self.assertFalse(value["media_pending"])
+
     def test_failed_write_leaks_no_tmp_and_keeps_original(self):
         path = self.tmp / "x.json"
         self.d.atomic_write(path, {"a": 1})

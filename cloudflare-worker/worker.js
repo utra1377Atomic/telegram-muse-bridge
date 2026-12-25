@@ -194,19 +194,25 @@ export class BridgeState {
 
     if (body.op === "recordUpdates" || body.op === "recordCapabilities") {
       const capabilities = Array.isArray(body.capabilities) ? body.capabilities : [];
+      const maxCapabilities = body.op === "recordUpdates" ? 1000 : 100;
+      if (capabilities.length > maxCapabilities) return { ok: false, reason: "too_many_capabilities" };
+      if (body.op === "recordUpdates" && body.maxUpdateId !== null &&
+          body.maxUpdateId !== undefined &&
+          (!Number.isSafeInteger(body.maxUpdateId) || body.maxUpdateId < 0)) {
+        return { ok: false, reason: "invalid" };
+      }
+      const valid = [];
       for (const cap of capabilities) {
-        if (!cap || typeof cap.kind !== "string" ||
+        if (!cap || !["fileid", "filepath", "inline_query", "callback_query", "join"].includes(cap.kind) ||
             typeof cap.digest !== "string" || !/^[a-f0-9]{64}$/.test(cap.digest)) {
           return { ok: false, reason: "invalid" };
         }
         const ttl = Number.isSafeInteger(cap.ttl) ? Math.min(604800, Math.max(60, cap.ttl)) : 86400;
-        this._set(`cap:${cap.kind}:${cap.digest}`, "1", now + ttl);
+        valid.push({ key: `cap:${cap.kind}:${cap.digest}`, ttl });
       }
+      for (const cap of valid) this._set(cap.key, "1", now + cap.ttl);
       if (body.op === "recordUpdates" && body.maxUpdateId !== null &&
           body.maxUpdateId !== undefined) {
-        if (!Number.isSafeInteger(body.maxUpdateId) || body.maxUpdateId < 0) {
-          return { ok: false, reason: "invalid" };
-        }
         const previous = this._get("tg:max_update_id", now);
         const prevNum = previous === null ? -1 : Number(previous);
         if (previous !== null && (!Number.isSafeInteger(prevNum) || prevNum < 0)) {
@@ -493,31 +499,29 @@ async function makeCapability(kind, value, ttl = 86400) {
 }
 
 async function collectUpdateCapabilities(update) {
-  const capabilities = [];
+  const capabilities = new Map();
+  const add = async (kind, value, ttl) => {
+    const cap = await makeCapability(kind, value, ttl);
+    if (cap) capabilities.set(`${cap.kind}:${cap.digest}`, cap);
+  };
   const visit = async (value, depth = 0) => {
     if (!value || typeof value !== "object" || depth > 12) return;
-    if (typeof value.file_id === "string") {
-      const cap = await makeCapability("fileid", value.file_id, 604800);
-      if (cap) capabilities.push(cap);
-    }
+    if (typeof value.file_id === "string") await add("fileid", value.file_id, 604800);
     for (const [key, child] of Object.entries(value)) {
       if ((key === "inline_query" || key === "callback_query") &&
           child && typeof child.id === "string") {
-        const cap = await makeCapability(key, child.id, 86400);
-        if (cap) capabilities.push(cap);
+        await add(key, child.id, 86400);
       }
       if (key === "chat_join_request" && child &&
           child.chat && child.chat.id !== undefined &&
           child.from && child.from.id !== undefined) {
-        const cap = await makeCapability("join",
-          String(child.chat.id) + ":" + String(child.from.id), 604800);
-        if (cap) capabilities.push(cap);
+        await add("join", String(child.chat.id) + ":" + String(child.from.id), 604800);
       }
       await visit(child, depth + 1);
     }
   };
   await visit(update);
-  return capabilities;
+  return [...capabilities.values()];
 }
 
 function updateAllowed(update, allow) {
@@ -757,6 +761,9 @@ export async function handleTgRequest(request, env, now = new Date(),
             // receiving the unallowlisted message body or sender metadata.
             visible.push({ update_id: item.update_id, bridge_filtered: true });
           }
+        }
+        if (capabilities.length > 1000) {
+          return json(413, { ok: false, description: "too many update capabilities in one batch" });
         }
         const recorded = await stateCall(env, {
           op: "recordUpdates",

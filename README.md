@@ -173,7 +173,9 @@ the real bot token only in the Cloudflare Worker Secret; the VM holds
 Cloudflare account token. A same-UID worker can still read and use those
 shared-secret capabilities. The supplied live Worker revision
 (`d2f19ea`) has broad Bot API proxy authority; the hardened Worker in this
-PR is not live until explicitly deployed and configured. See
+PR is not live until explicitly deployed and configured. The PR Worker
+uses a SQLite Durable Object for atomic replay/quota state rather than
+per-request KV writes; Free-plan quotas fail closed if exceeded. See
 [MUSE_SECURITY.md](MUSE_SECURITY.md). `inline_mode` defaults to
 `"disabled"`. Full procedure, evidence labels
 and honest NOT TESTED list: [MUSE_SETUP.md](MUSE_SETUP.md),

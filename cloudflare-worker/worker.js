@@ -222,7 +222,7 @@ export function parseRoute(pathname) {
     try { decoded = parts.map((p) => decodeURIComponent(p)); }
     catch { return null; }
     if (decoded.some((p) => p === "." || p === ".." ||
-        p.includes("/") || p.includes("\\\\") ||
+        p.includes("\\") ||
         [...p].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127))) {
       return null;
     }
@@ -238,11 +238,11 @@ async function verifyTgAuth(request, env, pathname, now) {
   const ts = request.headers.get("X-Bridge-Timestamp") || "";
   const nonce = request.headers.get("X-Bridge-Nonce") || "";
   const signature = request.headers.get("X-Bridge-Signature") || "";
-  if (!/^\\d{10}$/.test(ts) || !/^[a-f0-9]{32}$/.test(nonce) ||
+  if (!/^\d{10}$/.test(ts) || !/^[a-f0-9]{32}$/.test(nonce) ||
       !/^[a-f0-9]{64}$/.test(signature)) return false;
   const seconds = Number(ts);
   if (!Number.isSafeInteger(seconds) || Math.abs(Math.floor(now.getTime()/1000)-seconds) > 60) return false;
-  const canonical = [ts, nonce, request.method, pathname].join("\\n");
+  const canonical = [ts, nonce, request.method, pathname].join("\n");
   const key = await crypto.subtle.importKey(
     "raw", new TextEncoder().encode(env.TG_SHARED_SECRET),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);

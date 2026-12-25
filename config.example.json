@@ -1,5 +1,6 @@
 {
   "storage_encryption_enabled": false,
+  "delivery_intent_retention_days": 90,
   "allowed_user_ids": [
     123456789
   ],

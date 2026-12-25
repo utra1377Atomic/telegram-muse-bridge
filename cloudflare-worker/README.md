@@ -17,7 +17,7 @@ neither is a Cloudflare account credential.
 - The Worker allows only methods used by this daemon; arbitrary Bot API methods such as `setWebhook`, `deleteWebhook`, `logOut` and `close` are rejected. Chat-targeting methods are checked against `TG_ALLOWED_USER_IDS` / `TG_ALLOWED_CHAT_IDS` (comma-separated IDs copied from the daemon config). An empty allowlist fails closed.
 - `getUpdates` is filtered to allowlisted users/chats. `getFile` accepts only file IDs observed in an allowlisted update, and file downloads accept only paths issued by an authorized `getFile` call. Inline/callback answers are similarly bound to query IDs observed in authorized updates.
 - Method routes require POST; file routes require GET. Telegram request bodies are streamed and capped at 64 MiB.
-- Telegram calls are limited by per-minute and daily KV counters. KV is eventually consistent: rate, daily and nonce controls are best-effort brakes, not a linearizable ledger. A Durable Object or transactional store would be required for strict global replay exclusion and exact counters.
+- Telegram calls are limited by per-minute and daily counters in one SQLite-backed Durable Object. The nonce insert, counters, update cursor and capability checks run in a synchronous SQLite transaction; replay and counters are atomic within this single bot state object. This replaces per-request KV writes.
 - The shared secret is still a bearer capability for the methods and IDs in the allowlist. Anyone running malicious code as the same OS identity as the daemon can read it and use those capabilities; HMAC does not defend against that attacker. Rotate the secret after suspected compromise.
 
 ## AI surface
@@ -26,11 +26,11 @@ neither is a Cloudflare account credential.
 - The model is forced server-side. Inputs are limited to 40 messages, 16,000 chars/message, 64,000 total chars and 256 KiB body.
 - Thinking is enabled by default; only explicit `thinking:false` disables it.
 - Prompt injection remains a model/application concern: this Worker is a transport proxy, does not execute model output as tools, and does not send its environment secrets in the model payload. It cannot guarantee that model output is free of manipulative or unsafe content.
-- AI rate/daily KV counters are approximate and the daemon's own cap remains a second brake.
+- AI rate/daily counters use the same SQLite Durable Object and are atomic; the daemon's own persistent daily cap remains a second brake.
 
 ## Bindings and secrets
 
-Bindings: `AI` (Workers AI), `LIMITS` (KV namespace).
+Bindings: `AI` (Workers AI), `STATE` (SQLite-backed Durable Object class `BridgeState`). No KV namespace is used for per-request security state.
 
 Secrets (set in Cloudflare, never commit their values):
 - `AI_SHARED_SECRET`
@@ -50,6 +50,10 @@ Use:
 - environment `TELEGRAM_PROXY_SECRET=<TG_SHARED_SECRET>`
 
 The daemon signs Telegram proxy requests. Set `TG_ALLOWED_USER_IDS` and `TG_ALLOWED_CHAT_IDS` to the exact numeric IDs in the daemon's `allowed_user_ids` and `allowed_chat_ids`. Keep both environment variables in the protected service environment; never put them in Git, logs, or chat.
+
+## Free-tier usage boundary
+
+The state object adds no VPS or external database. Cloudflare documents SQLite-backed Durable Objects on Workers Free with daily free quotas (requests, rows read/written and storage); exceeding a Workers Free quota causes operations to fail rather than creating billable overage. Keep the account on Workers Free for a hard no-charge requirement, and monitor the Cloudflare usage dashboard. The configured request caps are application safeguards, not a billing guarantee if the account is moved to a paid plan.
 
 ## Deploying a new Worker version
 

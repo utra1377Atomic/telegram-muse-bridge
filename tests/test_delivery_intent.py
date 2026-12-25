@@ -190,6 +190,25 @@ class DeliveryIntentTests(unittest.TestCase):
             self.assertNotIn(b"sendMessage", self.journal.read_bytes())
         self.assertEqual(sent, [1])
 
+    def test_transport_exception_is_ambiguous_and_never_retried(self):
+        sent = []
+
+        def fail_after_possible_write():
+            sent.append("possibly-accepted")
+            raise OSError("connection reset after write")
+
+        with delivery_intent.scope("outbound:transport-error"):
+            first = delivery_intent.call(
+                "sendDocument", {"chat_id": 3}, (b"payload", "multipart"),
+                fail_after_possible_write)
+        self.assertTrue(first["ambiguous"])
+        with delivery_intent.scope("outbound:transport-error"):
+            second = delivery_intent.call(
+                "sendDocument", {"chat_id": 3}, (b"payload", "multipart"),
+                lambda: sent.append("duplicate") or {"ok": True})
+        self.assertTrue(second["ambiguous"])
+        self.assertEqual(sent, ["possibly-accepted"])
+
     def test_draft_prepared_intent_resumes_after_restart_with_stable_key(self):
         sent = []
 

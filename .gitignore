@@ -6,6 +6,7 @@ config.json.bak.*
 # Fast-path daily counter state (runtime only)
 fast_path_state.json
 .fast-path.env
+.telegram-proxy.env
 .env
 .env.*
 !.env.example

@@ -4,6 +4,7 @@
   ],
   "allowed_chat_ids": [],
   "bot_token": "PUT_YOUR_BOT_TOKEN_HERE_OR_USE_TELEGRAM_BOT_TOKEN_ENV",
+  "telegram_api_base": "https://api.telegram.org",
   "queue_dir": "./queue",
   "attachment_root": "outbox",
   "history_limit": 4,

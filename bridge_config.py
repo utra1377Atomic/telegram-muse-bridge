@@ -27,6 +27,11 @@ FAST_PATH_FORBIDDEN_KEYS = ("fast_path_api_key", "fast_path_key",
 DEFAULTS = {
     "allowed_user_ids": [], "allowed_chat_ids": [],
     "bot_token": "", "queue_dir": "./queue",
+    # Direct Bot API by default. Point at a proxy Worker
+    # (cloudflare-worker-telegram/) to keep the real bot token out
+    # of this machine: daemon then sends TELEGRAM_PROXY_SECRET
+    # (env only) and bot_token may stay empty.
+    "telegram_api_base": "https://api.telegram.org",
     "history_limit": 4, "history_char_cap": 600,
     "thinking_text": "thinking...", "rich_rtl": False,
     # typing = Telegram sendChatAction indicator (default),
@@ -86,11 +91,28 @@ def config_errors(cfg):
     """All schema/semantic errors for a merged config; [] == valid.
     Never includes the token value in any message."""
     errs = []
+    base = cfg.get("telegram_api_base")
+    proxy_mode = isinstance(base, str) and \
+        base.rstrip("/") != "https://api.telegram.org"
+    if not isinstance(base, str) or not base.strip() or len(base) > 2048:
+        errs.append("telegram_api_base must be a non-empty https URL")
+    else:
+        p = urlparse(base)
+        if p.scheme != "https" or not p.hostname or p.username \
+                or p.password or p.query or p.fragment \
+                or any(c.isspace() or ord(c) < 0x20 for c in base):
+            errs.append("telegram_api_base must be a plain https:// URL "
+                        "without credentials, query or fragment")
     tok = cfg.get("bot_token")
-    if not isinstance(tok, str) or not TOKEN_RE.fullmatch(tok or ""):
+    if not proxy_mode and (not isinstance(tok, str)
+                           or not TOKEN_RE.fullmatch(tok or "")):
         errs.append("bot_token missing/placeholder/malformed: set a real "
                     "token via TELEGRAM_BOT_TOKEN env (preferred) or "
                     "config bot_token, format '<digits>:<30+ chars>'")
+    if proxy_mode and isinstance(tok, str) and TOKEN_RE.fullmatch(tok or ""):
+        errs.append("bot_token must be empty in proxy mode "
+                    "(telegram_api_base set): the real token belongs "
+                    "only in the proxy Worker secret")
     for key in ("allowed_user_ids", "allowed_chat_ids"):
         v = cfg.get(key)
         if not isinstance(v, list) or any(

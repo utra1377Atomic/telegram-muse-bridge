@@ -59,13 +59,17 @@ export FAST_PATH_API_KEY="<your key>"
 
 Add to `config.json` (keep the file 0600; back it up first):
 
-Worker-proxy route:
+Single-Worker route (AI at `/ai/...`, Telegram proxy at `/tg/...`;
+owner sets `TELEGRAM_BOT_TOKEN` as a Worker secret in the dashboard,
+daemon env holds only `FAST_PATH_API_KEY` + `TELEGRAM_PROXY_SECRET`):
 
 ```json
 "fast_path_enabled": true,
 "fast_path_provider": "custom",
 "fast_path_model": "@cf/qwen/qwen3.8-27b",
-"fast_path_base_url": "https://telegram-bridge-ai.<subdomain>.workers.dev/v1",
+"fast_path_base_url": "https://telegram-bridge.<subdomain>.workers.dev/ai/v1",
+"telegram_api_base": "https://telegram-bridge.<subdomain>.workers.dev/tg",
+"bot_token": "",
 "fast_path_timeout_seconds": 20,
 "fast_path_max_concurrency": 2,
 "fast_path_max_output_tokens": 1024,

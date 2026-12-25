@@ -16,7 +16,8 @@
 > `tests/test_worker_proxy.py` (source invariants + node simulation
 > of `cloudflare-worker/worker.test.mjs`, 8 cases: auth, caps,
 > validation, clean 502) → **343 OK** locally. Worker
-> `telegram-bridge-ai` deployed with AI binding (no API token);
+> `telegram-bridge` (single Worker: AI + Telegram proxy)
+> deployed with AI binding (no API token);
 > live checks: `/health` 200, wrong secret 401, real Persian
 > completion 200 in ~3.7 s via curl and ~2.7 s through the daemon's
 > own `fast_path` adapter (explicit User-Agent required —

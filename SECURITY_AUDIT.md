@@ -109,8 +109,12 @@ by cleanup).
 
 ## Addendum — Worker proxy, no Cloudflare token in the VM (2026-12-25)
 
-- **Design:** `cloudflare-worker/` (`telegram-bridge-ai`) exposes
-  OpenAI-compatible `POST /v1/chat/completions` and calls
+- **Design:** `cloudflare-worker/` (`telegram-bridge`, ONE Worker)
+  exposes OpenAI-compatible `POST /ai/v1/chat/completions` and the
+  Telegram Bot API proxy `/tg/bot<secret>/<method>` (real bot token
+  only as the owner-set `TELEGRAM_BOT_TOKEN` Worker secret; two
+  distinct shared secrets, `AI_SHARED_SECRET`/`TG_SHARED_SECRET`,
+  so one leak does not grant the other surface) and calls
   `@cf/qwen/qwen3.8-27b` through the internal Workers AI binding
   (`env.AI`). No Cloudflare API token exists in code, config, the VM,
   or reports. The earlier Qwen3-30B-A3B candidate was deprecated and

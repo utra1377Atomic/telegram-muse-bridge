@@ -126,22 +126,24 @@ def validate_config(cfg):
         raise SystemExit("FATAL: invalid bridge config:\n- " + "\n- ".join(errs))
     return cfg
 def _load_fast_path_env():
-    """Load FAST_PATH_* from .fast-path.env next to config when the
-    process environment lacks them (hook-spawned daemon has no shell
-    env). Only FAST_PATH_* keys; existing env wins; never logged."""
-    env_path = BRIDGE / ".fast-path.env"
-    try:
-        lines = env_path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return
-    for line in lines:
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+    """Load FAST_PATH_* / TELEGRAM_PROXY_SECRET from env files next to
+    config when the process environment lacks them (hook-spawned
+    daemon has no shell env). Existing env wins; never logged."""
+    for name in (".fast-path.env", ".telegram-proxy.env"):
+        try:
+            lines = (BRIDGE / name).read_text(encoding="utf-8").splitlines()
+        except OSError:
             continue
-        key, _, value = line.partition("=")
-        key = key.strip()
-        if key.startswith("FAST_PATH_") and key not in os.environ:
-            os.environ[key] = value.strip().strip('"').strip("'")
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            if (key.startswith("FAST_PATH_")
+                    or key == "TELEGRAM_PROXY_SECRET") \
+                    and key not in os.environ:
+                os.environ[key] = value.strip().strip('"').strip("'")
 
 _load_fast_path_env()
 CFG = load_config()
@@ -182,7 +184,16 @@ try:
         os.chmod(ATTACHMENT_ROOT, 0o700)
 except Exception:
     pass
-TOKEN = CFG["bot_token"] if isinstance(CFG.get("bot_token"), str) else ""
+# Telegram API base: direct (default) or a proxy Worker that holds
+# the real bot token as its own secret. In proxy mode the daemon
+# sends only the revocable TELEGRAM_PROXY_SECRET in the token
+# position and never holds the real token.
+API_BASE = (CFG.get("telegram_api_base") or "https://api.telegram.org")
+API_BASE = API_BASE.rstrip("/") if isinstance(API_BASE, str) \
+    else "https://api.telegram.org"
+PROXY_MODE = API_BASE != "https://api.telegram.org"
+TOKEN = (os.environ.get("TELEGRAM_PROXY_SECRET") or "") if PROXY_MODE \
+    else (CFG["bot_token"] if isinstance(CFG.get("bot_token"), str) else "")
 LOG_PATH = BRIDGE / "daemon.log"
 STATUS_PATH = BRIDGE / "status.json"
 CANCELLED_PATH = BRIDGE / "cancelled.json"
@@ -218,9 +229,10 @@ def scrub(text):
     t = str(text)
     if TOKEN:
         t = t.replace(TOKEN, "<redacted>").replace(f"bot{TOKEN}", "bot<redacted>")
-    _fp_key = os.environ.get("FAST_PATH_API_KEY") or ""
-    if _fp_key:
-        t = t.replace(_fp_key, "<redacted>")
+    for _k in (os.environ.get("FAST_PATH_API_KEY") or "",
+               os.environ.get("TELEGRAM_PROXY_SECRET") or ""):
+        if _k:
+            t = t.replace(_k, "<redacted>")
     t = re.sub(r"bot\d{5,}:[\w-]{20,}", "bot<redacted>", t)
     # A bare bot token of ANY bot (not only ours, not only bot-prefixed).
     t = re.sub(r"\b\d{5,}:[\w-]{30,}\b", "<redacted>", t)
@@ -396,16 +408,21 @@ def _scrub_payload(value):
 
 
 def api(method, payload=None, timeout=35, multipart=None):
-    url = f"https://api.telegram.org/bot{TOKEN}/{method}"
+    url = f"{API_BASE}/bot{TOKEN}/{method}"
     if payload is not None:
         payload = _scrub_payload(payload)
     if multipart:
         data, ctype = multipart
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": ctype})
+        req = urllib.request.Request(url, data=data, headers={
+            "Content-Type": ctype,
+            # workers.dev 403s (error 1010) the default Python-urllib UA;
+            # required when telegram_api_base is the proxy Worker.
+            "User-Agent": "telegram-muse-bridge/daemon"})
     else:
         data = json.dumps(payload or {}).encode()
-        req = urllib.request.Request(url, data=data,
-                                     headers={"Content-Type": "application/json"})
+        req = urllib.request.Request(url, data=data, headers={
+            "Content-Type": "application/json",
+            "User-Agent": "telegram-muse-bridge/daemon"})
     try:
         with _OPENER.open(req, timeout=timeout) as r:
             body = r.read(_API_MAX_BYTES + 1)
@@ -2212,7 +2229,7 @@ def download_media(msg, rid):
         if ext not in _MEDIA_EXTS:
             ext = ".bin"
         dest = QUEUE / "media" / f"{rid}{ext}"
-        url = f"https://api.telegram.org/file/bot{TOKEN}/{fp}"
+        url = f"{API_BASE}/file/bot{TOKEN}/{fp}"
         total = 0
         # Stream to a tmp file in the SAME directory, fsync, then
         # os.replace: a crash mid-download never leaves a partial file
@@ -2223,7 +2240,9 @@ def download_media(msg, rid):
             if remaining <= 0:
                 return {"kind": kind, "file_id": fid,
                         "error": "media download deadline exceeded"}
-            with _OPENER.open(url, timeout=min(60, remaining)) as resp:
+            dl_req = urllib.request.Request(
+                url, headers={"User-Agent": "telegram-muse-bridge/daemon"})
+            with _OPENER.open(dl_req, timeout=min(60, remaining)) as resp:
                 # Tighten the socket timeout as the deadline nears so
                 # a slow-drip sender cannot hold a download slot past
                 # the overall deadline one tiny chunk at a time.
@@ -6185,6 +6204,12 @@ def main():
         validate_config(CFG)  # loud exit on placeholder/malformed config
     except SystemExit as e:
         print(e, file=sys.stderr, flush=True)
+        return 78
+    if PROXY_MODE and not TOKEN:
+        print("FATAL: telegram_api_base proxy mode requires "
+              "TELEGRAM_PROXY_SECRET in the daemon environment "
+              "(or .telegram-proxy.env, mode 0600).", file=sys.stderr,
+              flush=True)
         return 78
     try:
         if CONFIG_PATH.exists():

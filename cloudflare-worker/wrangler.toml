@@ -1,0 +1,21 @@
+# telegram-bridge-ai — Workers AI proxy for the bridge fast path.
+# The shared secret is NOT here: set it with
+#   wrangler secret put SHARED_SECRET
+# and give the same value to the daemon as FAST_PATH_API_KEY.
+name = "telegram-bridge-ai"
+main = "worker.js"
+compatibility_date = "2025-12-01"
+workers_dev = true
+
+[ai]
+binding = "AI"
+
+[[kv_namespaces]]
+binding = "LIMITS"
+# Replace with your namespace id (wrangler kv namespace create LIMITS).
+id = "<KV_NAMESPACE_ID>"
+
+[vars]
+MODEL = "@cf/qwen/qwen3.8-27b"
+DAILY_CAP = "400"
+RATE_PER_MIN = "20"

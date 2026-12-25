@@ -61,6 +61,7 @@ def load_daemon(tmp, overrides=None):
     tmp = pathlib.Path(tmp)
     shutil.copy(ROOT / "daemon.py", tmp / "daemon.py")
     shutil.copy(ROOT / "bridge_config.py", tmp / "bridge_config.py")
+    shutil.copy(ROOT / "storage_crypto.py", tmp / "storage_crypto.py")
     cfg = dict(_BASE_CONFIG)
     cfg.update(overrides or {})
     (tmp / "config.json").write_text(json.dumps(cfg), encoding="utf-8")

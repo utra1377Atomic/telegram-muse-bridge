@@ -160,10 +160,10 @@ test("BridgeState: nonce, quota, cursor and capability operations are atomic", a
   const state = ns.instance;
   const now = 1800000000;
   async function op(body) {
-    const response = await state.fetch("https://state.internal/op", {
+    const response = await state.fetch(new Request("https://state.internal/op", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ now, ...body }),
-    });
+    }));
     return response.json();
   }
   const first = await op({

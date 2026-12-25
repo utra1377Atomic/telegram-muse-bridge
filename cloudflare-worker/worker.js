@@ -359,20 +359,53 @@ async function hasOpaqueId(env, kind, value) {
 
 function updateAllowed(update, allow) {
   if (!update || typeof update !== "object") return false;
-  for (const value of Object.values(update)) {
-    if (!value || typeof value !== "object") continue;
-    const chatId = value.chat && value.chat.id;
-    if (chatId !== undefined && allowedChatId(chatId, allow)) return true;
-    const userIds = [
-      value.from && value.from.id,
-      value.user && value.user.id,
-      value.new_chat_member && value.new_chat_member.user && value.new_chat_member.user.id,
-      value.old_chat_member && value.old_chat_member.user && value.old_chat_member.user.id,
-      value.voter_chat && value.voter_chat.id,
-      value.actor_chat && value.actor_chat.id,
-      value.business_connection && value.business_connection.user && value.business_connection.user.id,
-    ];
-    if (userIds.some((id) => id !== undefined && allow.users.has(String(id)))) return true;
+  const entry = Object.entries(update).find(([key, value]) =>
+    key !== "update_id" && value && typeof value === "object");
+  if (!entry) return false;
+  const [kind, value] = entry;
+  const user = value.from && value.from.id;
+  const userAllowed = user !== undefined && allow.users.has(String(user));
+  const chat = value.chat && value.chat.id;
+  const chatAllowed = chat !== undefined && allow.chats.has(String(chat));
+  const privateChatAllowed = chat !== undefined && user !== undefined &&
+    String(chat) === String(user) && userAllowed;
+
+  if (["message", "edited_message", "business_message",
+       "edited_business_message"].includes(kind)) {
+    return userAllowed && (chatAllowed || privateChatAllowed);
+  }
+  if (["inline_query", "chosen_inline_result", "callback_query",
+       "purchased_paid_media", "subscription"].includes(kind)) {
+    return userAllowed;
+  }
+  if (kind === "poll_answer") {
+    const voterChat = value.voter_chat && value.voter_chat.id;
+    return userAllowed || (voterChat !== undefined &&
+      allow.chats.has(String(voterChat)));
+  }
+  if (kind === "message_reaction") {
+    const actorChat = value.actor_chat && value.actor_chat.id;
+    return (userAllowed && chatAllowed) ||
+      (actorChat !== undefined && chatAllowed);
+  }
+  if (kind === "chat_member") {
+    const member = value.new_chat_member && value.new_chat_member.user &&
+      value.new_chat_member.user.id;
+    const oldMember = value.old_chat_member && value.old_chat_member.user &&
+      value.old_chat_member.user.id;
+    return chatAllowed || (userAllowed && (member !== undefined ||
+      oldMember !== undefined));
+  }
+  if (kind === "chat_join_request") {
+    return chatAllowed || userAllowed;
+  }
+  if (kind === "my_chat_member" || kind === "business_connection") {
+    const owner = value.user && value.user.id;
+    return chatAllowed || userAllowed ||
+      (owner !== undefined && allow.users.has(String(owner)));
+  }
+  if (kind === "stopped_message_generation") {
+    return chatAllowed || privateChatAllowed;
   }
   return false;
 }

@@ -1920,6 +1920,24 @@ class EncryptedStorageIntegrationTests(BridgeTestCase):
         self.key_patch.start()
         self.addCleanup(self.key_patch.stop)
 
+    def test_worker_facing_request_file_remains_plaintext(self):
+        path = self.d.QUEUE / "requests" / "worker-readable.json"
+        value = {"text": "Muse worker reads this directly", "chat_id": USER}
+        self.d.atomic_write(path, value)
+        raw = path.read_bytes()
+        self.assertFalse(self.d.storage_crypto.is_envelope(raw))
+        self.assertEqual(json.loads(raw.decode("utf-8")), value)
+
+    def test_missing_key_aborts_migration_before_touching_files(self):
+        path = self.d.QUEUE / "outbound" / "legacy-before-key.json"
+        path.write_text('{"text":"preserve"}', encoding="utf-8")
+        before = path.read_bytes()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BRIDGE_STORAGE_KEY", None)
+            with self.assertRaises(self.d.storage_crypto.StorageKeyMissing):
+                self.d.migrate_encrypted_storage()
+        self.assertEqual(path.read_bytes(), before)
+
     def test_queue_json_is_encrypted_and_round_trips(self):
         path = self.d.QUEUE / "replies" / "encrypted.json"
         value = {"text": "private queue content", "chat_id": USER}

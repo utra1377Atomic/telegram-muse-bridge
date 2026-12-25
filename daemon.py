@@ -5108,6 +5108,39 @@ def sweep_inline_deadlines(now=None):
         _inline_pending_hint = found | (current - (hint or set()))
     return swept
 
+def _cleanup_outbox_owned(rid):
+    """Remove only daemon-owned ciphertext for a terminal request.
+
+    User/Muse source paths are deliberately never followed or deleted.
+    """
+    if not isinstance(rid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", rid):
+        return 0
+    root = (QUEUE / "outbox-owned").resolve()
+    target = root / rid
+    try:
+        target.resolve().relative_to(root)
+    except Exception:
+        return 0
+    removed = 0
+    try:
+        for item in target.iterdir():
+            try:
+                if item.is_file() and item.suffix == ".enc" and not item.is_symlink():
+                    item.unlink()
+                    removed += 1
+            except OSError as e:
+                log(f"could not clean daemon-owned Outbox object {rid}: {scrub(str(e))[:100]}")
+        try:
+            target.rmdir()
+        except OSError:
+            pass
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log(f"could not inspect daemon-owned Outbox directory {rid}: {scrub(str(e))[:100]}")
+    return removed
+
+
 def _cleanup_cancelled(rid, path=None):
     if path is not None:
         path.unlink(missing_ok=True)
@@ -5119,6 +5152,7 @@ def _cleanup_cancelled(rid, path=None):
     clear_thinking(rid)
     clear_draft_for_request(rid)
     _delete_request_media(rid)
+    _cleanup_outbox_owned(rid)
 
 
 def _deliver_text_part(path, data, st, rid, chat_id, thread, reply_to,
@@ -5493,6 +5527,7 @@ def deliver_reply(path):
     (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
     (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
     _delete_request_media(rid)
+    _cleanup_outbox_owned(rid)
     log(f"delivered reply {rid}")
     return True
 
@@ -5590,6 +5625,7 @@ def deliver_outbound(path):
     with _mem_delivery_lock:
         _mem_delivery.pop(rid, None)
     path.unlink(missing_ok=True)
+    _cleanup_outbox_owned(rid)
     log(f"delivered outbound {rid}")
     return True
 

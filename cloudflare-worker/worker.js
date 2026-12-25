@@ -201,6 +201,16 @@ export class BridgeState {
           (!Number.isSafeInteger(body.maxUpdateId) || body.maxUpdateId < 0)) {
         return { ok: false, reason: "invalid" };
       }
+      let previous = null;
+      let prevNum = -1;
+      if (body.op === "recordUpdates" && body.maxUpdateId !== null &&
+          body.maxUpdateId !== undefined) {
+        previous = this._get("tg:max_update_id", now);
+        prevNum = previous === null ? -1 : Number(previous);
+        if (previous !== null && (!Number.isSafeInteger(prevNum) || prevNum < 0)) {
+          return { ok: false, reason: "invalid" };
+        }
+      }
       const valid = [];
       for (const cap of capabilities) {
         if (!cap || !["fileid", "filepath", "inline_query", "callback_query", "join"].includes(cap.kind) ||
@@ -213,11 +223,6 @@ export class BridgeState {
       for (const cap of valid) this._set(cap.key, "1", now + cap.ttl);
       if (body.op === "recordUpdates" && body.maxUpdateId !== null &&
           body.maxUpdateId !== undefined) {
-        const previous = this._get("tg:max_update_id", now);
-        const prevNum = previous === null ? -1 : Number(previous);
-        if (previous !== null && (!Number.isSafeInteger(prevNum) || prevNum < 0)) {
-          return { ok: false, reason: "invalid" };
-        }
         this._set("tg:max_update_id", String(Math.max(prevNum, body.maxUpdateId)), null);
       }
       return { ok: true };
@@ -762,14 +767,17 @@ export async function handleTgRequest(request, env, now = new Date(),
             visible.push({ update_id: item.update_id, bridge_filtered: true });
           }
         }
-        if (capabilities.length > 1000) {
+        const uniqueCapabilities = [...new Map(
+          capabilities.map((cap) => [`${cap.kind}:${cap.digest}`, cap])
+        ).values()];
+        if (uniqueCapabilities.length > 1000) {
           return json(413, { ok: false, description: "too many update capabilities in one batch" });
         }
         const recorded = await stateCall(env, {
           op: "recordUpdates",
           now: Math.floor(now.getTime() / 1000),
           maxUpdateId,
-          capabilities,
+          capabilities: uniqueCapabilities,
         });
         if (!recorded.ok) return json(503, { ok: false, description: "update capability/cursor persistence failed" });
       } catch {

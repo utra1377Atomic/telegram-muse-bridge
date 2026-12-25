@@ -675,6 +675,28 @@ class QueueCapacityAndTTLTests(RecoveryTestCase):
         self.assertEqual(self.d._expire_stale_requests(now=now), 1)
         self.assertTrue(self.d.is_cancelled(rid))
 
+    def test_ttl_does_not_expire_queued_or_inflight_media_download(self):
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "old media",
+            "media_pending": True, "created_ts": now - 7200})
+        with self.d._media_queue_lock:
+            self.d._media_queued.add(rid)
+        self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+        self.assertTrue((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+
+        with self.d._media_queue_lock:
+            self.d._media_queued.discard(rid)
+        with self.d._media_inflight_lock:
+            self.d._media_inflight.add(rid)
+        self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+        self.assertTrue((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+        with self.d._media_inflight_lock:
+            self.d._media_inflight.discard(rid)
+
+        self.assertEqual(self.d._expire_stale_requests(now=now), 1)
+        self.assertTrue(self.d.is_cancelled(rid))
+
     def test_ttl_does_not_expire_a_claim_created_after_initial_scan(self):
         now = time.time()
         rid = self.write_request({

@@ -19,3 +19,6 @@ DAILY_CAP = "400"
 AI_RATE_PER_MIN = "20"
 TG_RATE_PER_MIN = "600"
 TG_DAILY_CAP = "10000"
+# Required, comma-separated numeric IDs copied from daemon allowed_user_ids / allowed_chat_ids.
+TG_ALLOWED_USER_IDS = ""
+TG_ALLOWED_CHAT_IDS = ""

@@ -350,8 +350,8 @@ class TestClaimAndDelivery(FastPathBase):
         rid, _req = self.queue()
         self.assertEqual(d._fast_scan_once(), 1)
         reply = json.loads(
-            (d.QUEUE / "replies" / f"{rid}.json").read_text())
-        claim = (d.QUEUE / "claims" / f"{rid}.claim").read_text()
+            (d.QUEUE / "replies" / f"{rid}.json").read_text(encoding="utf-8"))
+        claim = (d.QUEUE / "claims" / f"{rid}.claim").read_text(encoding="utf-8")
         self.assertEqual(reply["claim_token"], claim.split()[1])
         self.assertEqual(reply["text"], "پاسخ سریع")
 
@@ -376,7 +376,7 @@ class TestClaimAndDelivery(FastPathBase):
         self.assertFalse((d.QUEUE / "replies" / f"{rid}.json").exists())
         # The other owner's claim is untouched; request remains.
         self.assertIn("othertoken",
-                      (d.QUEUE / "claims" / f"{rid}.claim").read_text())
+                      (d.QUEUE / "claims" / f"{rid}.claim").read_text(encoding="utf-8"))
         self.assertTrue((d.QUEUE / "requests" / f"{rid}.json").exists())
 
     def test_long_reply_uses_existing_chunking_delivery(self):
@@ -414,7 +414,7 @@ class TestClaimAndDelivery(FastPathBase):
             t.join()
         for i, rid in enumerate(rids):
             reply = json.loads(
-                (d.QUEUE / "replies" / f"{rid}.json").read_text())
+                (d.QUEUE / "replies" / f"{rid}.json").read_text(encoding="utf-8"))
             self.assertEqual(reply["text"], f"جواب: سؤال {i}")
         self.assertGreater(mock.max_active, 1)
 
@@ -483,7 +483,7 @@ class TestQuotaAndContext(FastPathBase):
         rid1, _ = self.queue("یک")
         rid2, _ = self.queue("دو")
         self.assertEqual(d._fast_scan_once(), 1)
-        state = json.loads(d._FAST_STATE_PATH.read_text())
+        state = json.loads(d._FAST_STATE_PATH.read_text(encoding="utf-8"))
         self.assertEqual(state["count"], 1)
         self.assertFalse((d.QUEUE / "claims" / f"{rid2}.claim").exists())
         self.assertTrue((d.QUEUE / "requests" / f"{rid2}.json").exists())
@@ -494,7 +494,7 @@ class TestQuotaAndContext(FastPathBase):
             {"date": "2000-01-01", "count": 99}))
         self.queue()
         self.assertEqual(d._fast_scan_once(), 1)
-        state = json.loads(d._FAST_STATE_PATH.read_text())
+        state = json.loads(d._FAST_STATE_PATH.read_text(encoding="utf-8"))
         self.assertEqual(state["count"], 1)
         self.assertNotEqual(state["date"], "2000-01-01")
 

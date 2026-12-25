@@ -122,7 +122,21 @@ async function tgReq(path, env, options = {}) {
     method, headers, ...(method === "POST" ? { body: options.body ?? "{}" } : {}),
   });
 }
-test("TG: only daemon-required Bot API methods and safe file paths route", () => {
+test("TG: all daemon-used methods route and privileged unneeded methods are denied", () => {
+  const daemonMethods = [
+    "getMe", "getUpdates", "getFile", "sendMessage", "sendChatAction",
+    "sendPhoto", "sendVideo", "sendVoice", "sendAudio", "sendAnimation",
+    "sendSticker", "sendVideoNote", "sendDocument", "sendLocation",
+    "sendVenue", "sendContact", "sendPoll", "sendDice", "setMessageReaction",
+    "editMessageReplyMarkup", "editMessageCaption", "editMessageText",
+    "approveChatJoinRequest", "declineChatJoinRequest", "copyMessage",
+    "forwardMessage", "deleteMessage", "pinChatMessage", "unpinChatMessage",
+    "sendMediaGroup", "setMyCommands", "answerInlineQuery", "answerCallbackQuery",
+    "sendRichMessage", "sendRichMessageDraft", "setChatMenuButton",
+  ];
+  for (const method of daemonMethods) {
+    assert.deepEqual(parseRoute(`/tg/api/${method}`), { kind: "method", method });
+  }
   assert.deepEqual(parseRoute("/tg/api/sendMessage"), { kind: "method", method: "sendMessage" });
   assert.equal(parseRoute("/tg/api/setWebhook"), null);
   assert.equal(parseRoute("/tg/api/getMe?x=1"), null);

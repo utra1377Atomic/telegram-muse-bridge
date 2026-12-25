@@ -50,6 +50,7 @@ DEFAULTS = {
     "delivery_transient_max_attempts": 60,
     "delivery_transient_max_seconds": 86400,
     "allow_hardlinked_attachments": False,
+    "storage_encryption_enabled": False,
     "game_url": "",
     # Fast path: OFF by default; enabling needs provider+model (+
     # base_url for cloudflare/custom) and FAST_PATH_API_KEY in env.
@@ -153,7 +154,8 @@ def config_errors(cfg):
     if cfg.get("inline_mode") not in ("echo", "queue", "disabled"):
         errs.append("inline_mode must be 'echo', 'queue' or 'disabled'")
     for key in ("rich_rtl", "streaming_enabled", "draft_can_stop",
-                "store_raw_updates", "allow_hardlinked_attachments"):
+                "store_raw_updates", "allow_hardlinked_attachments",
+                "storage_encryption_enabled"):
         if not isinstance(cfg.get(key), bool):
             errs.append(f"{key} must be true or false")
     gu = cfg.get("game_url")

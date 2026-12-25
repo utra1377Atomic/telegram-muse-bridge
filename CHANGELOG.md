@@ -1,3 +1,15 @@
+## [Unreleased]
+
+- Add opt-in versioned AES-256-GCM encryption for daemon-owned queue JSON
+  (replies, outbound, failed, drafts) and history.jsonl, with restart-safe
+  per-file atomic migration from legacy plaintext.
+- Preserve the plaintext queue/requests contract because Muse reads those
+  files directly; raw downloaded media and staged outbox attachments are
+  also not encrypted in this first subset.
+- Require BRIDGE_STORAGE_KEY (base64 32 random bytes) when encryption is
+  enabled; wrong-key startup fails closed, authenticated tampering is treated
+  as corrupt, and same-UID isolation is not claimed.
+
 # Changelog
 
 ## Worker proxy hardening — PR branch only, not deployed

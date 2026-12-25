@@ -6,7 +6,7 @@
 //   only AI_SHARED_SECRET: random, single-purpose, revocable; its
 //   compromise costs only this Worker's capped free AI quota.
 //
-// /tg/bot<secret>/<method> and /tg/file/bot<secret>/<file_path>
+// /tg/api/<method> and /tg/file/<file_path>
 //   Telegram Bot API proxy. The real bot token lives ONLY as the
 //   TELEGRAM_BOT_TOKEN Worker secret (set by the owner in the
 //   Cloudflare dashboard). The daemon sends TG_SHARED_SECRET in the
@@ -15,10 +15,10 @@
 //   bot's API access until rotated — not a Cloudflare credential.
 //
 // The two shared secrets are deliberately distinct: leaking one
-// does not grant the other surface. Bindings: AI, LIMITS (KV rate
-// counters, ai:/tg: key prefixes), AI_SHARED_SECRET,
+// does not grant the other surface. Bindings: AI, STATE (SQLite-backed
+// Durable Object for atomic replay/quota/capability state), AI_SHARED_SECRET,
 // TG_SHARED_SECRET, TELEGRAM_BOT_TOKEN (secrets), MODEL, DAILY_CAP,
-// AI_RATE_PER_MIN, TG_RATE_PER_MIN (plain text).
+// AI_RATE_PER_MIN, TG_RATE_PER_MIN, TG_DAILY_CAP (plain text).
 // Message content and tokens are never logged or echoed.
 
 const DEFAULT_MODEL = "@cf/qwen/qwen3.8-27b";
@@ -580,25 +580,7 @@ function updateAllowed(update, allow) {
   return false;
 }
 
-async function rememberUpdateCapabilities(update, env) {
-  const visit = async (value, depth = 0) => {
-    if (!value || typeof value !== "object" || depth > 12) return;
-    if (typeof value.file_id === "string") await cacheOpaqueId(env, "fileid", value.file_id);
-    for (const [key, child] of Object.entries(value)) {
-      if ((key === "inline_query" || key === "callback_query") &&
-          child && typeof child.id === "string") {
-        await cacheOpaqueId(env, key, child.id);
-      }
-      if (key === "chat_join_request" && child &&
-          child.chat && child.chat.id !== undefined &&
-          child.from && child.from.id !== undefined) {
-        await cacheJoinCapability(env, child.chat.id, child.from.id);
-      }
-      await visit(child, depth + 1);
-    }
-  };
-  await visit(update);
-}
+
 export async function handleTgRequest(request, env, now = new Date(),
                                     fetchFn = fetch) {
   const url = new URL(request.url);

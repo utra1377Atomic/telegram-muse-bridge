@@ -260,6 +260,32 @@ test("TG: multipart upload enforces the same chat allowlist", async () => {
   const result = await handleRequest(request, env, new Date(), async () => new Response('{"ok":true}', { status: 200 }));
   assert.equal(result.status, 200);
 });
+test("TG: join approvals are limited to a join request observed in an authorized update", async () => {
+  const env = tgEnv();
+  const now = new Date();
+  const updates = await tgReq("/tg/api/getUpdates", env, { now });
+  const result = await handleRequest(updates, env, now, async () => new Response(JSON.stringify({
+    ok: true, result: [
+      { update_id: 7, chat_join_request: { chat: { id: -200 }, from: { id: 1 }, date: 1 } },
+    ],
+  }), { status: 200, headers: { "Content-Type": "application/json" } }));
+  assert.equal((await result.json()).result.length, 1);
+  const approved = await tgReq("/tg/api/approveChatJoinRequest", env, {
+    now, body: JSON.stringify({ chat_id: -200, user_id: 1 }),
+  });
+  let forwarded = false;
+  const response = await handleRequest(approved, env, now, async () => {
+    forwarded = true;
+    return new Response('{"ok":true}', { status: 200 });
+  });
+  assert.equal(response.status, 200);
+  assert.equal(forwarded, true);
+  const forged = await tgReq("/tg/api/approveChatJoinRequest", env, {
+    now, body: JSON.stringify({ chat_id: -201, user_id: 1 }),
+  });
+  assert.equal((await handleRequest(forged, env, now, async () => new Response("{}"))).status, 403);
+});
+
 test("TG: inline and callback answer IDs must come from an allowlisted update", async () => {
   const env = tgEnv();
   const now = new Date();

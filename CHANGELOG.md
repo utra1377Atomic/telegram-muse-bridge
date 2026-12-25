@@ -1,5 +1,30 @@
 # Changelog
 
+## Worker proxy hardening — PR branch only, not deployed
+
+Integrated the operator-supplied single Worker source (`d2f19ea`) selectively
+into `feat/production-hardening-1.2.0`; did not merge the divergent source
+branch wholesale and did not deploy to Cloudflare.
+
+- Unified the Worker deployment as `telegram-bridge`, with Workers AI at
+  `/ai/v1` and Telegram proxy at `/tg`.
+- Added daemon proxy mode using `TELEGRAM_PROXY_SECRET`, Authorization
+  headers, timestamp/HMAC signatures and per-request nonces; the real
+  `TELEGRAM_BOT_TOKEN` remains a Worker Secret and is not placed in the
+  daemon URL.
+- Restricted Telegram methods, HTTP verbs, user/chat destinations, inbound
+  `getUpdates`, file IDs/paths and inline/callback/join capabilities.
+- Added per-minute/daily caps and fail-closed KV handling. KV counters and
+  nonce replay cache are best-effort, not linearizable.
+- Added Worker abuse/regression tests, daemon signature tests, migration
+  documentation and a full-history Gitleaks CI job.
+
+The old deployed Worker (`d2f19ea`) is not modified. The new daemon proxy
+protocol is not compatible with that old Worker revision; a coordinated,
+operator-approved deployment is required. CI is the only evidence for
+branch code; no live Telegram/Cloudflare test is claimed.
+
+
 ## Production-hardening branch — 2026-12-25
 
 Current branch: `feat/production-hardening-1.2.0`.

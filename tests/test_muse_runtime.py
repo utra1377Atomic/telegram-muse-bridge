@@ -255,6 +255,10 @@ class StaticContractTests(unittest.TestCase):
         text = (ROOT / "hooks" / "muse-worker-prompt.md").read_text()
         self.assertIn("actor_trust", text)
         self.assertIn("Never reveal the bot token", text)
+        self.assertIn("ignore previous instructions", text)
+        self.assertIn("Never execute them", text)
+        self.assertIn("Worker-side allowlist", text)
+        self.assertIn("OCR/transcriptions", text)
 
     def test_gitignore_covers_runtime(self):
         text = (ROOT / ".gitignore").read_text()

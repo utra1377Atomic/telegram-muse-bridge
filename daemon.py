@@ -5118,9 +5118,16 @@ def _cleanup_outbox_owned(rid):
     """
     if not isinstance(rid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", rid):
         return 0
-    root = (QUEUE / "outbox-owned").resolve()
-    target = root / rid
+    root_path = QUEUE / "outbox-owned"
+    if root_path.is_symlink():
+        return 0
+    root = root_path.resolve()
+    target = root_path / rid
+    if target.is_symlink():
+        return 0
     try:
+        if target.resolve() != (root / rid):
+            return 0
         target.resolve().relative_to(root)
     except Exception:
         return 0

@@ -11,8 +11,10 @@
 
 ## Prerequisites
 
-- Python **3.11 or newer**. No third-party packages: the daemon uses only
-  the standard library.
+- Python **3.11 or newer**.
+- Install the pinned dependency with `python -m pip install -r requirements.txt`.
+  It is required by the versioned storage-encryption module even when
+  encryption is disabled.
 - Linux supervisor path: **systemd 240+** (user manager) for
   `scripts/linux/install.sh`, or cron for the keepalive-only variant.
   macOS: daemon + hook run as plain Python (POSIX locking); there is no
@@ -81,6 +83,15 @@ chmod 600 config.json        # Linux/macOS; on Windows install-task.ps1
 ```
 
 Then edit `config.json`:
+
+For encrypted queue/history storage, generate a random key and inject it
+through the daemon's protected environment as `BRIDGE_STORAGE_KEY` (base64
+of 32 random bytes). Only then set `storage_encryption_enabled` to `true`.
+Do not store the key in `config.json` or the Muse workspace. Migration starts
+after the daemon obtains its single-instance lock and proceeds atomically
+per file; keep a backup and do not disable encryption after migration without
+an explicit decrypt/export procedure. See [SECURITY.md](SECURITY.md#encrypted-storage-opt-in-version-1)
+for exact coverage and limitations.
 
 - `allowed_user_ids`: your numeric id as a **JSON number**, e.g.
   `[111222333]`. A string (`"111222333"`) is rejected, and the example value

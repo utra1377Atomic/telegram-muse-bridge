@@ -117,6 +117,8 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 | `history_retention_days` | `30` | پاک کردن تاریخچه قدیمی‌تر از این (`0` یعنی نگه دار) |
 | `media_retention_days` / `failed_retention_days` | `7` / `7` | پاک کردن مدیا / فایل failed (`0` یعنی نگه دار) |
 | `max_workers` | `2` | حداکثر درخواست claimشده هم‌زمان |
+| `max_pending_requests` | `1000` | سقف صف؛ هنگام پرشدن، update تلگرام ACK نمی‌شود و پس از آزادشدن ظرفیت دوباره دریافت می‌شود |
+| `request_ttl_seconds` | `604800` | عمر درخواست‌های بدون claim (۷ روز)؛ موارد منقضی tombstone و در `queue/failed/` آرشیو می‌شوند؛ مقدار ۰ انقضا را غیرفعال می‌کند |
 | `lease_seconds` | `300` | lease ‏claim بر اساس mtime فایل claim |
 | `hook_interval_seconds` | `5` | فاصله poll هوک بیدارباش (در استقرار Muse فقط نمایشی است؛ `poll_interval_secs` هوک ملاک است) |
 | `album_debounce_ms` / `album_max_items` | `1200` / `10` | انتظار تجمیع آلبوم / آیتم در هر درخواست |

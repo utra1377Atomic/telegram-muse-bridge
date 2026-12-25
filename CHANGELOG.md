@@ -15,6 +15,20 @@ All notable changes to this project are documented here. The format follows
 > mocked suites and the CI evidence named in
 > [TEST_REPORT.md](TEST_REPORT.md) — not live verification.
 
+### Queue backpressure and request lifetime
+
+- Added a configurable queue ceiling (default 1,000 pending requests).
+  When full, the poller does not advance the Telegram update offset; the
+  current update remains pending at Telegram and is retried after capacity
+  frees. Capacity pressure is not treated as a poison update and is not
+  dead-lettered.
+- Added a configurable 7-day TTL for unclaimed requests. Active leases are
+  respected; expired requests are cancellation-tombstoned before archival,
+  retained in `queue/failed/` under existing retention, and any late worker
+  reply is suppressed.
+- `/status` reports queue capacity, expired request count and active
+  backpressure.
+
 ### Typing indicator reliability
 
 - Telegram `sendChatAction(typing)` responses are now checked; API rejections

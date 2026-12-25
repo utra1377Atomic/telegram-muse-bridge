@@ -13,6 +13,8 @@
   "media_retention_days": 7,
   "failed_retention_days": 7,
   "max_workers": 2,
+  "max_pending_requests": 1000,
+  "request_ttl_seconds": 604800,
   "lease_seconds": 300,
   "hook_interval_seconds": 5,
   "album_debounce_ms": 1200,

@@ -16,6 +16,11 @@ deployed Cloudflare Worker works end to end.
 
 - [ ] All 9 CI jobs pass on the final commit: Ubuntu, Windows and macOS ×
   Python 3.11, 3.12 and 3.13.
+- [ ] Queue backpressure is verified with a full synthetic queue: Telegram
+  offset must not advance, the update must not be dead-lettered, and polling
+  must resume after capacity is freed.
+- [ ] Request TTL is verified with active/stale claims, existing replies,
+  cancellation tombstones, archive retention and late-reply suppression.
 - [ ] Live Telegram E2E with a dedicated Test Bot only: inbound text,
   Persian/English, long reply, media download, outbound attachment,
   `/cancel`, failed send, daemon restart and offset/recovery.

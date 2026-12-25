@@ -223,6 +223,8 @@ or empty allowlist, or out-of-range values.
 | `history_retention_days` | `30` | Prune history older than this (`0` = keep) |
 | `media_retention_days` / `failed_retention_days` | `7` / `7` | Prune media / failed files (`0` = keep) |
 | `max_workers` | `2` | Max concurrently claimed requests |
+| `max_pending_requests` | `1000` | Maximum queued requests; when full, the current Telegram update remains unacknowledged and is retried after capacity frees |
+| `request_ttl_seconds` | `604800` | Age limit for unclaimed requests (7 days); expired requests are tombstoned and archived in `queue/failed/`; `0` disables expiry |
 | `lease_seconds` | `300` | Claim lease from claim-file mtime |
 | `hook_interval_seconds` | `5` | Wake-hook poll interval (display-only in the Muse deployment; the hook's `poll_interval_secs` is authoritative there) |
 | `album_debounce_ms` / `album_max_items` | `1200` / `10` | Album aggregation wait / items per request |

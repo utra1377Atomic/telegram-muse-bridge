@@ -79,8 +79,10 @@ Explicit limitations of the Muse deployment on branch
   in `queue/failed/` for operator review and may remain undelivered.
   Replies can be lost or duplicated.
 - **Sequential delivery** (inherited): a long upload delays later
-  replies. No queue TTL (inherited): an unclaimed request waits until
-  claimed or cancelled.
+  replies. The queue is now bounded (1,000 pending by default) and applies
+  Telegram offset backpressure when full. Unclaimed requests expire after
+  7 days by default and are tombstoned + archived; set
+  `request_ttl_seconds: 0` to disable expiry.
 - **Error-wake rate limit**: a broken bridge wakes a worker at most once
   per 30 minutes, so failures can be quiet between wakes; check hook
   results/`status.json`, not just chat.

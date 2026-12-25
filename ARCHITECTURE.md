@@ -27,7 +27,7 @@ flowchart LR
 | Component | Role |
 |---|---|
 | Daemon (`daemon.py`) | Long-polls Telegram, enforces the allowlist, aggregates albums, downloads media, delivers replies/outbound/drafts, prunes by retention, writes a heartbeat. Python 3.11+, standard library only, no AI API calls. |
-| File queue (`queue_dir`, default `./queue`) | The only interface between daemon, hook and worker. Plain JSON files, written atomically (temp file in the same folder + rename). |
+| File queue (`queue_dir`, default `./queue`) | The only interface between daemon, hook and worker. Plain JSON files, written atomically (temp file in the same folder + rename). Backpressure defaults to 1,000 pending requests: the poller does not advance the Telegram offset when full, so the current update remains pending at Telegram. Unclaimed requests expire after 7 days by default and are tombstoned + archived in `queue/failed/`; set `request_ttl_seconds: 0` to disable expiry. |
 | Wake hook (every `hook_interval_seconds`, default 5) | Revives a dead/stale daemon, atomically claims up to `max_workers` requests, prints exactly one JSON object: `{"wake": false}` (wake nobody — zero idle tokens) or `{"wake": true, "request_ids": [...], "instruction": "..."}`. |
 | Agent worker | Woken only on `wake: true`. Touches its claim, reads the request, writes the reply file. Treats request content as untrusted input. |
 | Keepalive (second layer, every 5 minutes) | Cron/systemd timer on Linux, Task Scheduler on Windows. Runs `--keepalive-only`: revives the daemon, **never claims**. Covers hook/runtime sleep and restart. |

@@ -434,6 +434,101 @@ class AlbumRecoveryTests(RecoveryTestCase):
         self.assertEqual([c[0] for c in ok_calls], ["good", "bad"])
 
 
+# ---------------------------------------------------------------- Queue capacity / TTL
+class QueueCapacityAndTTLTests(RecoveryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.reload({"max_pending_requests": 1,
+                     "request_ttl_seconds": 3600})
+
+    def upd(self, uid, text="hello", message_id=1):
+        return {"update_id": uid, "message": self.msg(
+            text, message_id=message_id)}
+
+    def test_full_queue_does_not_ack_or_dead_letter_the_current_update(self):
+        self.d.handle_update(self.upd(1, "already queued"))
+        batch = {"ok": True, "result": [self.upd(2, "must remain pending", 2)]}
+        self.d.api = mock.MagicMock(
+            side_effect=lambda method, *args, **kwargs:
+                batch if method == "getUpdates"
+                else {"ok": True, "result": {"message_id": 10}})
+
+        offset, failures, sleep_s = self.d.poll_once(2, {})
+        self.assertEqual(offset, 2)
+        self.assertEqual(failures, {})
+        self.assertGreaterEqual(sleep_s, 1)
+        self.assertTrue(self.d._STATUS["queue_backpressure"])
+        self.assertEqual(len(self.requests()), 1)
+        self.assertEqual(self.d.queue_files("failed"), [])
+
+        self.queue_files("requests")[0].unlink()
+        offset, failures, sleep_s = self.d.poll_once(offset, failures)
+        self.assertEqual(offset, 3)
+        self.assertEqual(len(self.requests()), 1)
+        req = json.loads(read_text_retry(self.requests()[0]))
+        self.assertEqual(req["update_id"], 2)
+
+    def test_generic_update_uses_the_same_capacity_guard(self):
+        self.d.handle_update(self.upd(1))
+        with self.assertRaises(self.d._QueueCapacityError):
+            self.d.queue_generic(
+                "chat_member", USER, USER, None, "joined",
+                {"new_chat_member": {"status": "member"}},
+                update_id=2)
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_expired_unclaimed_request_is_tombstoned_and_archived(self):
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "old private text",
+            "created_ts": now - 7200, "media": {"path": "unused"}})
+        media = self.d.QUEUE / "media" / f"{rid}.jpg"
+        media.write_bytes(b"private media fixture")
+        self.assertEqual(self.d._expire_stale_requests(now=now), 1)
+        self.assertFalse((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+        self.assertFalse(media.exists())
+        self.assertTrue(self.d.is_cancelled(rid))
+        archived = self.d.QUEUE / "failed" / f"expired-request-{rid}.json"
+        data = json.loads(read_text_retry(archived))
+        self.assertEqual(data["_bridge_expired"]["reason"], "request_ttl")
+        self.assertEqual(data["text"], "old private text")
+        self.assertEqual(self.d._queue_counts(now)["expired"], 1)
+
+    def test_live_claim_is_not_expired_but_stale_claim_is(self):
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "long task",
+            "created_ts": now - 7200})
+        claim = self.d.QUEUE / "claims" / f"{rid}.claim"
+        claim.write_text("active", encoding="utf-8")
+        os.utime(claim, (now, now))
+        self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+        self.assertTrue((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+        stale = now - self.d.CFG["lease_seconds"] - 10
+        os.utime(claim, (stale, stale))
+        self.assertEqual(self.d._expire_stale_requests(now=now), 1)
+        self.assertTrue(self.d.is_cancelled(rid))
+
+    def test_request_with_reply_is_never_expired(self):
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "completed",
+            "created_ts": now - 7200})
+        self.d.atomic_write(self.d.QUEUE / "replies" / f"{rid}.json",
+                            {"text": "answer"})
+        self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+        self.assertTrue((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+
+    def test_zero_ttl_disables_expiration(self):
+        self.d.CFG["request_ttl_seconds"] = 0
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "keep",
+            "created_ts": now - 999999})
+        self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+        self.assertTrue((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+
+
 # ---------------------------------------------------------------- C
 class DedupTests(RecoveryTestCase):
     def upd(self, uid, text="hi", message_id=1):

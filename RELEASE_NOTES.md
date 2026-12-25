@@ -14,6 +14,8 @@ Fast Path is disabled unless explicitly enabled.
   fallback to Muse.
 - Typing indicator renewal with error visibility, retry/backoff and loop
   liveness recovery.
+- Queue backpressure that leaves a full-queue Telegram update unacknowledged,
+  plus 7-day default TTL for unclaimed requests with tombstoned archival.
 - Hardening for corrupt cancellation state, outbound attachment
   confinement, secret-file handling and Worker proxy request/quota checks.
 - History persistence failures are visible in operator status.

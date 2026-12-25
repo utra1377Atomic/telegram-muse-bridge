@@ -27,6 +27,8 @@ FAST_PATH_FORBIDDEN_KEYS = ("fast_path_api_key", "fast_path_key",
 DEFAULTS = {
     "allowed_user_ids": [], "allowed_chat_ids": [],
     "bot_token": "", "queue_dir": "./queue",
+    "max_pending_requests": 1000,
+    "request_ttl_seconds": 604800,
     "history_limit": 4, "history_char_cap": 600,
     "thinking_text": "thinking...", "rich_rtl": False,
     # typing = Telegram sendChatAction indicator (default),
@@ -111,6 +113,8 @@ def config_errors(cfg):
         if not isinstance(v, int) or isinstance(v, bool) or v < lo:
             errs.append(f"{key} must be an integer >= {lo}")
     for key, lo, hi in (("max_workers", 1, 32),
+                        ("max_pending_requests", 1, 100000),
+                        ("request_ttl_seconds", 0, 31536000),
                         ("lease_seconds", 60, 86400),
                         ("hook_interval_seconds", 1, 3600),
                         ("history_max_total_chars", 0, 10_000_000),

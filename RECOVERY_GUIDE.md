@@ -26,6 +26,23 @@ what was fixed and what is still NOT TESTED: [AUDIT_REPORT.md](AUDIT_REPORT.md),
 >    resent automatically and may remain undelivered. Every manual replay
 >    or resend below can duplicate a message; check the chat first.
 
+## Queue full / stale requests
+
+The default `max_pending_requests` is 1,000. When the request queue is
+full, the daemon applies backpressure: it does **not** advance the Telegram
+offset for the update that could not be queued, and it retries the same
+update after a short delay. Do not manually acknowledge or delete that
+update. Use `/status` to check `queue capacity`, let workers finish existing
+work, and verify pending count drops below the configured maximum.
+
+Unclaimed requests older than `request_ttl_seconds` (default 7 days) are
+cancelled and archived as `queue/failed/expired-request-<id>.json`.
+A live claim is not expired. The archive is retained under the normal
+failed-file retention policy. A late reply from an expired worker is
+suppressed by the cancellation tombstone. Set TTL to `0` only when
+indefinite queue retention is explicitly required and disk/age monitoring
+is in place.
+
 Exit codes: **78** = config/token/state/another-instance problem a
 supervisor must not restart-loop (fix the cause, start manually);
 **75** = transient startup failure worth a bounded retry; **0** = clean.

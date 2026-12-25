@@ -3590,8 +3590,15 @@ def status_text():
             desc = scrub(str(last_history.get("description") or "unknown"))[:120]
             lines.append(
                 f"history write failures: {history_failures} (last: {desc})")
+        if snap.get("queue_backpressure"):
+            pending = snap.get("queue_pending_at_backpressure", "?")
+            maximum = snap.get("queue_limit_at_backpressure", "?")
+            lines.append(
+                f"QUEUE BACKPRESSURE: {pending}/{maximum}; latest Telegram update is waiting unacked")
         lines += [
             f"queued requests: {counts.get('pending', count('requests'))}",
+            f"queue capacity: {counts.get('pending', count('requests'))}/{counts.get('max_pending_requests', CFG.get('max_pending_requests', 1000))} "
+            f"(expired: {counts.get('expired', 0)}, TTL: {counts.get('request_ttl_seconds', 0)}s)",
             f"active claims/workers: {counts.get('processing', count('claims', '*.claim'))}/{CFG.get('max_workers', 2)}",
             f"replies pending: {counts.get('replies', count('replies'))}",
             f"outbound pending: {counts.get('outbound', count('outbound'))}",
@@ -3988,6 +3995,91 @@ def _queue_with_media(msg, rid):
     return submit_media(rid)
 
 
+class _QueueCapacityError(Exception):
+    """Retryable backpressure: the current Telegram update must NOT be acked."""
+
+    def __init__(self, pending, maximum, detail="queue is full"):
+        super().__init__(detail)
+        self.pending = int(pending)
+        self.maximum = int(maximum)
+
+
+_queue_capacity_lock = threading.Lock()
+
+
+def _pending_request_count():
+    """Count regular request files without following symlinks."""
+    total = 0
+    with os.scandir(QUEUE / "requests") as entries:
+        for entry in entries:
+            if entry.name.endswith(".json") and entry.is_file(
+                    follow_symlinks=False):
+                total += 1
+    return total
+
+
+def _set_queue_backpressure(active, pending=None, maximum=None):
+    """Persist operator-visible queue saturation, logging transitions only."""
+    active = bool(active)
+    with _STATUS_LOCK:
+        previous = bool(_STATUS.get("queue_backpressure"))
+        _STATUS["queue_backpressure"] = active
+        _STATUS["queue_backpressure_at"] = (
+            _STATUS.get("queue_backpressure_at") if active and previous
+            else time.time() if active else None)
+        _STATUS["queue_pending_at_backpressure"] = (
+            int(pending) if active and isinstance(pending, int) else None)
+        _STATUS["queue_limit_at_backpressure"] = (
+            int(maximum) if active and isinstance(maximum, int) else None)
+    if active != previous:
+        if active:
+            log(f"queue backpressure active: {pending}/{maximum}; "
+                "Telegram update remains unacknowledged")
+        else:
+            log("queue backpressure cleared; Telegram polling can resume")
+        _write_status()
+
+
+def _ensure_queue_capacity():
+    """Refuse a new request before writing when the pending queue is full.
+
+    If the directory cannot be inspected, fail closed. poll_once handles the
+    capacity exception without advancing the Telegram offset or dead-lettering
+    the current update.
+    """
+    maximum = int(CFG.get("max_pending_requests", 1000))
+    with _queue_capacity_lock:
+        try:
+            pending = _pending_request_count()
+        except OSError:
+            pending = maximum
+            _set_queue_backpressure(True, pending, maximum)
+            raise _QueueCapacityError(
+                pending, maximum, "cannot inspect request queue capacity")
+        if pending >= maximum:
+            _set_queue_backpressure(True, pending, maximum)
+            raise _QueueCapacityError(pending, maximum)
+        with _STATUS_LOCK:
+            was_backpressured = bool(_STATUS.get("queue_backpressure"))
+        if was_backpressured:
+            _set_queue_backpressure(False)
+
+
+def _refresh_queue_backpressure():
+    """Clear the degraded status as soon as delivery frees one request slot."""
+    with _STATUS_LOCK:
+        active = bool(_STATUS.get("queue_backpressure"))
+    if not active:
+        return
+    maximum = int(CFG.get("max_pending_requests", 1000))
+    try:
+        pending = _pending_request_count()
+    except OSError:
+        return
+    if pending < maximum:
+        _set_queue_backpressure(False)
+
+
 def _queue_request(msg, rid, media, extra_instruction=None,
                    text_override=None, kind=None, extra_fields=None,
                    update_id=None):
@@ -3999,6 +4091,7 @@ def _queue_request(msg, rid, media, extra_instruction=None,
     if _valid_update_id(update_id) and _request_seen(rid):
         log(f"duplicate update {update_id} skipped (request {rid} seen)")
         return False
+    _ensure_queue_capacity()
     chat = msg.get("chat") or {}
     sender = msg.get("from") or {}
     chat_id, user_id = chat.get("id"), sender.get("id")
@@ -4031,6 +4124,7 @@ def _queue_request(msg, rid, media, extra_instruction=None,
            "history": history_tail(chat_id=chat_id, thread=thread) if chat_id is not None else [],
            "instruction": extra_instruction or "",
            "media": media, "reply_to": reply_ctx, "created_at": now_iso(),
+           "created_ts": time.time(),
            "input_kinds": kinds, "media_group_id": msg.get("media_group_id"),
            **optional,
            **({"update_id": update_id} if _valid_update_id(update_id) else {}),
@@ -5134,6 +5228,10 @@ _STATUS = {
     "last_event": None,            # notify-only update kinds
     "history_write_failures": 0,
     "last_history_error": None,
+    "queue_backpressure": False,
+    "queue_backpressure_at": None,
+    "queue_pending_at_backpressure": None,
+    "queue_limit_at_backpressure": None,
 }
 
 
@@ -5194,6 +5292,12 @@ def _queue_counts(now=None):
         "dead_letter": len([f for f in failed
                             if f.name.startswith("update-")]),
         "drafts": len(files("drafts")),
+        "expired": sum(1 for path in failed
+                       if path.name.startswith("expired-request-")),
+        "max_pending_requests": int(CFG.get("max_pending_requests", 1000)),
+        "capacity_remaining": max(
+            0, int(CFG.get("max_pending_requests", 1000)) - len(requests)),
+        "request_ttl_seconds": int(CFG.get("request_ttl_seconds", 604800)),
         "media_pending": 0, "album_pending": 0, "retry": 0,
         "counts_truncated": False,
     }
@@ -5252,6 +5356,12 @@ def _status_snapshot(now=None):
             "last_event": _STATUS["last_event"],
             "history_write_failures": _STATUS["history_write_failures"],
             "last_history_error": _STATUS["last_history_error"],
+            "queue_backpressure": _STATUS["queue_backpressure"],
+            "queue_backpressure_at": _STATUS["queue_backpressure_at"],
+            "queue_pending_at_backpressure":
+                _STATUS["queue_pending_at_backpressure"],
+            "queue_limit_at_backpressure":
+                _STATUS["queue_limit_at_backpressure"],
         }
     stale = _stale_threads(snap["heartbeats"], now)
     snap["stale_threads"] = stale
@@ -5348,6 +5458,90 @@ def _backing_off(path, now=None):
     return (st.st_mtime_ns, st.st_size) == entry[:2] and entry[2] > now
 
 
+def _expire_stale_requests(now=None, limit=100):
+    """Expire old unclaimed requests without losing their recovery record.
+
+    A live claim is never expired. A stale claim is fenced by a durable
+    cancellation tombstone before the request is archived, so a late worker
+    reply is suppressed. The full request is retained in failed/ for the
+    configured failed-retention period; media bytes are removed to bound disk.
+    Returns the number of requests archived.
+    """
+    ttl = int(CFG.get("request_ttl_seconds", 604800))
+    if ttl <= 0 or limit <= 0:
+        return 0
+    now = time.time() if now is None else now
+    lease = int(CFG.get("lease_seconds", 300))
+    try:
+        paths = list((QUEUE / "requests").glob("*.json"))
+    except OSError as e:
+        log("request TTL scan failed: " +
+            f"{type(e).__name__}: {scrub(str(e))[:120]}")
+        return 0
+
+    candidates = []
+    for path in paths:
+        rid = path.stem
+        if (QUEUE / "replies" / f"{rid}.json").exists():
+            continue
+        try:
+            stat_result = path.stat()
+        except OSError:
+            continue
+        req = load_json(path, None)
+        created = (req.get("created_ts") if isinstance(req, dict)
+                   else None)
+        if (not isinstance(created, (int, float))
+                or isinstance(created, bool) or created <= 0):
+            created = stat_result.st_mtime
+        age = now - created
+        if age < ttl:
+            continue
+        claim = QUEUE / "claims" / f"{rid}.claim"
+        if claim.exists():
+            try:
+                claim_age = now - claim.stat().st_mtime
+            except OSError:
+                claim_age = lease + 1
+            if claim_age <= lease:
+                continue
+        candidates.append((created, path, rid, req, age))
+
+    candidates.sort(key=lambda item: item[0])
+    expired = 0
+    for created, path, rid, req, age in candidates[:limit]:
+        if not path.exists() or (QUEUE / "replies" / f"{rid}.json").exists():
+            continue
+        try:
+            # Fence the request before moving it. If the archive write fails,
+            # the source remains but the worker still cannot deliver a late reply.
+            add_cancelled([rid])
+            destination = QUEUE / "failed" / f"expired-request-{rid}.json"
+            if not destination.exists():
+                if isinstance(req, dict):
+                    archived = dict(req)
+                    archived["_bridge_expired"] = {
+                        "reason": "request_ttl",
+                        "expired_at": now,
+                        "age_seconds": max(0, int(age)),
+                    }
+                    atomic_write(destination, archived)
+                else:
+                    # Preserve malformed source bytes for diagnosis.
+                    os.replace(path, destination)
+            path.unlink(missing_ok=True)
+            (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
+            _delete_request_media(rid)
+            clear_thinking(rid)
+            clear_draft_for_request(rid)
+            expired += 1
+            log(f"request expired by TTL and archived: {rid} age={int(age)}s")
+        except Exception as e:
+            log(f"request TTL archive failed for {rid}; source retained: "
+                f"{type(e).__name__}: {scrub(str(e))[:120]}")
+    return expired
+
+
 def _delivery_pass():
     """One sequential pass over replies/drafts/outbound. Delivery
     order is preserved (single worker); per-file isolation means one
@@ -5366,6 +5560,7 @@ def _delivery_pass():
                 log(f"{fn.__name__} error {path.name}: "
                     f"{scrub(str(e))[:160]}")
             _beat("delivery")
+    _refresh_queue_backpressure()
 
 
 def _delivery_worker():
@@ -5414,6 +5609,7 @@ def reply_loop():
                     if not (QUEUE / "requests" / f"{rid}.json").exists() and \
                        not (QUEUE / "replies" / f"{rid}.json").exists():
                         clear_thinking(rid)
+                _expire_stale_requests(limit=100)
                 recover_media_pending()
             if time.time() - last_media_cleanup >= 3600:
                 last_media_cleanup = time.time()
@@ -5591,6 +5787,7 @@ def queue_generic(kind, user_id, chat_id, thread, text, raw, message_id=None,
     if _valid_update_id(update_id) and _request_seen(rid):
         log(f"duplicate update {update_id} skipped (request {rid} seen)")
         return False
+    _ensure_queue_capacity()
     req = {"protocol_version": PROTOCOL_VERSION,
            "id": rid, "kind": kind, "chat_id": chat_id,
            "user_id": user_id, "message_id": message_id,
@@ -6374,6 +6571,12 @@ def poll_once(offset, update_failures, now=None):
             return offset, failures, min(5, entry["next_try"] - now)
         try:
             handle_update(upd)
+        except _QueueCapacityError as e:
+            # Backpressure is not a poison update. Keep this update at the
+            # current Telegram offset so it is fetched again once capacity
+            # is available; never dead-letter or silently drop it.
+            _set_queue_backpressure(True, e.pending, e.maximum)
+            return offset, failures, 5
         except Exception as e:
             entry = dict(entry or {})
             entry["attempts"] = entry.get("attempts", 0) + 1

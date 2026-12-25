@@ -1,6 +1,10 @@
+import base64
+import os
 import tempfile
 import unittest
 from unittest import mock
+
+import storage_crypto
 from pathlib import Path
 
 import delivery_intent
@@ -126,6 +130,65 @@ class DeliveryIntentTests(unittest.TestCase):
                                               lambda: sent.append("duplicate") or {"ok": True})
         self.assertTrue(result["ok"])
         self.assertEqual(sent, ["first", "second"])
+
+    def test_encrypted_journal_round_trip_hides_operation_metadata(self):
+        key = base64.b64encode(bytes(range(32))).decode("ascii")
+        sent = []
+        with mock.patch.dict(os.environ, {storage_crypto.KEY_ENV: key}):
+            delivery_intent.configure(self.journal, encrypt=True)
+            with delivery_intent.scope("reply:secret-id"):
+                delivery_intent.call("sendMessage", {"text": "not stored"},
+                                     None, lambda: sent.append(1) or {"ok": True})
+            raw = self.journal.read_bytes()
+            self.assertTrue(raw.startswith(b"TBJENC1:"))
+            self.assertNotIn(b"sendMessage", raw)
+            delivery_intent.configure(self.journal, encrypt=True)
+            with delivery_intent.scope("reply:secret-id"):
+                result = delivery_intent.call(
+                    "sendMessage", {"text": "not stored"}, None,
+                    lambda: sent.append(2) or {"ok": True})
+            self.assertTrue(result["ok"])
+        self.assertEqual(sent, [1])
+
+    def test_encrypted_journal_wrong_key_and_tampering_fail_closed(self):
+        key1 = base64.b64encode(bytes(range(32))).decode("ascii")
+        key2 = base64.b64encode(bytes(reversed(range(32)))).decode("ascii")
+        with mock.patch.dict(os.environ, {storage_crypto.KEY_ENV: key1}):
+            delivery_intent.configure(self.journal, encrypt=True)
+            with delivery_intent.scope("outbound:protected"):
+                delivery_intent.call("sendMessage", {"text": "x"}, None,
+                                     lambda: {"ok": True})
+        with mock.patch.dict(os.environ, {storage_crypto.KEY_ENV: key2}):
+            delivery_intent.configure(self.journal, encrypt=True)
+            with self.assertRaises(storage_crypto.StorageKeyMismatch):
+                with delivery_intent.scope("outbound:protected"):
+                    pass
+        damaged = bytearray(self.journal.read_bytes())
+        damaged[25] = ord("A") if damaged[25] != ord("A") else ord("B")
+        self.journal.write_bytes(damaged)
+        with mock.patch.dict(os.environ, {storage_crypto.KEY_ENV: key1}):
+            delivery_intent.configure(self.journal, encrypt=True)
+            with self.assertRaises(storage_crypto.StorageIntegrityError):
+                with delivery_intent.scope("outbound:protected"):
+                    pass
+
+    def test_legacy_plaintext_journal_migrates_when_encryption_is_enabled(self):
+        key = base64.b64encode(bytes(range(32))).decode("ascii")
+        sent = []
+        with delivery_intent.scope("reply:legacy"):
+            delivery_intent.call("sendMessage", {"text": "x"}, None,
+                                 lambda: sent.append(1) or {"ok": True})
+        self.assertIn(b"sendMessage", self.journal.read_bytes())
+        with mock.patch.dict(os.environ, {storage_crypto.KEY_ENV: key}):
+            delivery_intent.configure(self.journal, encrypt=True)
+            with delivery_intent.scope("reply:legacy"):
+                result = delivery_intent.call(
+                    "sendMessage", {"text": "x"}, None,
+                    lambda: sent.append(2) or {"ok": True})
+            self.assertTrue(result["ok"])
+            self.assertTrue(self.journal.read_bytes().startswith(b"TBJENC1:"))
+            self.assertNotIn(b"sendMessage", self.journal.read_bytes())
+        self.assertEqual(sent, [1])
 
     def test_draft_prepared_intent_resumes_after_restart_with_stable_key(self):
         sent = []

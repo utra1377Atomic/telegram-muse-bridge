@@ -189,7 +189,9 @@ daemon decrypts or processes it. AES-GCM protects offline copies/backups only
 when the key is stored separately; it is not isolation from same-UID Muse
 code, root, or Administrator. Key loss makes encrypted data unrecoverable.
 Keep an offline key backup and test restoration before enabling this setting.
-The setting defaults to false for compatibility; enable it deliberately.
+Online key rotation is not implemented: changing the key makes existing
+ciphertext unreadable. The setting defaults to false for compatibility;
+enable it deliberately.
 
 ## Plaintext at rest
 

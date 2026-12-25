@@ -1906,3 +1906,93 @@ class TypingIndicatorTests(BridgeTestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class EncryptedStorageIntegrationTests(BridgeTestCase):
+    config_overrides = {"storage_encryption_enabled": True}
+
+    def setUp(self):
+        super().setUp()
+        import base64
+        self.storage_key = base64.b64encode(bytes(range(32))).decode("ascii")
+        self.key_patch = mock.patch.dict(
+            os.environ, {"BRIDGE_STORAGE_KEY": self.storage_key})
+        self.key_patch.start()
+        self.addCleanup(self.key_patch.stop)
+
+    def test_queue_json_is_encrypted_and_round_trips(self):
+        path = self.d.QUEUE / "requests" / "encrypted.json"
+        value = {"text": "private queue content", "chat_id": USER}
+        self.d.atomic_write(path, value)
+        raw = path.read_bytes()
+        self.assertTrue(self.d.storage_crypto.is_envelope(raw))
+        self.assertNotIn(b"private queue content", raw)
+        status, loaded = self.d.load_json_status(path, None)
+        self.assertEqual(status, "ok")
+        self.assertEqual(loaded, value)
+
+    def test_legacy_queue_record_migrates_atomically_on_read(self):
+        path = self.d.QUEUE / "replies" / "legacy.json"
+        value = {"text": "legacy private reply"}
+        path.write_text(json.dumps(value), encoding="utf-8")
+        status, loaded = self.d.load_json_status(path, None)
+        self.assertEqual((status, loaded), ("ok", value))
+        self.assertTrue(self.d.storage_crypto.is_envelope(path.read_bytes()))
+
+    def test_wrong_key_preserves_ciphertext_and_fails_closed(self):
+        path = self.d.QUEUE / "outbound" / "wrong-key.json"
+        self.d.atomic_write(path, {"text": "never overwrite"})
+        before = path.read_bytes()
+        other = base64.b64encode(b"Z" * 32).decode("ascii")
+        with mock.patch.dict(os.environ, {"BRIDGE_STORAGE_KEY": other}):
+            with self.assertRaises(self.d.storage_crypto.StorageKeyMismatch):
+                self.d.load_json_status(path, None)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_tampered_queue_record_is_corrupt_not_plaintext(self):
+        path = self.d.QUEUE / "failed" / "tampered.json"
+        self.d.atomic_write(path, {"text": "tamper me"})
+        raw = bytearray(path.read_bytes())
+        raw[-1] ^= 1
+        path.write_bytes(raw)
+        status, value = self.d.load_json_status(path, None)
+        self.assertEqual(status, "corrupt")
+        self.assertIsNone(value)
+
+    def test_interrupted_encrypted_queue_write_preserves_previous_record(self):
+        path = self.d.QUEUE / "requests" / "atomic.json"
+        self.d.atomic_write(path, {"text": "old"})
+        before = path.read_bytes()
+        with mock.patch.object(self.d, "_replace_with_retry",
+                               side_effect=OSError("simulated write interruption")):
+            with self.assertRaises(OSError):
+                self.d.atomic_write(path, {"text": "new"})
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(path.parent.glob("*.tmp")), [])
+
+    def test_history_migrates_and_remains_encrypted(self):
+        legacy = b'{"role":"user","text":"old history","chat_id":111,"thread":null}\\n'
+        self.d.HISTORY.write_bytes(legacy)
+        self.assertEqual(self.d._history_read_bytes(), legacy)
+        self.assertTrue(self.d.storage_crypto.is_envelope(
+            self.d.HISTORY.read_bytes()))
+        self.d.history_add("assistant", "new private history", USER, None)
+        encrypted = self.d.HISTORY.read_bytes()
+        self.assertTrue(self.d.storage_crypto.is_envelope(encrypted))
+        self.assertNotIn(b"new private history", encrypted)
+        self.assertIn(b"new private history", self.d._history_read_bytes())
+
+    def test_staged_migration_resumes_after_partial_progress(self):
+        request = self.d.QUEUE / "requests" / "migrate.json"
+        reply = self.d.QUEUE / "replies" / "already.json"
+        request.write_text('{"text":"old"}', encoding="utf-8")
+        self.d.atomic_write(reply, {"text": "already encrypted"})
+        self.d.HISTORY.write_text(
+            '{"role":"user","text":"history"}\\n', encoding="utf-8")
+        result = self.d.migrate_encrypted_storage()
+        self.assertEqual(result["queue_files"], 1)
+        self.assertTrue(result["history"])
+        self.assertTrue(self.d.storage_crypto.is_envelope(request.read_bytes()))
+        self.assertTrue(self.d.storage_crypto.is_envelope(reply.read_bytes()))
+        second = self.d.migrate_encrypted_storage()
+        self.assertEqual(second, {"queue_files": 0, "history": False})

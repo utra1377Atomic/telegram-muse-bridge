@@ -9,10 +9,9 @@
 // /tg/api/<method> and /tg/file/<file_path>
 //   Telegram Bot API proxy. The real bot token lives ONLY as the
 //   TELEGRAM_BOT_TOKEN Worker secret (set by the owner in the
-//   Cloudflare dashboard). The daemon sends TG_SHARED_SECRET in the
-//   token position; the Worker forwards to api.telegram.org with
-//   the real token. Compromise of TG_SHARED_SECRET costs only this
-//   bot's API access until rotated — not a Cloudflare credential.
+//   Cloudflare dashboard). The daemon sends TG_SHARED_SECRET in a
+//   signed Authorization header; the Worker enforces scoped Bot API
+//   capabilities before forwarding with the real token.
 //
 // The two shared secrets are deliberately distinct: leaking one
 // does not grant the other surface. Bindings: AI, STATE (SQLite-backed

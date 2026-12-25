@@ -540,6 +540,25 @@ export async function handleTgRequest(request, env, now = new Date(),
     } catch {
       return json(400, { ok: false, description: "invalid request body" });
     }
+    if (route.method === "getUpdates" && fields && fields.offset !== undefined) {
+      if (!Number.isSafeInteger(fields.offset) || fields.offset < 0) {
+        return json(400, { ok: false, description: "invalid update offset" });
+      }
+      try {
+        const maximum = await env.LIMITS.get("tg:max_update_id");
+        if (maximum !== null) {
+          const maxId = Number(maximum);
+          if (!Number.isSafeInteger(maxId) || maxId < 0) {
+            return json(503, { ok: false, description: "update cursor state is invalid" });
+          }
+          if (fields.offset > maxId + 1) {
+            return json(409, { ok: false, description: "update offset exceeds observed cursor" });
+          }
+        }
+      } catch {
+        return json(503, { ok: false, description: "update cursor state unavailable" });
+      }
+    }
     if (route.method === "getFile") {
       if (!fields || !(await hasOpaqueId(env, "fileid", fields.file_id))) {
         return json(403, { ok: false, description: "file_id was not observed in an authorized update" });
@@ -588,13 +607,36 @@ export async function handleTgRequest(request, env, now = new Date(),
     catch { return json(502, { ok: false, description: "invalid Telegram update response" }); }
     if (data && data.ok === true) {
       if (!Array.isArray(data.result)) return json(502, { ok: false, description: "invalid Telegram update result" });
-      const accepted = data.result.filter((item) => updateAllowed(item, allow));
+      const visible = [];
+      let maxUpdateId = null;
       try {
-        for (const item of accepted) await rememberUpdateCapabilities(item, env);
+        for (const item of data.result) {
+          if (!item || !Number.isSafeInteger(item.update_id) || item.update_id < 0) {
+            return json(502, { ok: false, description: "invalid Telegram update id" });
+          }
+          maxUpdateId = maxUpdateId === null ? item.update_id : Math.max(maxUpdateId, item.update_id);
+          if (updateAllowed(item, allow)) {
+            await rememberUpdateCapabilities(item, env);
+            visible.push(item);
+          } else {
+            // Preserve update_id so the daemon can advance its offset without
+            // receiving the unallowlisted message body or sender metadata.
+            visible.push({ update_id: item.update_id, bridge_filtered: true });
+          }
+        }
+        if (maxUpdateId !== null) {
+          const previous = await env.LIMITS.get("tg:max_update_id");
+          const prevNum = previous === null ? -1 : Number(previous);
+          if (previous !== null && (!Number.isSafeInteger(prevNum) || prevNum < 0)) {
+            return json(503, { ok: false, description: "update cursor state is invalid" });
+          }
+          await env.LIMITS.put("tg:max_update_id",
+            String(Math.max(prevNum, maxUpdateId)));
+        }
       } catch {
-        return json(503, { ok: false, description: "update capability cache unavailable" });
+        return json(503, { ok: false, description: "update capability/cursor cache unavailable" });
       }
-      data.result = accepted;
+      data.result = visible;
     }
     return json(resp.status, data, { "Cache-Control": "no-store" });
   }

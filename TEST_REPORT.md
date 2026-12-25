@@ -5,10 +5,17 @@ calls to Telegram and no real bot token were used for the local suites.
 
 > **Branch `feat/muse-secure-vm-runtime`:** unittest total is now **294**
 > (278 below + 16 new `tests/test_muse_runtime.py`), offline still 38
-> checks. CI for this branch has **not run yet**; CI #22/#23 green below
-> cover the pre-branch tree only. Secure VM runtime-probe evidence and
-> the four-level matrix are in [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md);
-> summary under "Muse runtime probe" below.
+> checks. Branch CI run #29 passed all 6 Ubuntu/macOS jobs but failed
+> all 3 Windows jobs: the 5 shell-execution tests in
+> `test_muse_runtime.py` invoked `bash`, which on Windows is the WSL
+> stub. Those scripts are Linux/Muse Secure VM only, so the 5 tests
+> now skip explicitly on Windows (static contract checks still run
+> there); the fix awaits a green branch CI re-run. On Windows,
+> **13 of 294 tests skip** (8 pre-existing platform skips + these 5),
+> so 281 execute. Main CI #24 passed all 9 jobs. Secure VM
+> runtime-probe evidence and the four-level matrix are in
+> [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md); summary under "Muse
+> runtime probe" below.
 
 ## Executed
 
@@ -41,7 +48,11 @@ mocked, no network, no real bot token):
 | `tests/test_muse_runtime.py` | 16 | MUSE-REG-001…008: `--check`/dry-run zero side effects, token-free config info, adapter silent/wake mapping with fake hook runtime, outgoing scrubbing, attachment denylist variants, conservative defaults (`inline_mode` disabled), installer idempotence/no token print, static adapter/prompt/gitignore contract |
 | `tests/test_offline.py` | 38 checks | Offline regression script — **ALL PASS** |
 
-**Windows CI limitation.** The `windows-latest` CI jobs run the mocked
+**Windows CI limitation.** On Windows 13 of the 294 tests skip (8
+pre-existing platform skips + 5 shell-execution tests for the
+Linux/Muse-only `muse-hook.sh`/`install-muse.sh`, whose static
+contract checks still run on Windows); 281 execute. The
+`windows-latest` CI jobs run the mocked
 suites and **parse-check** the PowerShell scripts
 (`[scriptblock]::Create(...)`); Win32 behaviour is exercised through a
 fake kernel32 / static assertions. That is **not** a real Task Scheduler

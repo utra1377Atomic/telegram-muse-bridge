@@ -17,8 +17,12 @@ Levels:
 - **Linux** — the same suites executed on Linux (the development/VM
   environment), including subprocess runs of the adapter/installer with a
   fake hook runtime. Previous CI #22/#23 (all 9 jobs green, commits
-  `41279a6`/`456186a`) cover the pre-branch tree; **CI for this branch
-  has not run yet**, so no CI claim is made for the Muse changes.
+  `41279a6`/`456186a`) cover the pre-branch tree. Branch CI run #29
+  passed all 6 Ubuntu/macOS jobs and failed all 3 Windows jobs (the 5
+  shell-execution tests hit the Windows WSL `bash` stub; those
+  Linux/Muse-only scripts' execution tests now skip on Windows with
+  static contract checks retained — fix awaiting green re-run). Main
+  CI #24 passed all 9 jobs.
 - **Actual Muse** — real Secure VM hook/runtime behaviour.
 
 | # | Capability | Static | Mock | Linux | Actual Muse | Evidence |
@@ -43,10 +47,16 @@ Levels:
 ## Counts and CI status
 
 - Unittest: **294** = 120 + 49 + 65 + 44 + 16 (`test_muse_runtime.py`).
+  On Windows **13 skip** (8 pre-existing platform skips + 5
+  shell-execution tests for the Linux/Muse-only adapter/installer,
+  whose static contract checks still run), so 281 execute there.
 - Offline: **38** checks, ALL PASS (pre-existing suite).
 - CI: runs #22 (commit `41279a6`) and #23 (commit `456186a`) passed all
-  9 jobs for the pre-branch tree. **This branch's CI has not run**; do
-  not cite #22/#23 as evidence for the Muse changes.
+  9 jobs for the pre-branch tree; main CI #24 passed all 9 jobs.
+  Branch run #29: Ubuntu/macOS 6/6 green, Windows 0/3 (WSL `bash`
+  stub in shell-execution tests) — skip fix applied, green branch
+  re-run pending. Do not cite #22/#23/#24 as evidence for the Muse
+  changes.
 - Runtime probe (2026-12-25, Secure VM): test hook registered disabled;
   dry run OK and workspace visible; adapter with temporary queue + fake
   token dry-ran `silent`, `pending=1`, no claim; hook removed and test

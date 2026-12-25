@@ -5087,7 +5087,7 @@ def _deliver_actions_part(path, data, st, rid, chat_id, thread, req,
 
 
 def _deliver_attachments_part(path, data, st, rid, chat_id, thread, req,
-                              attachments, business_connection_id=None):
+                               attachments, business_connection_id=None):
     for i, att in enumerate(attachments):
         if i in st["attachments_sent"]:
             continue
@@ -5097,15 +5097,15 @@ def _deliver_attachments_part(path, data, st, rid, chat_id, thread, req,
             if att.get("file_id"):
                 r = do_action(chat_id, thread, req,
                               {"type": att.get("type", "document"),
-                           "file_id": att["file_id"],
-                           "caption": att.get("caption"),
-                           "caption_parse_mode":
-                               att.get("caption_parse_mode"),
-                           "caption_entities":
-                               att.get("caption_entities")},
-                          should_cancel=lambda: is_cancelled(rid),
-                          business_connection_id=business_connection_id)
-        else:
+                               "file_id": att["file_id"],
+                               "caption": att.get("caption"),
+                               "caption_parse_mode":
+                                   att.get("caption_parse_mode"),
+                               "caption_entities":
+                                   att.get("caption_entities")},
+                              should_cancel=lambda: is_cancelled(rid),
+                              business_connection_id=business_connection_id)
+            else:
                 r = send_file(chat_id, att.get("type", "document"),
                               att.get("file_path") or att.get("path", ""),
                               att.get("caption"), thread,

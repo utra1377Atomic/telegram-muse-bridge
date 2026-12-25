@@ -22,6 +22,45 @@ Calls made outside a delivery/update scope are not journaled. This includes best
 
 Tests on the PR branch include crash after PREPARED, crash after possible acceptance before CONFIRMED, restart recovery of IN_FLIGHT, transport exception parking/no retry, confirmed suppression, retryable known pre-send failure, changed fingerprint fail-closed, chunk-slot stability, immediate inline update identity, draft stable identity/restart, encrypted journal migration/wrong-key/tamper rejection, and compaction interruption/retention of terminal states. These remain subject to the full CI result on the final commit.
 
+## Daemon-owned encrypted Outbox attachments — descriptor v1
+
+The daemon now migrates legacy file_path/path attachment entries to a
+versioned descriptor before the first Telegram send. The descriptor records:
+
+- version: 1
+- ownership: "daemon" for the encrypted copy
+- source_ownership: "user" for the original source
+- storage: "aes-256-gcm" and state: "READY"
+- a queue-relative encrypted_path, original basename and authenticated size
+- source_delete_authorized: false
+
+The encrypted object is stored under queue/outbox-owned/<request-id>/<slot>.enc.
+The ciphertext is atomically written and fsynced before the descriptor is
+persisted into the delivery JSON. A crash between ciphertext creation and
+descriptor persistence is recoverable: the next pass recreates the sidecar
+atomically from the unchanged source. A crash after descriptor persistence
+reuses and authenticates the existing sidecar. Legacy descriptors without an
+_outbox descriptor are therefore migrated on first delivery; file_id
+attachments remain Telegram-owned and do not need a local copy.
+
+Multipart reads are authenticated and decrypted into memory only; no plaintext
+copy is materialized on disk. The source file is never modified or deleted.
+The daemon-owned ciphertext is removed after terminal successful delivery or
+explicit cancellation; failed/ambiguous deliveries retain it for recovery.
+A missing/invalid BRIDGE_STORAGE_KEY fails closed for local-file attachments.
+This key is required for Outbox encryption even if the broader
+storage_encryption_enabled setting is disabled. User-owned source files
+remain subject to their owner's lifecycle and are never removed by this code.
+
+Tests cover legacy descriptor migration, AES-GCM ciphertext at rest, Multipart
+body contents, source preservation, idempotent recovery after a crash before
+descriptor persistence, and cleanup of only the daemon-owned ciphertext.
+The Worker test suite also injects forwarded text requesting secret disclosure,
+destination redirection and allowlist bypass; the Worker rejects the
+unauthorized destination before any upstream call and preserves content as
+opaque message text for an allowlisted destination. This is a mock boundary
+test, not a live Muse model prompt-injection guarantee.
+
 ## Journal compaction and retention policy
 - Implemented: `delivery_intent.compact()` writes one latest event per retained operation to a same-directory temporary file, fsyncs it, atomically replaces the journal, and fsyncs the directory on POSIX. It preserves encrypted encoding when enabled. A failed replace leaves the original journal intact. The daemon schedules it every six hours. Regression tests cover compaction, interrupted replace, and conservative source-aware retention.
 - Retention: daemon compaction runs every six hours. Old CONFIRMED events are eligible for removal after `delivery_intent_retention_days` (default 90, valid 1–3650) only when no corresponding source item remains in known queue folders. PREPARED, IN_FLIGHT and AMBIGUOUS are never age-expired; AMBIGUOUS remains indefinitely pending manual reconciliation.

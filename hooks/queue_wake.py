@@ -298,7 +298,18 @@ def _pid_alive(pid):
         return True
     except OSError:
         return False
-    # A zombie still answers kill(pid, 0) but polls nothing.
+    # A zombie still answers kill(pid, 0) but polls nothing. If it
+    # is our own child, reap it: on macOS (no /proc) this is the
+    # only way to tell a killed daemon from a live one, and without
+    # it _kill_daemon waited out both timeouts and reported "would
+    # not die" for a daemon that was already dead. A daemon that is
+    # not our child raises ChildProcessError and is unaffected.
+    try:
+        wpid, _status = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            return False
+    except (ChildProcessError, OSError):
+        pass
     try:
         for line in Path(f"/proc/{pid}/status").read_text(
                 encoding="utf-8", errors="replace").splitlines():

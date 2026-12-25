@@ -19,9 +19,9 @@
 #     provide it in the environment (e.g. from your secret store) or the
 #     revived daemon will fail validation and log why.
 #   * Paths with spaces: wrap the command, e.g.
-#       */5 * * * * bash -c 'BRIDGE_DIR="/path with spaces" exec "/path with spaces/hooks/queue-wake.sh" --keepalive-only' >>"/path with spaces/keepalive.log" 2>&1
+#       */5 * * * * bash -c 'BRIDGE_DIR="/path with spaces" exec bash "/path with spaces/hooks/queue-wake.sh" --keepalive-only' >>"/path with spaces/keepalive.log" 2>&1
 #   * Linux only, like queue-wake.sh itself.
 #   * This only revives the daemon. Answering messages still needs the
 #     5-second wake hook (or WAKE_CMD) running in your agent runtime.
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-*/5 * * * * BRIDGE_DIR=/path/to/telegram-muse-bridge /path/to/telegram-muse-bridge/hooks/queue-wake.sh --keepalive-only >>/path/to/telegram-muse-bridge/keepalive.log 2>&1
+*/5 * * * * BRIDGE_DIR=/path/to/telegram-muse-bridge bash /path/to/telegram-muse-bridge/hooks/queue-wake.sh --keepalive-only >>/path/to/telegram-muse-bridge/keepalive.log 2>&1

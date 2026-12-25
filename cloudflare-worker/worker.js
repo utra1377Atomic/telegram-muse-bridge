@@ -167,7 +167,7 @@ export async function handleRequest(request, env, now = new Date()) {
   if (invalid) return errorJson(400, invalid);
   if (body.stream) return errorJson(400, "streaming is not supported");
 
-  const dailyCap = clampInt(env.DAILY_CAP, 400, 1, 100000);
+  const dailyCap = clampInt(env.DAILY_CAP, 150, 1, 100000);
   const ratePerMin = clampInt(env.RATE_PER_MIN, 20, 1, 10000);
   const day = now.toISOString().slice(0, 10);
   const minute = now.toISOString().slice(0, 16);

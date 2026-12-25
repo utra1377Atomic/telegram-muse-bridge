@@ -56,7 +56,7 @@ DEFAULTS = {
     "fast_path_max_concurrency": 2,
     "fast_path_max_output_tokens": 4096,
     "fast_path_routing": "auto",
-    "fast_path_daily_request_cap": 400,
+    "fast_path_daily_request_cap": 150,
     "bot_commands": [
         {"command": "start", "description": "Start"},
         {"command": "help", "description": "Help"},

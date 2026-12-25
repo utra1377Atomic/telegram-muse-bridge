@@ -17,5 +17,5 @@ id = "<KV_NAMESPACE_ID>"
 
 [vars]
 MODEL = "@cf/qwen/qwen3.8-27b"
-DAILY_CAP = "400"
+DAILY_CAP = "150"
 RATE_PER_MIN = "20"

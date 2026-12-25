@@ -139,6 +139,7 @@ class TestConfigCompat(unittest.TestCase):
         cfg = self.base()
         self.assertEqual(bc.config_errors(cfg), [])
         self.assertFalse(cfg["fast_path_enabled"])  # default OFF
+        self.assertEqual(cfg["fast_path_daily_request_cap"], 150)
 
     def test_enabled_requires_model(self):
         cfg = self.base(fast_path_enabled=True,

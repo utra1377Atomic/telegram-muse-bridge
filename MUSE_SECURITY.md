@@ -125,7 +125,9 @@ untrusted data. Muse-deployment specifics:
 
 The branch now contains opt-in version-1 AES-256-GCM encryption for queue
 JSON records (`replies`, `outbound`, `failed`, `drafts`)
-and the complete `history.jsonl` blob. Enable with
+and the complete `history.jsonl` blob. Request JSON under
+`queue/requests/` remains plaintext because Muse reads it directly using the
+existing file-queue contract. Enable with
 `storage_encryption_enabled: true` and inject a separately stored
 base64-encoded 32-byte `BRIDGE_STORAGE_KEY` into the daemon. The first
 startup migrates legacy records one at a time using fsync + atomic replace;

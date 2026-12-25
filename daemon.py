@@ -5248,8 +5248,19 @@ def _deliver_attachments_part(path, data, st, rid, chat_id, thread, req,
                         return {"ok": False,
                                 "description": f"Outbox source rejected: {source_error}"}
                     try:
-                        descriptor = outbox_store.prepare(
-                            source_path, QUEUE, _storage_key(), rid, i)
+                        # Use the daemon's handle-based path/identity checks
+                        # (including Windows final-handle validation), then
+                        # encrypt exactly the bytes read from that open fd.
+                        source_fh, source_size = _open_attachment(source_path)
+                        try:
+                            source_bytes = source_fh.read(source_size + 1)
+                        finally:
+                            source_fh.close()
+                        if len(source_bytes) != source_size:
+                            raise ValueError("Outbox source changed while being accepted")
+                        descriptor = outbox_store.prepare_bytes(
+                            source_bytes, source_path.name, QUEUE,
+                            _storage_key(), rid, i)
                     except Exception as e:
                         return {"ok": False,
                                 "description": f"Outbox encryption failed: {scrub(str(e))[:120]}"}

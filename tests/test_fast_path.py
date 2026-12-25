@@ -100,7 +100,7 @@ class FastPathBase(unittest.TestCase):
     def queue(self, text="سلام، چطوری؟", **over):
         rid, req = make_req(text, **over)
         (d.QUEUE / "requests" / f"{rid}.json").write_text(
-            json.dumps(req, ensure_ascii=False))
+            json.dumps(req, ensure_ascii=False), encoding="utf-8")
         return rid, req
 
 
@@ -399,8 +399,17 @@ class TestClaimAndDelivery(FastPathBase):
         self.assertFalse((d.QUEUE / "requests" / f"{rid}.json").exists())
 
     def test_concurrent_requests_no_interference(self):
+        entered = []
+        second_entered = threading.Event()
+
         def slow(messages):
-            time.sleep(0.2)
+            entered.append(1)
+            if len(entered) >= 2:
+                second_entered.set()
+            # First caller blocks until a second is concurrently
+            # inside the provider; a serial implementation times
+            # out here and max_active stays 1.
+            second_entered.wait(timeout=5)
             return "جواب: " + messages[-1]["content"]
 
         mock = MockProvider(slow)
@@ -482,6 +491,11 @@ class TestQuotaAndContext(FastPathBase):
         d.CFG["fast_path_daily_request_cap"] = 1
         rid1, _ = self.queue("یک")
         rid2, _ = self.queue("دو")
+        base = time.time()
+        os.utime(d.QUEUE / "requests" / f"{rid1}.json",
+                 (base, base))
+        os.utime(d.QUEUE / "requests" / f"{rid2}.json",
+                 (base + 1, base + 1))
         self.assertEqual(d._fast_scan_once(), 1)
         state = json.loads(d._FAST_STATE_PATH.read_text(encoding="utf-8"))
         self.assertEqual(state["count"], 1)

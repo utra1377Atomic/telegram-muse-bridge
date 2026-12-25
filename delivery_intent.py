@@ -174,8 +174,10 @@ def call(method, payload, multipart, sender):
 def decorate(kind):
     def apply(fn):
         def wrapped(path, *args, **kwargs):
-            suffix = ":" + uuid.uuid4().hex if kind == "draft" else ""
-            with scope(f"{kind}:{getattr(path, 'stem', str(path))}{suffix}"):
+            # The queue filename is the durable identity. Randomizing draft
+            # IDs made PREPARED/CONFIRMED records impossible to reconcile
+            # after restart or repeated polling.
+            with scope(f"{kind}:{getattr(path, 'stem', str(path))}"):
                 return fn(path, *args, **kwargs)
         wrapped.__name__, wrapped.__doc__ = fn.__name__, fn.__doc__
         return wrapped

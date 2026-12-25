@@ -4668,18 +4668,12 @@ def _error_kind(result):
     code = result.get("error_code")
     if code == 429:
         return "rate"
-    # An explicit ambiguous marker wins over the HTTP status. In
-    # particular, _normalize_api_result marks Telegram 5xx responses
-    # ambiguous because the remote side may have processed the request.
-    # Retrying those blindly can duplicate a message; park for operator
-    # review instead. Only failures positively classified as pre-send
-    # transient remain eligible for automatic retry.
-    if result.get("ambiguous"):
-        return "ambiguous"
     if isinstance(code, int) and code >= 500:
         return "transient"
     if result.get("transient"):
         return "transient"
+    if result.get("ambiguous"):
+        return "ambiguous"
     if code in (400, 401, 403, 404):
         return "permanent"
     return "generic"

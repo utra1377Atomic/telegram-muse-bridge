@@ -1944,9 +1944,9 @@ def deliver_draft(path):
     rid = path.stem
     status, data = _load_delivery_file(path)
     if status == "fresh":
-        return False  # half-written draft; grace by mtime, then drop
-    path.unlink(missing_ok=True)  # drafts are ephemeral; never retry-loop
+        return False  # half-written draft; grace by mtime
     if status != "ok" or is_cancelled(rid) or not isinstance(data, dict):
+        path.unlink(missing_ok=True)
         if status in ("corrupt", "too_large"):
             log(f"draft dropped {rid}: {status}")
         return False
@@ -1954,6 +1954,7 @@ def deliver_draft(path):
     if pv is not None and (not isinstance(pv, int)
                            or isinstance(pv, bool)
                            or pv > PROTOCOL_VERSION):
+        path.unlink(missing_ok=True)
         log(f"draft dropped {rid}: unsupported protocol_version {pv!r}")
         return False
     req = load_json(QUEUE / "requests" / f"{rid}.json", {})
@@ -1961,26 +1962,36 @@ def deliver_draft(path):
         req = {}
     if req.get("chat_id") is not None and data.get("chat_id") is not None \
             and data["chat_id"] != req["chat_id"]:
+        path.unlink(missing_ok=True)
         log(f"draft dropped {rid}: chat_id differs from request chat")
         return False
     chat_id = data.get("chat_id") or req.get("chat_id")
     thread = data.get("message_thread_id", req.get("message_thread_id"))
     text = data.get("text", "")
     if not isinstance(text, str) or len(text) > 30000:
+        path.unlink(missing_ok=True)
         log(f"draft dropped {rid}: invalid/oversized text")
         return False
     try:
         _validate_rich_payload(data, "draft")
     except ValueError as e:
+        path.unlink(missing_ok=True)
         log(f"draft dropped {rid}: {e}")
         return False
+    # Keep the draft file until the journal has CONFIRMED the send. This
+    # lets PREPARED resume after a crash, while IN_FLIGHT is recovered as
+    # AMBIGUOUS and parked without sending again.
     r = send_rich_draft(chat_id, thread, rid, text,
                         rich_html=data.get("rich_html"),
                         rich_blocks=data.get("rich_blocks"),
                         should_cancel=lambda: is_cancelled(rid))
-    if not r.get("ok"):
-        log(f"draft failed {rid}: {scrub(str(r.get('description')))[:160]}")
-    return bool(r.get("ok"))
+    if r.get("ok"):
+        path.unlink(missing_ok=True)
+        return True
+    reason = scrub(str(r.get("description") or "draft delivery failed"))[:160]
+    _park_failed(path, rid, reason)
+    log(f"draft failed and parked {rid}: {reason}")
+    return False
 
 
 def thinking_map():

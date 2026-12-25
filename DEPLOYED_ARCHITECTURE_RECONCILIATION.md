@@ -23,7 +23,7 @@ reported the running daemon as local commit `f9c1725`, with content
 identical to the uploaded `daemon.py`.
 
 The source branch and PR branch were **diverged**, not a safe fast-forward:
-the PR branch was 61 commits ahead and 3 behind the supplied Worker branch
+the PR branch was 108 commits ahead and 3 behind the supplied Worker branch
 at the comparison point (merge base `4c905586130360058cf0cd241775230883226865`).
 The entire branch was not merged. The PR selectively incorporated the
 single-Worker topology and daemon proxy protocol while preserving the

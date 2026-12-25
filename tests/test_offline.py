@@ -60,6 +60,41 @@ check("malformed json fatal", raises_systemexit(lambda: d.load_config(malformed)
 check("commands generic", [c["command"] for c in cfg["bot_commands"]]
       == ["start", "help", "status", "cancel", "rich"])
 
+
+# encrypted queue-media sidecar with legacy Muse path compatibility
+import base64
+media_key = base64.b64encode(bytes(range(32))).decode("ascii")
+os.environ["BRIDGE_STORAGE_KEY"] = media_key
+d.CFG["storage_encryption_enabled"] = True
+media_dir = TMP / "queue" / "media"
+media_dir.mkdir(parents=True, exist_ok=True)
+media_path = media_dir / "media-compat.jpg"
+media_enc = media_dir / "media-compat.jpg.enc"
+media_path.write_bytes(b"private media bytes")
+d.storage_crypto.seal_file(media_path, media_enc,
+                           d.storage_crypto.load_key(), "queue-media")
+media_path.unlink()
+d._materialize_media_for_muse([{"path": str(media_path)}])
+check("encrypted media materializes exact legacy reader path",
+      media_path.read_bytes() == b"private media bytes")
+d._purge_pending_plaintext_media({"media_pending": True,
+    "media": {"path": str(media_path)}})
+check("pending media plaintext removed after interrupted handoff",
+      not media_path.exists() and media_enc.exists())
+# Legacy plaintext media is migrated before a pending request is retried.
+legacy_path = media_dir / "legacy.jpg"
+legacy_enc = media_dir / "legacy.jpg.enc"
+legacy_path.write_bytes(b"legacy plaintext")
+d._purge_pending_plaintext_media({"media_pending": True,
+    "media": {"path": str(legacy_path)}})
+check("legacy pending media migrates to encrypted sidecar",
+      not legacy_path.exists() and d.storage_crypto.is_envelope(legacy_enc.read_bytes()))
+d._materialize_media_for_muse([{"path": str(legacy_path)}])
+check("legacy migration preserves Muse path contract",
+      legacy_path.read_bytes() == b"legacy plaintext")
+d.CFG["storage_encryption_enabled"] = False
+os.environ.pop("BRIDGE_STORAGE_KEY", None)
+
 # outbound attachments shape
 atts = d.outbound_attachments({"file_path": "/a.pdf", "type": "document",
     "attachments": [{"type": "photo", "path": "/b.jpg"}, {"file_path": "/c.mp4"}]})

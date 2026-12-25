@@ -501,6 +501,56 @@ class AttachmentSecurityTests(BridgeTestCase):
         self.assertEqual(self.api_calls, [])
 
 
+    def test_daemon_owned_outbox_encrypts_copy_and_multipart_reads_ciphertext(self):
+        import base64
+        source = self.outbox / "operator-owned.txt"
+        payload = b"private attachment payload: do not persist plaintext"
+        source.write_bytes(payload)
+        key = self.d._storage_key()
+        descriptor = self.d.outbox_store.prepare(
+            source, self.d.QUEUE, key, "outbox-test-request", 0)
+        encrypted = self.d.QUEUE / descriptor["encrypted_path"]
+        self.assertTrue(encrypted.is_file())
+        self.assertNotIn(payload, encrypted.read_bytes())
+        self.assertEqual(source.read_bytes(), payload)
+        self.d.outbox_store.validate_descriptor(descriptor, self.d.QUEUE)
+
+        captured = {}
+        def fake_api(method, payload=None, timeout=35, multipart=None):
+            stream, content_type = multipart
+            body = stream.read()
+            captured.update(method=method, body=body, content_type=content_type)
+            return {"ok": True, "result": {"message_id": 321}}
+        self.d.api = mock.MagicMock(side_effect=fake_api)
+        result = self.d.send_file(
+            USER, "document", {"_daemon_owned": descriptor},
+            caption="safe caption")
+        self.assertTrue(result["ok"])
+        self.assertEqual(captured["method"], "sendDocument")
+        self.assertIn(payload, captured["body"])
+        self.assertIn(b"safe caption", captured["body"])
+        self.assertEqual(source.read_bytes(), payload)
+
+    def test_outbox_crash_before_descriptor_persist_is_idempotently_recoverable(self):
+        source = self.outbox / "crash-recovery.bin"
+        payload = os.urandom(8192)
+        source.write_bytes(payload)
+        key = self.d._storage_key()
+        # Simulate crash after sidecar fsync but before queue descriptor write.
+        first = self.d.outbox_store.prepare(
+            source, self.d.QUEUE, key, "outbox-crash-request", 2)
+        second = self.d.outbox_store.prepare(
+            source, self.d.QUEUE, key, "outbox-crash-request", 2)
+        self.assertEqual(first["encrypted_path"], second["encrypted_path"])
+        stream, size, name = self.d.outbox_store.open_stream(
+            second, self.d.QUEUE, key)
+        with stream:
+            self.assertEqual(stream.read(), payload)
+        self.assertEqual(size, len(payload))
+        self.assertEqual(name, source.name)
+        self.assertEqual(source.read_bytes(), payload)
+
+
 # --------------------------------------------------------------------- O
 class RichOutputTests(BridgeTestCase):
     def test_oversized_table_row_chunked_within_limit(self):

@@ -1,3 +1,54 @@
+# Superseding verification status — 2026-12-26
+
+This section supersedes stale candidate/CI statements and conflicting historical checkboxes below. It is an evidence ledger, not release approval.
+
+## Exact current candidate and CI
+
+- Branch: `feat/production-hardening-1.2.0`
+- Previously audited HEAD: `d3f4cb02d4f9a3fc329f1c6c73b9b202dd6340ef`
+- PR #1: open, Draft, not merged.
+- Push run [51859191622](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51859191622): API status `pending`, zero jobs returned.
+- PR run [51859196955](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51859196955): API status `pending`, zero jobs returned.
+- Older push run [51854670148](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51854670148): completed/cancelled; its SHA is `9fc7e7faebeea81a068fff54eacca89e91210f77`, not the candidate.
+- Older PR run [51854675199](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51854675199): completed/cancelled; its SHA is `9fc7e7faebeea81a068fff54eacca89e91210f77`, not the candidate.
+- No green 10-job matrix has been verified on `d3f4cb0`. No test logs exist for the two pending runs because no jobs have been created.
+
+## Delivery journal / compaction
+
+- Durable Intent code and regression tests exist in `delivery_intent.py` and `tests/test_delivery_intent.py`.
+- The source includes `delivery_intent.compact()`, scheduled compaction, atomic replacement and interruption/retention tests. Therefore the older statement that the journal is append-only and lacks compaction is stale.
+- PREPARED is persisted before send; IN_FLIGHT recovered after restart becomes AMBIGUOUS; ambiguous operations are parked and not blindly retried.
+- This is not Exactly Once or At Least Once delivery. Ambiguous outcomes can result in loss or duplication and require reconciliation.
+- These tests are not verified as passing on the exact candidate until CI completes.
+
+## Encryption / media scope
+
+- Daemon-owned Outbox copies use AES-256-GCM and are read/decrypted in memory for Multipart; the original user-owned source is not modified or deleted.
+- This does not mean all user/Muse source files are encrypted. User-owned Outbox source files remain plaintext under filesystem ACLs by contract.
+- Downloaded queue media can have encrypted sidecars, but a plaintext compatibility lease is materialized while Muse reads it. Full end-to-end encryption at every boundary is not established.
+- The Outbox key `BRIDGE_STORAGE_KEY` is required for local-file Outbox delivery even when general storage encryption is disabled.
+
+## Mock automation versus integrated E2E
+
+- Python daemon tests and Worker Node tests exist as separate mocked suites. Worker tests use a simulated Durable Object SQL state implementation.
+- No single integrated Daemon → Worker/DO → Mock Telegram/Muse harness has been added or run in this verification pass.
+- No live Telegram Test Bot, deployed staging Worker, real Muse runtime, Windows desktop acceptance, or production Worker/source parity has been verified.
+- Therefore integrated E2E remains **NOT VERIFIED**; existing component tests must not be described as a completed integrated E2E.
+
+## Release gate — current
+
+- [ ] 10/10 CI jobs green on one exact final SHA.
+- [ ] Integrated local mock E2E across Daemon, Worker/DO, Telegram and Muse, including actor_trust, malicious Forward/Caption, encrypted media/Outbox Multipart, HMAC/Replay/Allowlist, crash/restart/AMBIGUOUS and source preservation.
+- [ ] Dedicated Test Bot E2E and real Muse wake/restart recovery.
+- [ ] Windows desktop acceptance.
+- [ ] Staging Worker deployment and protocol/source parity review.
+- [ ] Security/operations sign-off, backups and restoration test.
+- [ ] Final review of all send paths and release documentation.
+
+PR #1 must remain Draft and release status NO-GO until the required gates above are evidenced. Do not modify `main`, the production Worker, or the live bot as part of this checklist.
+
+---
+
 > **Delivery intent addendum (2026-12-26):** The PR branch now implements the journal and crash-injection tests described in `PRODUCTION_HARDENING_REPORT.md`. This does not close the release gate until CI passes on the exact final commit and review confirms every send path. The journal is append-only and lacks compaction; this remains a release/operations item.
 
 # Release checklist — Telegram Muse Bridge 1.2.0

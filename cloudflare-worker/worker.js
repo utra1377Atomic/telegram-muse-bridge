@@ -1,22 +1,25 @@
-// telegram-bridge-ai — OpenAI-compatible proxy to Workers AI.
+// telegram-bridge — ONE Worker for both bridge proxies.
 //
-// Why this exists: the bridge daemon must never hold a Cloudflare API
-// token. This Worker calls the model through the internal AI binding
-// (env.AI), which needs no token in code or config. The only credential
-// the daemon holds is SHARED_SECRET: a random, single-purpose,
-// revocable secret whose compromise costs only this Worker's capped
-// free quota — never account access.
+// /ai/v1/chat/completions  OpenAI-compatible Workers AI fast path.
+//   The model is called through the internal AI binding (env.AI),
+//   which needs no Cloudflare API token anywhere. The daemon holds
+//   only AI_SHARED_SECRET: random, single-purpose, revocable; its
+//   compromise costs only this Worker's capped free AI quota.
 //
-// Bindings (see wrangler.toml / README.md):
-//   AI            Workers AI binding
-//   LIMITS        KV namespace for daily + per-minute counters
-//   SHARED_SECRET secret_text binding (never commit its value)
-//   MODEL         plain_text, forced server-side
-//   DAILY_CAP     plain_text, max model calls per UTC day
-//   RATE_PER_MIN  plain_text, max model calls per UTC minute
+// /tg/bot<secret>/<method> and /tg/file/bot<secret>/<file_path>
+//   Telegram Bot API proxy. The real bot token lives ONLY as the
+//   TELEGRAM_BOT_TOKEN Worker secret (set by the owner in the
+//   Cloudflare dashboard). The daemon sends TG_SHARED_SECRET in the
+//   token position; the Worker forwards to api.telegram.org with
+//   the real token. Compromise of TG_SHARED_SECRET costs only this
+//   bot's API access until rotated — not a Cloudflare credential.
 //
-// Message content is never logged. Errors return OpenAI-shaped JSON
-// without echoing request content or secrets.
+// The two shared secrets are deliberately distinct: leaking one
+// does not grant the other surface. Bindings: AI, LIMITS (KV rate
+// counters, ai:/tg: key prefixes), AI_SHARED_SECRET,
+// TG_SHARED_SECRET, TELEGRAM_BOT_TOKEN (secrets), MODEL, DAILY_CAP,
+// AI_RATE_PER_MIN, TG_RATE_PER_MIN (plain text).
+// Message content and tokens are never logged or echoed.
 
 const DEFAULT_MODEL = "@cf/qwen/qwen3.8-27b";
 const MAX_MESSAGES = 40;
@@ -102,61 +105,20 @@ export function extractText(result) {
   return "";
 }
 
-export async function handleRequest(request, env, now = new Date()) {
-  const url = new URL(request.url);
-  if (url.pathname === "/health" && request.method === "GET") {
-    return json(200, { ok: true });
-  }
-  if (url.pathname !== "/v1/chat/completions") {
-    return errorJson(404, "not found");
-  }
+export async function handleAiRequest(request, env, now = new Date()) {
   if (request.method !== "POST") {
     return errorJson(405, "method not allowed");
   }
-  if (!env.SHARED_SECRET || !env.AI || !env.LIMITS) {
+  if (!env.AI_SHARED_SECRET || !env.AI || !env.LIMITS) {
     return errorJson(500, "worker is not configured", "server_error");
   }
   const auth = request.headers.get("Authorization") || "";
   const presented = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  if (!(await secretMatches(presented, env.SHARED_SECRET))) {
+  if (!(await secretMatches(presented, env.AI_SHARED_SECRET))) {
     return errorJson(401, "unauthorized", "authentication_error");
   }
-  const declaredLength = Number(request.headers.get("Content-Length") || 0);
-  if (declaredLength > MAX_BODY_BYTES) {
-    return errorJson(413, "body too large");
-  }
-  // Enforce the limit in bytes, not JS UTF-16 code units. A streaming
-  // reader also stops oversized bodies before buffering the whole payload.
-  let raw;
-  try {
-    const reader = request.body && request.body.getReader
-      ? request.body.getReader() : null;
-    if (!reader) {
-      raw = "";
-    } else {
-      const chunks = [];
-      let totalBytes = 0;
-      while (true) {
-        const part = await reader.read();
-        if (part.done) break;
-        totalBytes += part.value.byteLength;
-        if (totalBytes > MAX_BODY_BYTES) {
-          await reader.cancel();
-          return errorJson(413, "body too large");
-        }
-        chunks.push(part.value);
-      }
-      const bytes = new Uint8Array(totalBytes);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    }
-  } catch {
-    return errorJson(400, "invalid request body");
-  }
+  const raw = await request.text();
+  if (raw.length > MAX_BODY_BYTES) return errorJson(413, "body too large");
   let body;
   try {
     body = JSON.parse(raw);
@@ -167,28 +129,16 @@ export async function handleRequest(request, env, now = new Date()) {
   if (invalid) return errorJson(400, invalid);
   if (body.stream) return errorJson(400, "streaming is not supported");
 
-  const dailyCap = clampInt(env.DAILY_CAP, 150, 1, 100000);
-  const ratePerMin = clampInt(env.RATE_PER_MIN, 20, 1, 10000);
+  const dailyCap = clampInt(env.DAILY_CAP, 400, 1, 100000);
+  const ratePerMin = clampInt(env.AI_RATE_PER_MIN, 20, 1, 10000);
   const day = now.toISOString().slice(0, 10);
   const minute = now.toISOString().slice(0, 16);
-  let minOk;
-  let dayOk;
-  try {
-    minOk = await bumpCounter(env.LIMITS, `min:${minute}`,
-                              ratePerMin, 180);
-    if (!minOk) {
-      return errorJson(429, "rate limit exceeded", "rate_limit_error", {
-        "Retry-After": "60",
-      });
-    }
-    dayOk = await bumpCounter(env.LIMITS, `day:${day}`,
-                              dailyCap, 172800);
-  } catch {
-    // KV can throttle writes (including same-key writes during bursts)
-    // or be temporarily unavailable. Fail closed and let the bridge's
-    // normal provider-error path fall back to Muse; never call the model
-    // when the quota guard could not be consulted/updated.
-    return errorJson(503, "quota service unavailable", "server_error", {
+  const [minOk, dayOk] = await Promise.all([
+    bumpCounter(env.LIMITS, `ai:min:${minute}`, ratePerMin, 180),
+    bumpCounter(env.LIMITS, `ai:day:${day}`, dailyCap, 172800),
+  ]);
+  if (!minOk) {
+    return errorJson(429, "rate limit exceeded", "rate_limit_error", {
       "Retry-After": "60",
     });
   }
@@ -239,6 +189,188 @@ export async function handleRequest(request, env, now = new Date()) {
     ],
     usage: (result && result.usage) || null,
   });
+}
+
+// ---- Telegram Bot API proxy (/tg/...) ----
+
+const METHOD_RE = /^[A-Za-z][A-Za-z0-9_]{1,63}$/;
+const TG_MAX_BODY_BYTES = 64 * 1024 * 1024; // Bot API upload ceiling
+
+const TG_METHODS = new Set([
+  "getMe", "getUpdates", "getFile", "sendMessage", "sendChatAction",
+  "sendPhoto", "sendVideo", "sendVoice", "sendAudio", "sendAnimation",
+  "sendSticker", "sendVideoNote", "sendDocument", "sendLocation",
+  "sendVenue", "sendContact", "sendPoll", "sendDice", "setMessageReaction",
+  "editMessageReplyMarkup", "editMessageCaption", "editMessageText",
+  "approveChatJoinRequest", "declineChatJoinRequest", "copyMessage",
+  "forwardMessage", "deleteMessage", "pinChatMessage", "unpinChatMessage",
+  "sendMediaGroup", "setMyCommands", "answerInlineQuery",
+  "answerCallbackQuery",
+]);
+
+export function parseRoute(pathname) {
+  // Credentials are accepted only in Authorization headers, never in URLs.
+  const method = pathname.match(/^\/tg\/api\/([^/]+)$/);
+  if (method && METHOD_RE.test(method[1]) && TG_METHODS.has(method[1])) {
+    return { kind: "method", method: method[1] };
+  }
+  if (pathname.startsWith("/tg/file/")) {
+    const raw = pathname.slice("/tg/file/".length);
+    const parts = raw.split("/");
+    if (!raw || parts.some((p) => !p)) return null;
+    let decoded;
+    try { decoded = parts.map((p) => decodeURIComponent(p)); }
+    catch { return null; }
+    if (decoded.some((p) => p === "." || p === ".." ||
+        p.includes("/") || p.includes("\\\\") ||
+        [...p].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127))) {
+      return null;
+    }
+    return { kind: "file", filePath: decoded.map(encodeURIComponent).join("/") };
+  }
+  return null;
+}
+
+async function verifyTgAuth(request, env, pathname, now) {
+  const auth = request.headers.get("Authorization") || "";
+  const presented = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (!(await secretMatches(presented, env.TG_SHARED_SECRET))) return false;
+  const ts = request.headers.get("X-Bridge-Timestamp") || "";
+  const nonce = request.headers.get("X-Bridge-Nonce") || "";
+  const signature = request.headers.get("X-Bridge-Signature") || "";
+  if (!/^\\d{10}$/.test(ts) || !/^[a-f0-9]{32}$/.test(nonce) ||
+      !/^[a-f0-9]{64}$/.test(signature)) return false;
+  const seconds = Number(ts);
+  if (!Number.isSafeInteger(seconds) || Math.abs(Math.floor(now.getTime()/1000)-seconds) > 60) return false;
+  const canonical = [ts, nonce, request.method, pathname].join("\\n");
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(env.TG_SHARED_SECRET),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const expected = new Uint8Array(await crypto.subtle.sign(
+    "HMAC", key, new TextEncoder().encode(canonical)));
+  const supplied = Uint8Array.from(signature.match(/../g), (x) => parseInt(x, 16));
+  let diff = 0;
+  for (let i=0;i<expected.length;i++) diff |= expected[i] ^ supplied[i];
+  if (diff !== 0) return false;
+  // KV is an eventually-consistent replay brake, not a linearizable
+  // nonce ledger. A Durable Object would be required for strict global
+  // single-use semantics; do not claim stronger guarantees than this.
+  const replayKey = `tg:nonce:${nonce}`;
+  if (await env.LIMITS.get(replayKey)) return false;
+  await env.LIMITS.put(replayKey, "1", { expirationTtl: 120 });
+  return true;
+}
+
+export async function handleTgRequest(request, env, now = new Date(),
+                                    fetchFn = fetch) {
+  const url = new URL(request.url);
+  const route = parseRoute(url.pathname);
+  if (!route) return json(404, { ok: false, description: "not found" });
+  if (!env.TG_SHARED_SECRET || !env.TELEGRAM_BOT_TOKEN || !env.LIMITS) {
+    return json(500, { ok: false, description: "worker is not configured" });
+  }
+  const expectedMethod = route.kind === "file" ? "GET" : "POST";
+  if (request.method !== expectedMethod) {
+    return json(405, { ok: false, description: "method not allowed" },
+                { Allow: expectedMethod });
+  }
+  try {
+    if (!(await verifyTgAuth(request, env, url.pathname, now))) {
+      return json(401, { ok: false, description: "unauthorized" });
+    }
+  } catch {
+    return json(503, { ok: false, description: "authorization service unavailable" },
+                { "Retry-After": "30" });
+  }
+
+  const minute = now.toISOString().slice(0, 16);
+  const day = now.toISOString().slice(0, 10);
+  const ratePerMin = clampInt(env.TG_RATE_PER_MIN, 600, 1, 100000);
+  const dailyCap = clampInt(env.TG_DAILY_CAP, 10000, 1, 1000000);
+  try {
+    const minOk = await bumpCounter(env.LIMITS, `tg:min:${minute}`, ratePerMin, 180);
+    if (!minOk) return json(429, { ok: false, description: "rate limit exceeded" },
+                           { "Retry-After": "60" });
+    const dayOk = await bumpCounter(env.LIMITS, `tg:day:${day}`, dailyCap, 172800);
+    if (!dayOk) return json(429, { ok: false, description: "daily cap exceeded" },
+                           { "Retry-After": "3600" });
+  } catch {
+    return json(503, { ok: false, description: "quota service unavailable" },
+                { "Retry-After": "60" });
+  }
+
+  const upstream = route.kind === "method"
+    ? `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${route.method}`
+    : `https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${route.filePath}`;
+
+  let body;
+  if (route.kind === "method") {
+    const ctype = request.headers.get("Content-Type") || "";
+    if (!(ctype.startsWith("application/json") ||
+          ctype.startsWith("multipart/form-data;"))) {
+      return json(415, { ok: false, description: "unsupported content type" });
+    }
+    try {
+      const reader = request.body && request.body.getReader ? request.body.getReader() : null;
+      if (reader) {
+        const chunks = [];
+        let total = 0;
+        while (true) {
+          const part = await reader.read();
+          if (part.done) break;
+          total += part.value.byteLength;
+          if (total > TG_MAX_BODY_BYTES) {
+            await reader.cancel();
+            return json(413, { ok: false, description: "body too large" });
+          }
+          chunks.push(part.value);
+        }
+        body = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
+      } else {
+        body = new Uint8Array();
+      }
+    } catch {
+      return json(400, { ok: false, description: "invalid request body" });
+    }
+  }
+
+  const headers = {};
+  const ctype = request.headers.get("Content-Type");
+  if (ctype) headers["Content-Type"] = ctype;
+  let resp;
+  try {
+    resp = await fetchFn(upstream, {
+      method: request.method, headers, body, redirect: "manual",
+    });
+  } catch {
+    return json(502, { ok: false, description: "upstream request failed" });
+  }
+  const outHeaders = { "Cache-Control": "no-store" };
+  const rctype = resp.headers.get("Content-Type");
+  if (rctype) outHeaders["Content-Type"] = rctype;
+  const retryAfter = resp.headers.get("Retry-After");
+  if (retryAfter) outHeaders["Retry-After"] = retryAfter;
+  return new Response(resp.body, { status: resp.status, headers: outHeaders });
+}
+export async function handleRequest(request, env, now = new Date(),
+                                    fetchFn = fetch) {
+  const url = new URL(request.url);
+  if (url.pathname === "/health" && request.method === "GET") {
+    return json(200, {
+      ok: true,
+      ai: Boolean(env.AI),
+      telegram_configured: Boolean(env.TELEGRAM_BOT_TOKEN),
+    });
+  }
+  if (url.pathname === "/ai/v1/chat/completions") {
+    return handleAiRequest(request, env, now);
+  }
+  if (url.pathname.startsWith("/tg/")) {
+    return handleTgRequest(request, env, now, fetchFn);
+  }
+  return errorJson(404, "not found");
 }
 
 export default {

@@ -7,10 +7,10 @@ on:
 permissions:
   contents: read
 
-# Never cancel a matrix run because another push/PR event arrived.
-# Push and PR runs have separate groups; queued retries remain observable.
+# Keep one active and one latest-pending run per push branch / PR.
+# Do not cancel active runs; newer commits replace stale pending runs.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.sha }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -46,6 +46,12 @@ jobs:
         run: |
           python tests/test_offline.py
           python -m unittest discover -s tests
+
+      - name: Worker protocol and adversarial regression tests
+        if: runner.os == 'Linux' && matrix.python-version == '3.11'
+        run: |
+          node --check cloudflare-worker/worker.js
+          node --test cloudflare-worker/worker.test.mjs
 
       - name: Shell scripts parse (Linux/macOS)
         if: runner.os != 'Windows'

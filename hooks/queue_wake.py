@@ -112,6 +112,37 @@ class BridgeError(Exception):
     """Fatal, operator-visible error; nothing may be claimed."""
 
 
+_READ_RETRY_DELAYS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5)
+
+
+def _read_text_with_retry(path, encoding="utf-8"):
+    """Path.read_text with bounded retry on PermissionError.
+
+    Windows sharing violation, read side: config/status/cancelled/
+    request files are atomically replaced by the daemon, and reading
+    one in that instant (or while an indexer holds it) raises
+    PermissionError even though the file is fine milliseconds later.
+    Without the retry the hook either fails the whole poll or skips
+    a claimable request. A genuine permission error still raises
+    after the bounded delays (~1.2s total)."""
+    for delay in _READ_RETRY_DELAYS:
+        try:
+            return Path(path).read_text(encoding=encoding)
+        except PermissionError:
+            time.sleep(delay)
+    return Path(path).read_text(encoding=encoding)
+
+
+def _read_bytes_with_retry(path):
+    """Path.read_bytes with the same bounded sharing-violation retry."""
+    for delay in _READ_RETRY_DELAYS:
+        try:
+            return Path(path).read_bytes()
+        except PermissionError:
+            time.sleep(delay)
+    return Path(path).read_bytes()
+
+
 # ---------------------------------------------------------------- locking
 class FileLock:
     """Cross-platform advisory file lock (msvcrt on Windows, flock else).
@@ -212,7 +243,7 @@ def load_bridge(bridge_dir, config_path=None):
             f"config.json missing at {cfg_path} - copy config.example.json "
             "to config.json and edit it (nothing claimed)")
     try:
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg = json.loads(_read_text_with_retry(cfg_path))
     except Exception as exc:
         raise BridgeError(f"config.json is not valid JSON ({exc}); "
                           "nothing claimed")
@@ -561,7 +592,7 @@ def _read_pidfile(bridge):
     optional started_at epoch line (legacy files have only the pid)."""
     pidfile = bridge / "daemon.pid"
     try:
-        lines = pidfile.read_text(encoding="utf-8").splitlines()
+        lines = _read_text_with_retry(pidfile).splitlines()
         pid = int(lines[0].strip())
         started_at = float(lines[1].strip()) if len(lines) > 1 else None
         return pid, pidfile.stat().st_mtime, started_at
@@ -582,7 +613,7 @@ def _read_instance_info(bridge):
     None. Reading never writes to the lock file."""
     lock_path = bridge / "daemon.instance.lock"
     try:
-        raw = lock_path.read_bytes()[:4096]
+        raw = _read_bytes_with_retry(lock_path)[:4096]
         record = json.loads(raw.decode("utf-8", "replace").strip()
                             .splitlines()[0])
         if isinstance(record, dict) and isinstance(
@@ -654,8 +685,7 @@ def _daemon_health(bridge, info=None):
     Falls back to the legacy heartbeat file when no status.json."""
     status = None
     try:
-        data = json.loads((bridge / "status.json").read_text(
-            encoding="utf-8"))
+        data = json.loads(_read_text_with_retry(bridge / "status.json"))
         if isinstance(data, dict):
             status = data
     except Exception:
@@ -817,7 +847,7 @@ def _load_cancelled(bridge):
             "cancelled.json.corrupt_marker")
     path = bridge / "cancelled.json"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_text_with_retry(path))
     except FileNotFoundError:
         return set()
     except Exception as exc:
@@ -898,7 +928,7 @@ def _claim_once(info, max_workers, lease):
             if (queue / "replies" / f"{rid}.json").exists():
                 continue  # reply exists: never claim again
             try:
-                data = json.loads(req.read_text(encoding="utf-8"))
+                data = json.loads(_read_text_with_retry(req))
             except Exception:
                 print(f"queue_wake: request {rid} is not valid JSON; "
                       "skipping this poll", file=sys.stderr)

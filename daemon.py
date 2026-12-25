@@ -6876,7 +6876,6 @@ def main():
         log("another daemon instance running in this directory; "
             "exiting (78)")
         return 78
-    _write_instance_info(_lock_f)
     if CFG.get("storage_encryption_enabled", False):
         try:
             migration = migrate_encrypted_storage()
@@ -6890,6 +6889,7 @@ def main():
             log(f"FATAL: encrypted storage migration failed: "
                 f"{scrub(str(e))[:160]}")
             return 78
+    _write_instance_info(_lock_f)
     _write_status()
     try:
         # getMe sanity: catch a wrong/revoked token immediately, not

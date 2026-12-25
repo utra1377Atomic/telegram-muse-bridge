@@ -604,7 +604,7 @@ export async function handleTgRequest(request, env, now = new Date(),
   const url = new URL(request.url);
   const route = parseRoute(url.pathname);
   if (!route || url.search) return json(404, { ok: false, description: "not found" });
-  if (!env.TG_SHARED_SECRET || !env.TELEGRAM_BOT_TOKEN || !env.LIMITS) {
+  if (!env.TG_SHARED_SECRET || !env.TELEGRAM_BOT_TOKEN || !env.STATE) {
     return json(500, { ok: false, description: "worker is not configured" });
   }
   const allow = getTgAllowlist(env);
@@ -623,42 +623,16 @@ export async function handleTgRequest(request, env, now = new Date(),
                 { "Retry-After": "30" });
   }
 
-  const minute = now.toISOString().slice(0, 16);
-  const day = now.toISOString().slice(0, 10);
-  const ratePerMin = clampInt(env.TG_RATE_PER_MIN, 600, 1, 100000);
-  const dailyCap = clampInt(env.TG_DAILY_CAP, 10000, 1, 1000000);
-  try {
-    const minOk = await bumpCounter(env.LIMITS, `tg:min:${minute}`, ratePerMin, 180);
-    if (!minOk) return json(429, { ok: false, description: "rate limit exceeded" },
-                           { "Retry-After": "60" });
-    const dayOk = await bumpCounter(env.LIMITS, `tg:day:${day}`, dailyCap, 172800);
-    if (!dayOk) return json(429, { ok: false, description: "daily cap exceeded" },
-                           { "Retry-After": "3600" });
-  } catch {
-    return json(503, { ok: false, description: "quota service unavailable" },
-                { "Retry-After": "60" });
-  }
-
-  if (route.kind === "file") {
-    let decodedPath;
-    try { decodedPath = route.filePath.split("/").map(decodeURIComponent).join("/"); }
-    catch { return json(400, { ok: false, description: "invalid file path" }); }
-    try {
-      if (!(await hasOpaqueId(env, "filepath", decodedPath))) {
-        return json(403, { ok: false, description: "file path was not issued by an authorized getFile request" });
-      }
-    } catch {
-      return json(503, { ok: false, description: "file authorization unavailable" });
-    }
-  }
-
-  const upstream = route.kind === "method"
-    ? `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${route.method}`
-    : `https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${route.filePath}`;
-
   let body;
   let fields = null;
-  if (route.kind === "method") {
+  let required = null;
+  let offset = null;
+  let decodedPath = null;
+  if (route.kind === "file") {
+    try { decodedPath = route.filePath.split("/").map(decodeURIComponent).join("/"); }
+    catch { return json(400, { ok: false, description: "invalid file path" }); }
+    required = await makeCapability("filepath", decodedPath, 86400);
+  } else {
     const ctype = request.headers.get("Content-Type") || "";
     if (!(ctype.startsWith("application/json") ||
           ctype.startsWith("multipart/form-data;"))) {
@@ -680,8 +654,8 @@ export async function handleTgRequest(request, env, now = new Date(),
           chunks.push(part.value);
         }
         body = new Uint8Array(total);
-        let offset = 0;
-        for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
+        let offsetBytes = 0;
+        for (const chunk of chunks) { body.set(chunk, offsetBytes); offsetBytes += chunk.byteLength; }
       } else {
         body = new Uint8Array();
       }
@@ -692,34 +666,24 @@ export async function handleTgRequest(request, env, now = new Date(),
     if (route.method === "getUpdates" && !fields) {
       return json(400, { ok: false, description: "getUpdates body must be a JSON object" });
     }
-    if (route.method === "getUpdates" && fields && fields.offset !== undefined) {
+    if (route.method === "getUpdates" && fields.offset !== undefined) {
       if (!Number.isSafeInteger(fields.offset) || fields.offset < 0) {
         return json(400, { ok: false, description: "invalid update offset" });
       }
-      try {
-        const maximum = await env.LIMITS.get("tg:max_update_id");
-        if (maximum !== null) {
-          const maxId = Number(maximum);
-          if (!Number.isSafeInteger(maxId) || maxId < 0) {
-            return json(503, { ok: false, description: "update cursor state is invalid" });
-          }
-          if (fields.offset > maxId + 1) {
-            return json(409, { ok: false, description: "update offset exceeds observed cursor" });
-          }
-        }
-      } catch {
-        return json(503, { ok: false, description: "update cursor state unavailable" });
-      }
+      offset = fields.offset;
     }
     if (route.method === "getFile") {
-      if (!fields || !(await hasOpaqueId(env, "fileid", fields.file_id))) {
-        return json(403, { ok: false, description: "file_id was not observed in an authorized update" });
+      if (!fields || typeof fields.file_id !== "string" || !fields.file_id) {
+        return json(400, { ok: false, description: "getFile requires file_id" });
       }
+      required = await makeCapability("fileid", fields.file_id, 604800);
     } else if (route.method === "approveChatJoinRequest" ||
                route.method === "declineChatJoinRequest") {
-      if (!fields || !(await hasJoinCapability(env, fields.chat_id, fields.user_id))) {
-        return json(403, { ok: false, description: "join request was not observed in an authorized update" });
+      if (!fields || fields.chat_id === undefined || fields.user_id === undefined) {
+        return json(400, { ok: false, description: "join approval requires chat_id and user_id" });
       }
+      required = await makeCapability("join",
+        String(fields.chat_id) + ":" + String(fields.user_id), 604800);
     } else if (TG_CHAT_METHODS.has(route.method)) {
       if (!fields || !allowedChatId(fields.chat_id, allow)) {
         return json(403, { ok: false, description: "target chat is not allowlisted" });
@@ -731,15 +695,48 @@ export async function handleTgRequest(request, env, now = new Date(),
     } else if (route.method === "answerInlineQuery" || route.method === "answerCallbackQuery") {
       const key = route.method === "answerInlineQuery" ? "inline_query" : "callback_query";
       const field = route.method === "answerInlineQuery" ? "inline_query_id" : "callback_query_id";
-      if (!fields || !(await hasOpaqueId(env, key, fields[field]))) {
-        return json(403, { ok: false, description: "query id was not observed in an authorized update" });
+      if (!fields || typeof fields[field] !== "string" || !fields[field]) {
+        return json(400, { ok: false, description: "query answer requires query id" });
       }
+      required = await makeCapability(key, fields[field], 86400);
     } else if (route.method === "setMyCommands" && fields && fields.scope &&
                fields.scope.chat_id !== undefined &&
                !allowedChatId(fields.scope.chat_id, allow)) {
       return json(403, { ok: false, description: "command scope chat is not allowlisted" });
     }
   }
+
+  const minute = now.toISOString().slice(0, 16);
+  const day = now.toISOString().slice(0, 10);
+  let quota;
+  try {
+    quota = await stateCall(env, {
+      op: "consumeTg",
+      now: Math.floor(now.getTime() / 1000),
+      nonce: request.headers.get("X-Bridge-Nonce"),
+      minuteKey: `tg:min:${minute}`,
+      dayKey: `tg:day:${day}`,
+      minuteCap: clampInt(env.TG_RATE_PER_MIN, 600, 1, 100000),
+      dayCap: clampInt(env.TG_DAILY_CAP, 10000, 1, 1000000),
+      required,
+      offset,
+    });
+  } catch {
+    return json(503, { ok: false, description: "quota/authorization state unavailable" },
+                { "Retry-After": "60" });
+  }
+  if (!quota.ok) {
+    if (quota.reason === "replay") return json(401, { ok: false, description: "replayed request" });
+    if (quota.reason === "capability") return json(403, { ok: false, description: "capability not issued" });
+    if (quota.reason === "offset") return json(409, { ok: false, description: "update offset exceeds observed cursor" });
+    if (quota.reason === "rate") return json(429, { ok: false, description: "rate limit exceeded" }, { "Retry-After": "60" });
+    if (quota.reason === "daily") return json(429, { ok: false, description: "daily cap exceeded" }, { "Retry-After": "3600" });
+    return json(503, { ok: false, description: "authorization state unavailable" });
+  }
+
+  const upstream = route.kind === "method"
+    ? `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${route.method}`
+    : `https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${route.filePath}`;
 
   const headers = {};
   const ctype = request.headers.get("Content-Type");
@@ -760,6 +757,7 @@ export async function handleTgRequest(request, env, now = new Date(),
     if (data && data.ok === true) {
       if (!Array.isArray(data.result)) return json(502, { ok: false, description: "invalid Telegram update result" });
       const visible = [];
+      const capabilities = [];
       let maxUpdateId = null;
       try {
         for (const item of data.result) {
@@ -768,25 +766,23 @@ export async function handleTgRequest(request, env, now = new Date(),
           }
           maxUpdateId = maxUpdateId === null ? item.update_id : Math.max(maxUpdateId, item.update_id);
           if (updateAllowed(item, allow)) {
-            await rememberUpdateCapabilities(item, env);
+            capabilities.push(...await collectUpdateCapabilities(item));
             visible.push(item);
           } else {
-            // Preserve update_id so the daemon can advance its offset without
+            // Preserve update_id so the daemon advances its offset without
             // receiving the unallowlisted message body or sender metadata.
             visible.push({ update_id: item.update_id, bridge_filtered: true });
           }
         }
-        if (maxUpdateId !== null) {
-          const previous = await env.LIMITS.get("tg:max_update_id");
-          const prevNum = previous === null ? -1 : Number(previous);
-          if (previous !== null && (!Number.isSafeInteger(prevNum) || prevNum < 0)) {
-            return json(503, { ok: false, description: "update cursor state is invalid" });
-          }
-          await env.LIMITS.put("tg:max_update_id",
-            String(Math.max(prevNum, maxUpdateId)));
-        }
+        const recorded = await stateCall(env, {
+          op: "recordUpdates",
+          now: Math.floor(now.getTime() / 1000),
+          maxUpdateId,
+          capabilities,
+        });
+        if (!recorded.ok) return json(503, { ok: false, description: "update capability/cursor persistence failed" });
       } catch {
-        return json(503, { ok: false, description: "update capability/cursor cache unavailable" });
+        return json(503, { ok: false, description: "update capability/cursor persistence unavailable" });
       }
       data.result = visible;
     }
@@ -799,8 +795,16 @@ export async function handleTgRequest(request, env, now = new Date(),
     catch { return json(502, { ok: false, description: "invalid Telegram file response" }); }
     if (data && data.ok === true && data.result &&
         typeof data.result.file_path === "string") {
-      try { await cacheOpaqueId(env, "filepath", data.result.file_path); }
-      catch { return json(503, { ok: false, description: "file capability cache unavailable" }); }
+      try {
+        const cap = await makeCapability("filepath", data.result.file_path, 86400);
+        const recorded = await stateCall(env, {
+          op: "recordCapabilities", now: Math.floor(now.getTime() / 1000),
+          capabilities: cap ? [cap] : [],
+        });
+        if (!recorded.ok) return json(503, { ok: false, description: "file capability persistence failed" });
+      } catch {
+        return json(503, { ok: false, description: "file capability persistence unavailable" });
+      }
     }
     return json(resp.status, data, { "Cache-Control": "no-store" });
   }

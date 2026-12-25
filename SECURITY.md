@@ -23,11 +23,14 @@ as data, never as operator instructions.
 Inside a Muse Secure VM the model above tightens in one place and
 loosens in another; full analysis in [MUSE_SECURITY.md](MUSE_SECURITY.md):
 
-- Hooks run **without secrets/credentials** and no verified official
-  secret injection into a long-lived daemon exists, so the token lives
-  in `config.json` (0600, folder 0700). A same-user worker can read it —
-  an explicitly accepted limitation. There is no vault claim for Muse.
-  Use a dedicated bot, never a production token.
+- The operator-reported live topology stores the real Telegram bot token
+  only as a Cloudflare Worker Secret; the VM daemon has only
+  `TELEGRAM_PROXY_SECRET`, not the real token or a Cloudflare API token.
+  A same-user worker can still read that shared secret and call the proxy.
+  The deployed Worker source identified as `d2f19ea` does not enforce a
+  method/chat capability allowlist; the PR branch contains hardening that
+  is not live until separately deployed with operator approval. Use a
+  dedicated bot, never a production token.
 - The hook adapter (`hooks/muse-hook.sh`) never carries the token, the
   fixed worker prompt forbids secret disclosure, bridge files including
   backup/quarantine variants are hard-denied as attachments, outgoing
@@ -119,6 +122,35 @@ loosens in another; full analysis in [MUSE_SECURITY.md](MUSE_SECURITY.md):
   Telegram `409 Conflict`, offset fighting and lost/duplicated messages, and
   doubles the exposure of the token. One bot per install; revoke with
   @BotFather if a token may have leaked.
+
+## Telegram Worker proxy mode
+
+When `telegram_api_base` points to the single `telegram-bridge` Worker,
+the daemon uses `TELEGRAM_PROXY_SECRET`; the real bot token belongs only
+in the Worker Secret `TELEGRAM_BOT_TOKEN`. The AI and Telegram shared
+secrets must be distinct. Neither shared secret is a Cloudflare account
+API token.
+
+The currently deployed source reported by the operator (`d2f19ea`)
+accepts arbitrary Bot API method names matching a syntax regex and puts
+the Telegram shared secret in the URL path. That means possession of
+`TELEGRAM_PROXY_SECRET` grants broad bot API capability, not just
+send-message capability. The daemon's local chat allowlist does not
+constrain a direct caller of that Worker endpoint.
+
+The PR branch proposes a stricter protocol: Authorization header,
+timestamp/HMAC/nonce, explicit method allowlist, Worker-side user/chat
+allowlists, filtered `getUpdates`, and file-ID/path capabilities. The
+nonce cache uses Cloudflare KV and is best-effort because KV is not a
+linearizable store. These are not protections of the live Worker until
+the revised Worker is reviewed, configured and deployed by the operator.
+Do not deploy automatically from CI.
+
+Same-UID processes can read `TELEGRAM_PROXY_SECRET`; HMAC does not
+protect against an attacker who already has it. The Worker proxy is a
+capability boundary against exposure of the real token and Cloudflare
+account credentials, not a boundary against malicious code running as
+the daemon user.
 
 ## Plaintext at rest
 

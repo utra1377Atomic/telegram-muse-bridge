@@ -357,6 +357,18 @@ async function hasOpaqueId(env, kind, value) {
   return Boolean(await env.LIMITS.get(key));
 }
 
+async function cacheJoinCapability(env, chatId, userId) {
+  if (chatId === undefined || userId === undefined) return;
+  const key = `tg:join:${hex(await sha256(String(chatId) + ":" + String(userId)))}`;
+  await env.LIMITS.put(key, "1", { expirationTtl: 86400 });
+}
+
+async function hasJoinCapability(env, chatId, userId) {
+  if (chatId === undefined || userId === undefined) return false;
+  const key = `tg:join:${hex(await sha256(String(chatId) + ":" + String(userId)))}`;
+  return Boolean(await env.LIMITS.get(key));
+}
+
 function updateAllowed(update, allow) {
   if (!update || typeof update !== "object") return false;
   const entry = Object.entries(update).find(([key, value]) =>
@@ -427,6 +439,11 @@ async function rememberUpdateCapabilities(update, env) {
       if ((key === "inline_query" || key === "callback_query") &&
           child && typeof child.id === "string") {
         await cacheOpaqueId(env, key, child.id);
+      }
+      if (key === "chat_join_request" && child &&
+          child.chat && child.chat.id !== undefined &&
+          child.from && child.from.id !== undefined) {
+        await cacheJoinCapability(env, child.chat.id, child.from.id);
       }
       await visit(child, depth + 1);
     }
@@ -526,6 +543,11 @@ export async function handleTgRequest(request, env, now = new Date(),
     if (route.method === "getFile") {
       if (!fields || !(await hasOpaqueId(env, "fileid", fields.file_id))) {
         return json(403, { ok: false, description: "file_id was not observed in an authorized update" });
+      }
+    } else if (route.method === "approveChatJoinRequest" ||
+               route.method === "declineChatJoinRequest") {
+      if (!fields || !(await hasJoinCapability(env, fields.chat_id, fields.user_id))) {
+        return json(403, { ok: false, description: "join request was not observed in an authorized update" });
       }
     } else if (TG_CHAT_METHODS.has(route.method)) {
       if (!fields || !allowedChatId(fields.chat_id, allow)) {

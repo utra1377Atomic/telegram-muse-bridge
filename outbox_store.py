@@ -5,6 +5,7 @@ Plaintext is held only in memory for the duration of a Multipart send.
 """
 import io
 import os
+import re
 from pathlib import Path
 
 import storage_crypto
@@ -29,6 +30,11 @@ def _private_dir(path):
 
 def prepare(source, queue_root, key, request_id, index):
     """Create/reuse a durable encrypted copy; never mutate/delete source."""
+    if (not isinstance(request_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id)):
+        raise OutboxDescriptorError("Invalid Outbox request identity")
+    if not isinstance(index, int) or isinstance(index, bool) or index < 0 or index > 1000:
+        raise OutboxDescriptorError("Invalid Outbox attachment slot")
     source = Path(source).resolve(strict=True)
     if not source.is_file():
         raise OutboxDescriptorError("Outbox source is not a regular file")

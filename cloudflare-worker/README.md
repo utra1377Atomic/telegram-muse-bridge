@@ -1,56 +1,61 @@
-# telegram-bridge-ai (Cloudflare Worker proxy)
+# telegram-bridge (single Cloudflare Worker, two surfaces)
 
-OpenAI-compatible `POST /v1/chat/completions` in front of Workers AI,
-so the bridge daemon never holds a Cloudflare API token. The model is
-called through the internal **AI binding** (`env.AI`) — no token in
-code, config, or the VM.
+One Worker fronts both bridge proxies:
 
-## Security model
+- `POST /ai/v1/chat/completions` — Workers AI through the internal `AI` binding.
+- `POST /tg/api/<method>` — restricted Telegram Bot API methods.
+- `GET /tg/file/<file_path>` — Telegram file downloads.
 
-- The daemon authenticates with `SHARED_SECRET`: a random,
-  single-purpose secret. Compromise costs only this Worker's capped
-  free quota; it grants no Cloudflare account access. Revoke/rotate
-  by changing the Worker secret and the daemon env value.
-- Model is forced server-side (`MODEL` var); client `model` is ignored.
-- Daily request cap (`DAILY_CAP`, default **150/UTC day**) and
-  per-minute cap (`RATE_PER_MIN`, default 20) in KV. KV is eventually
-  consistent and same-key writes are limited to one/second; counters
-  are a best-effort brake, **not an atomic ledger**. If KV throttles or
-  is unavailable, the Worker returns 503 without calling the model and
-  the bridge falls back to Muse. The daemon's persistent local cap stays
-  primary.
-- This is a request-count limit, not a Neuron/billing ceiling. Workers AI
-  currently documents a 10,000-Neuron daily free allocation. Above that,
-  a Paid Workers plan is billed; prompt/output size changes consumption.
-  No request-count cap can guarantee $0. Keep the Cloudflare account on
-  the Free plan and monitor usage if paid use is unacceptable.
-- The current model ID is `@cf/qwen/qwen3.8-27b`; verify the live model
-  catalog and price before deployment.
-- Input validation: ≤40 messages, roles system/user/assistant,
-  ≤16000 chars/message, ≤64000 total, body ≤256 KiB, no streaming,
-  `max_tokens` clamped to ≤4096. Model thinking is ON by default;
-  the daemon sends `thinking:false` only for simple short asks.
-- Message content is never logged; errors never echo content/secrets.
-- The previously created Workers AI API token is **not needed** by
-  this design and can be deleted in the dashboard.
+The real Telegram token exists only as the Worker secret `TELEGRAM_BOT_TOKEN`.
+The daemon holds distinct `AI_SHARED_SECRET` and `TG_SHARED_SECRET` values;
+neither is a Cloudflare account credential.
 
-## Deploy (wrangler)
+## Telegram proxy security boundary
 
-```sh
-cd cloudflare-worker
-wrangler kv namespace create LIMITS   # put the id in wrangler.toml
-wrangler secret put SHARED_SECRET     # random value, e.g. openssl rand -hex 32
-wrangler deploy
-```
+- `TG_SHARED_SECRET` is accepted only in the Authorization header. It is never put in the URL.
+- Requests require a timestamp (60-second clock window), a random 128-bit nonce and an HMAC-SHA256 signature bound to timestamp, nonce, HTTP method and path.
+- The Worker allows only methods used by this daemon; arbitrary Bot API methods such as `setWebhook`, `deleteWebhook`, `logOut` and `close` are rejected.
+- Method routes require POST; file routes require GET. Telegram request bodies are streamed and capped at 64 MiB.
+- Telegram calls are limited by per-minute and daily KV counters. KV is eventually consistent: rate, daily and nonce controls are best-effort brakes, not a linearizable ledger. A Durable Object or transactional store would be required for strict global replay exclusion and exact counters.
+- The shared secret is still a bearer capability for every method in the allowlist. Anyone running malicious code as the same OS identity as the daemon can read it and use those methods; HMAC does not defend against that attacker. Rotate the secret after suspected compromise.
 
-Then point the daemon at it (see ../MIGRATION_GUIDE.md):
-`fast_path_provider: "custom"`,
-`fast_path_base_url: "https://telegram-bridge-ai.<subdomain>.workers.dev/v1"`,
-`fast_path_model: "@cf/qwen/qwen3.8-27b"`, and
-`FAST_PATH_API_KEY=<the shared secret>` in the daemon environment only.
+## AI surface
+
+- `AI_SHARED_SECRET` is separate from the Telegram credential.
+- The model is forced server-side. Inputs are limited to 40 messages, 16,000 chars/message, 64,000 total chars and 256 KiB body.
+- Thinking is enabled by default; only explicit `thinking:false` disables it.
+- AI rate/daily KV counters are approximate and the daemon's own cap remains a second brake.
+
+## Bindings and secrets
+
+Bindings: `AI` (Workers AI), `LIMITS` (KV namespace).
+
+Secrets (set in Cloudflare, never commit their values):
+- `AI_SHARED_SECRET`
+- `TG_SHARED_SECRET`
+- `TELEGRAM_BOT_TOKEN`
+
+Variables: `MODEL`, `DAILY_CAP`, `AI_RATE_PER_MIN`, `TG_RATE_PER_MIN`,
+`TG_DAILY_CAP`.
+
+## Daemon configuration
+
+Use:
+- `fast_path_base_url: "https://telegram-bridge.<subdomain>.workers.dev/ai/v1"`
+- `telegram_api_base: "https://telegram-bridge.<subdomain>.workers.dev/tg"`
+- `bot_token: ""`
+- environment `FAST_PATH_API_KEY=<AI_SHARED_SECRET>`
+- environment `TELEGRAM_PROXY_SECRET=<TG_SHARED_SECRET>`
+
+The daemon signs Telegram proxy requests. Keep both environment variables in the protected service environment; never put them in Git, logs, or chat.
+
+## Deploying a new Worker version
+
+Do not deploy from this repository automatically. Review the diff, run `npm test`, configure bindings/secrets in the Cloudflare dashboard, then deploy only with explicit operator approval.
 
 ## Tests
 
 ```sh
-node --test worker.test.mjs
+cd cloudflare-worker
+npm test
 ```

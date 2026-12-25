@@ -25,6 +25,7 @@ neither is a Cloudflare account credential.
 - `AI_SHARED_SECRET` is separate from the Telegram credential.
 - The model is forced server-side. Inputs are limited to 40 messages, 16,000 chars/message, 64,000 total chars and 256 KiB body.
 - Thinking is enabled by default; only explicit `thinking:false` disables it.
+- Prompt injection remains a model/application concern: this Worker is a transport proxy, does not execute model output as tools, and does not send its environment secrets in the model payload. It cannot guarantee that model output is free of manipulative or unsafe content.
 - AI rate/daily KV counters are approximate and the daemon's own cap remains a second brake.
 
 ## Bindings and secrets

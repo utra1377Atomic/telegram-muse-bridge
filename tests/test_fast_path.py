@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="bridge-fast-test-"))
-for name in ("daemon.py", "bridge_config.py", "fast_path.py"):
+for name in ("daemon.py", "bridge_config.py", "fast_path.py", "delivery_intent.py"):
     shutil.copy(ROOT / name, TMP / name)
 TOKEN = "123456:" + "A" * 35
 # OLD-schema config: no fast_path_* keys at all.

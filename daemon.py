@@ -3204,7 +3204,7 @@ _KNOWN_DELIVERY_FIELDS = {
     "message_thread_id", "reply_to_message_id", "reply_to",
     "inline_results", "file_path", "path", "file_id", "type", "caption",
     "caption_parse_mode", "caption_entities", "allow_chat_override",
-    "business_connection_id", "edit_inline", "_delivery"}
+    "business_connection_id", "edit_inline", "_delivery", "claim_token"}
 _ATTACHMENT_TYPES = {"photo", "video", "voice", "audio", "document",
                      "animation", "sticker", "video_note"}
 

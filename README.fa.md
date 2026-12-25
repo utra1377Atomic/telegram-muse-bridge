@@ -111,7 +111,7 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 
 ## قالب پاسخ ورکر
 
-ورکر بیدارشده اول `queue/claims/<id>.claim` را touch می‌کند (و دست‌کم هر ۶۰ ثانیه)، بعد `queue/requests/<id>.json` را می‌خواند و در پایان `queue/replies/<id>.json` را اتمیک می‌نویسد (فایل موقت در همان پوشه + rename). اگر فایل درخواست دیگر وجود ندارد یعنی کنسل شده؛ چیزی ننویس. `chat_id` را ننویس تا پاسخ به همان چت درخواست برود.
+ورکر بیدارشده اول `queue/claims/<id>.claim` را touch می‌کند (و دست‌کم هر ۶۰ ثانیه)، بعد `queue/requests/<id>.json` را می‌خواند و در پایان `queue/replies/<id>.json` را اتمیک می‌نویسد (فایل موقت در همان پوشه + rename). اگر فایل درخواست دیگر وجود ندارد یعنی کنسل شده؛ چیزی ننویس. `chat_id` را ننویس تا پاسخ به همان چت درخواست برود. `claim_token` دقیقِ داخل instruction را در پاسخ کپی کن؛ الزامی است و بدون آن daemon پاسخ را کهنه تشخیص می‌دهد، park می‌کند و هرگز تحویل نمی‌دهد.
 
 </div>
 
@@ -119,6 +119,7 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 {
   "text": "hello",
   "rich": false,
+  "claim_token": "<exact claim_token from the instruction>",
   "reply_to_message_id": 42,
   "buttons": [[{"text": "OK", "callback_data": "ok"}]],
   "attachments": [{"type": "photo", "file_path": "/path/to/bridge/outbox/img.jpg"}]

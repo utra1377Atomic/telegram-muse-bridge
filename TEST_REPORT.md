@@ -3,8 +3,8 @@
 Date: 2026-12-25 (Asia/Tehran). Environment: Linux, Python 3.12. No network
 calls to Telegram and no real bot token were used for the local suites.
 
-> **Branch `feat/muse-secure-vm-runtime`:** unittest total is now **305**
-> (278 below + 16 `tests/test_muse_runtime.py` + 11 remediation `tests/test_remediation.py`), offline still 38
+> **Branch `feat/muse-secure-vm-runtime`:** unittest total is now **306**
+> (278 below + 16 `tests/test_muse_runtime.py` + 12 remediation `tests/test_remediation.py`), offline still 38
 > checks. Branch CI history: run #29 passed all 6 Ubuntu/macOS jobs but
 > failed all 3 Windows jobs: the 5 shell-execution tests in
 > `test_muse_runtime.py` invoked `bash`, which on Windows is the WSL
@@ -13,7 +13,7 @@ calls to Telegram and no real bot token were used for the local suites.
 > there). Final branch [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115) (workflow run id
 > 51766640115, branch head `aab82e7`) **succeeded — all 9 jobs green**.
 > On Windows,
-> **13 of 305 tests skip** (8 pre-existing platform skips + these 5),
+> **13 of 306 tests skip** (8 pre-existing platform skips + these 5),
 > so 292 execute. Main CI #24 passed all 9 jobs. Secure VM
 > runtime-probe evidence and the four-level matrix are in
 > [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md); summary under "Muse
@@ -23,7 +23,7 @@ calls to Telegram and no real bot token were used for the local suites.
 
 | Suite | Command | Result |
 |---|---|---|
-| Unit + integration (mock Telegram API) | `python3 -m unittest discover -s tests` | **305 tests, OK** on this branch (120 baseline + 49 input/recovery + 65 output/security + 44 supervisor/update/status + 16 Muse runtime + 11 remediation; the 278 pre-branch tests include 6 CI-failure regressions) |
+| Unit + integration (mock Telegram API) | `python3 -m unittest discover -s tests` | **306 tests, OK** on this branch (120 baseline + 49 input/recovery + 65 output/security + 44 supervisor/update/status + 16 Muse runtime + 12 remediation; the 278 pre-branch tests include 6 CI-failure regressions) |
 | Offline regression script | `python3 tests/test_offline.py` | **ALL PASS** (38 checks) |
 | Byte-compile | `python3 -m py_compile daemon.py hooks/queue_wake.py hooks/keepalive.py tests/test_bridge.py` | OK |
 | GitHub Actions CI (baseline) | [CI run #9, commit 67c5d6b](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51690913396) | **Success — all 4 jobs passed, 56 s** |
@@ -38,7 +38,7 @@ below). CI jobs in that run, all successful:
 - `test (windows-latest, Python 3.11)`
 - `test (windows-latest, Python 3.12)`
 
-Test categories (305 total on this branch; 278 at audit close, all
+Test categories (306 total on this branch; 278 at audit close, all
 mocked, no network, no real bot token):
 
 | File | Tests | Covers |
@@ -51,7 +51,7 @@ mocked, no network, no real bot token):
 | `tests/test_remediation.py` | 11 | MUSE-REG-009…021: multipart scrub, config consistency, read-only dry-run snapshots, installer backup permissions, claim fencing, hook error wake, outbox denial, delivery ambiguity |
 | `tests/test_offline.py` | 38 checks | Offline regression script — **ALL PASS** |
 
-**Windows CI limitation.** On Windows 15 of the 305 tests skip (8 pre-existing platform skips + 5 shell-execution tests for the Linux/Muse-only scripts + 2 remediation shell tests, static checks still run); 290 execute. The
+**Windows CI limitation.** On Windows 15 of the 306 tests skip (8 pre-existing platform skips + 5 shell-execution tests for the Linux/Muse-only scripts + 2 remediation shell tests, static checks still run); 291 execute. The
 `windows-latest` CI jobs run the mocked
 suites and **parse-check** the PowerShell scripts
 (`[scriptblock]::Create(...)`); Win32 behaviour is exercised through a

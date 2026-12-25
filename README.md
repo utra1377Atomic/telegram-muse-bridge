@@ -240,12 +240,13 @@ The woken worker touches `queue/claims/<id>.claim` first (and at least every
 60 s), reads `queue/requests/<id>.json`, then atomically writes
 `queue/replies/<id>.json` (temp file in the same folder + rename). If the
 request file no longer exists, it was cancelled — write nothing. Omit
-`chat_id` so the reply goes to the request's own chat.
+`chat_id` so the reply goes to the request's own chat. Copy the exact `claim_token` from the wake instruction into the reply — it is required; without it the daemon parks the reply as stale and never delivers it.
 
 ```json
 {
   "text": "hello",
   "rich": false,
+  "claim_token": "<exact claim_token from the instruction>",
   "reply_to_message_id": 42,
   "buttons": [[{"text": "OK", "callback_data": "ok"}]],
   "attachments": [{"type": "photo", "file_path": "/path/to/bridge/outbox/img.jpg"}]

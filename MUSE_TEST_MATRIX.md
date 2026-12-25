@@ -10,7 +10,7 @@ production bot — in particular not `@utra_muse_bot` — was touched).
 Levels:
 
 - **Static** — code/doc inspection and static contract tests.
-- **Mock** — mocked unittest suites: **305 tests** (120 baseline + 49
+- **Mock** — mocked unittest suites: **306 tests** (120 baseline + 49
   input/recovery + 65 output/security + 44 supervisor/update/status + 16
   new `tests/test_muse_runtime.py`) plus **38** offline checks
   (`tests/test_offline.py`), no network, no real token.
@@ -47,7 +47,7 @@ Levels:
 
 ## Counts and CI status
 
-- Unittest: **305** = 120 + 49 + 65 + 44 + 16 (`test_muse_runtime.py`).
+- Unittest: **306** = 120 + 49 + 65 + 44 + 16 (`test_muse_runtime.py`).
   On Windows **13 skip** (8 pre-existing platform skips + 5
   shell-execution tests for the Linux/Muse-only adapter/installer,
   whose static contract checks still run), so 281 execute there.
@@ -66,4 +66,4 @@ Levels:
   `running` with minimal `default.target`, user manager/bus not working,
   no system cron.
 
-| MUSE-REG-009…021 | Multipart scrub, config consistency, read-only dry-run, installer backups, claim fencing, hook error wake, outbox, delivery ambiguity | Mock/Linux | PASS (305 total) |
+| MUSE-REG-009…021 | Multipart scrub, config consistency, read-only dry-run, installer backups, claim fencing, hook error wake, outbox, delivery ambiguity | Mock/Linux | PASS (306 total) |

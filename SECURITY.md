@@ -10,7 +10,7 @@
 ## Trust model in one paragraph
 
 The daemon trusts whoever can write to the queue folder and whoever holds
-the bot token. The agent worker is an LLM reading **untrusted** Telegram
+the direct bot token or a configured Telegram proxy capability. The agent worker is an LLM reading **untrusted** Telegram
 content, so prompt injection is the central risk: a compromised or
 manipulated worker can write reply/outbound files. The bridge bounds that
 blast radius — allowlisted chats only, attachments only from `outbox/` —

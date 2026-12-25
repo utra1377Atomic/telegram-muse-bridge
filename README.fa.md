@@ -69,7 +69,7 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 
 ۱. با [@BotFather](https://t.me/BotFather) یک بات بساز و شناسه عددی کاربری تلگرامت را پیدا کن (عدد است، نه یوزرنیم).
 
-۲. فایل `config.example.json` را به `config.json` کپی کن، `allowed_user_ids` را شناسه خودت به‌صورت عدد JSON بگذار و توکن را با متغیر محیطی `TELEGRAM_BOT_TOKEN` (روش ترجیحی) یا `bot_token` بده.
+۲. فایل `config.example.json` را به `config.json` کپی کن و `allowed_user_ids` را به‌صورت عدد JSON تنظیم کن. سپس یا حالت مستقیم را با `TELEGRAM_BOT_TOKEN` فعال کن، یا پروکسی تک‌Worker را طبق [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md) پیکربندی کن.
 
 ۳. هوک بیدارباش ۵ ثانیه‌ای و keepalive ‏۵ دقیقه‌ای پلتفرمت را ثبت کن؛ لینوکس: `scripts/linux/install.sh` (یونیت‌های systemd) یا cron؛ ویندوز: `scripts/windows/install-task.ps1` (Task Scheduler). گام‌های کامل و پیش‌نیازها (پایتون 3.11+، systemd 240+، ویندوز 10 22H2/11) در [INSTALL.md](INSTALL.md) است.
 
@@ -77,7 +77,7 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 
 ## Muse Secure VM
 
-اجرا داخل Muse Secure VM یک استقرار جداست: هوک Muse (اسکریپت Bash inline، ‏`poll_interval_secs=5`، ‏`script_timeout_secs=60`، ثبت از مسیر چت — ثبت دستی از UI مستند نیست) فایل `hooks/muse-hook.sh` را اجرا می‌کند که دیمن را احیا و در هر بیدارباش یک درخواست claim می‌کند (`MAX_WORKERS=1`، ‏`LEASE=900`)؛ pollهای بیکار با `silent` تمام می‌شوند و کسی را بیدار نمی‌کنند، پس لایه keepalive/cron استفاده نمی‌شود. ورکر از پرامپت ثابت `hooks/muse-worker-prompt.md` پیروی می‌کند؛ نصب با `scripts/muse/install-muse.sh` است. هوک‌ها بدون secret اجرا می‌شوند، پس توکن در `config.json` است (0600، پوشه 0700) — ورکر هم‌کاربر می‌تواند آن را بخواند و این محدودیتی صریحاً پذیرفته‌شده است که با بات اختصاصی، denylist پیوست، scrub خروجی‌ها و علامت `actor_trust` محدود می‌شود. پیش‌فرض `inline_mode` برابر `"disabled"` است. روش کامل، برچسب‌های شواهد و فهرست صادقانه NOT TESTED در [MUSE_SETUP.md](MUSE_SETUP.md)، [MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md)، [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md) و [MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md) است. تست‌های این شاخه: 305 unittest + ‏38 چک offline؛ CI نهایی شاخه [run #31، تلاش دوم](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115) هر ۹ Job سبز شد.
+اجرا داخل Muse Secure VM یک استقرار جداست: هوک Muse (اسکریپت Bash inline، ‏`poll_interval_secs=5`، ‏`script_timeout_secs=60`، ثبت از مسیر چت — ثبت دستی از UI مستند نیست) فایل `hooks/muse-hook.sh` را اجرا می‌کند که دیمن را احیا و در هر بیدارباش یک درخواست claim می‌کند (`MAX_WORKERS=1`، ‏`LEASE=900`)؛ pollهای بیکار با `silent` تمام می‌شوند و کسی را بیدار نمی‌کنند، پس لایه keepalive/cron استفاده نمی‌شود. ورکر از پرامپت ثابت `hooks/muse-worker-prompt.md` پیروی می‌کند؛ نصب با `scripts/muse/install-muse.sh` است. طبق معماری عملیاتی گزارش‌شده، توکن واقعی بات فقط در Secret مربوط به Cloudflare Worker است؛ VM فقط `TELEGRAM_PROXY_SECRET` و Secret مسیر AI را دارد، نه توکن بات یا Cloudflare API Token. بااین‌حال Worker هم‌هویت می‌تواند shared secretها را بخواند و از قابلیت‌های آن‌ها استفاده کند. نسخه عملیاتی گزارش‌شده `d2f19ea` هنوز دسترسی گسترده به Bot API دارد؛ Worker سخت‌سازی‌شده این PR تا زمان Deploy و پیکربندی صریح، روی محیط زنده فعال نیست. جزئیات در [MUSE_SECURITY.md](MUSE_SECURITY.md) است. پیش‌فرض `inline_mode` برابر `"disabled"` است. روش کامل، برچسب‌های شواهد و فهرست صادقانه NOT TESTED در [MUSE_SETUP.md](MUSE_SETUP.md)، [MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md)، [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md) و [MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md) است. تست‌های این شاخه: 305 unittest + ‏38 چک offline؛ CI نهایی شاخه [run #31، تلاش دوم](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115) هر ۹ Job سبز شد.
 
 ## مسیر سریع اختیاری (پیش‌فرض خاموش)
 
@@ -109,7 +109,8 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 |---|---|---|
 | `allowed_user_ids` | — (اجباری) | شناسه عددی کاربران مجاز تلگرام |
 | `allowed_chat_ids` | `[]` | چت گروهی/فرومی مجاز اضافه؛ خالی یعنی فقط خصوصی |
-| `bot_token` | `""` | ترجیحاً از `TELEGRAM_BOT_TOKEN`؛ placeholder رد می‌شود |
+| `bot_token` | `""` | فقط حالت مستقیم؛ در حالت Proxy خالی می‌ماند و `TELEGRAM_PROXY_SECRET` در محیط دیمن است |
+| `telegram_api_base` | `https://api.telegram.org` | برای پروکسی تک‌Worker برابر `https://<worker>/tg` قرار می‌گیرد |
 | `queue_dir` | `./queue` | پوشه صف (requests/replies/claims/drafts/outbound/failed/media) |
 | `attachment_root` | `outbox` | تنها ریشه مجاز پیوست خروجی |
 | `history_limit` / `history_char_cap` | `4` / `600` | تعداد پیام تاریخچه / سقف کاراکتر هر پیام |

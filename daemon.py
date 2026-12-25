@@ -47,6 +47,7 @@ CONFIG_PATH = Path(os.environ.get("BRIDGE_CONFIG", BRIDGE / "config.json"))
 import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridge_config import DEFAULTS, KNOWN_CONFIG_KEYS, TOKEN_RE as _TOKEN_RE, config_errors, merged_config
+import storage_crypto
 try:
     import fast_path as _fast_path_mod
 except Exception:  # fast path is optional; Muse path must never break
@@ -536,14 +537,34 @@ def _replace_with_retry(src, dst):
     os.replace(src, dst)
 
 
+def _queue_encryption_kind(path):
+    """Return a versioned encryption domain for sensitive queue JSON."""
+    if not CFG.get("storage_encryption_enabled", False):
+        return None
+    try:
+        rel = Path(path).absolute().relative_to(QUEUE.absolute())
+    except ValueError:
+        return None
+    if len(rel.parts) < 2 or rel.suffix.lower() != ".json":
+        return None
+    area = rel.parts[0]
+    if area not in {"requests", "replies", "outbound", "failed", "drafts"}:
+        return None
+    return "queue-json:" + area
+
+
+def _storage_key():
+    return storage_crypto.load_key()
+
+
 def atomic_write(path, obj):
-    """Atomic JSON write, 0600 (queue/state may hold private content).
-    The tmp file lives in the same directory, is fsynced before the
-    rename, and the directory is fsynced after it, so neither the file
-    nor the rename is lost to a crash. A tmp-name collision retries
-    with a fresh name; a failed write never leaks its tmp file (and
-    never deletes a pre-existing file it did not create)."""
+    """Atomic JSON write; selected queue JSON is AES-256-GCM encrypted."""
     path = Path(path)
+    kind = _queue_encryption_kind(path)
+    payload = json.dumps(obj, ensure_ascii=False,
+                         separators=(",", ":")).encode("utf-8")
+    if kind:
+        payload = storage_crypto.seal(payload, _storage_key(), kind)
     tmp = None
     try:
         for _ in range(10):
@@ -553,20 +574,21 @@ def atomic_write(path, obj):
                 fd = os.open(candidate,
                              os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             except FileExistsError:
-                continue  # name collision: retry, touch nothing
+                continue
             tmp = candidate
             break
         if tmp is None:
             raise FileExistsError(f"cannot allocate tmp name for {path}")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False)
-            f.flush(); os.fsync(f.fileno())
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
         _replace_with_retry(tmp, path)
-        tmp = None  # rename consumed it; nothing left to clean up
+        tmp = None
         try:
             _fsync_dir(path.parent)
         except Exception:
-            pass  # durability best-effort on exotic filesystems
+            pass
         try:
             os.chmod(path, 0o600)
         except Exception:
@@ -575,22 +597,14 @@ def atomic_write(path, obj):
         if tmp is not None:
             tmp.unlink(missing_ok=True)
 
-
 def load_json_status(path, default=None):
-    """Three-state JSON load: ("missing"|"ok"|"corrupt", value).
-    Callers that must not confuse "no file yet" with "file is broken"
-    (state, cancelled, thinking, drafts) use this instead of load_json,
-    whose silent default once turned corruption into data loss.
-
-    A PermissionError that survives the sharing-violation retry is
-    RAISED, not reported as "corrupt": the file may be perfectly
-    valid behind a real ACL problem, and quarantining/rebuilding it
-    as corrupt would destroy good state. Callers on critical paths
-    fail loudly; the error is logged here first so it is never
-    silently swallowed either way."""
+    """Three-state JSON load. Encrypted records are authenticated before
+    parsing. Wrong/missing keys raise without modifying bytes; corrupt
+    envelopes are reported corrupt. Legacy plaintext migrates atomically."""
     path = Path(path)
+    kind = _queue_encryption_kind(path)
     try:
-        text = _read_text_with_retry(path)
+        raw = _read_bytes_with_retry(path)
     except FileNotFoundError:
         return "missing", default
     except PermissionError:
@@ -600,10 +614,20 @@ def load_json_status(path, default=None):
     except Exception:
         return "corrupt", default
     try:
-        return "ok", json.loads(text)
-    except Exception:
+        if kind:
+            plain = storage_crypto.open_sealed(raw, _storage_key(), kind)
+            if plain is None:
+                value = json.loads(raw.decode("utf-8"))
+                atomic_write(path, value)
+                return "ok", value
+            raw = plain
+        return "ok", json.loads(raw.decode("utf-8"))
+    except (storage_crypto.StorageKeyMissing,
+            storage_crypto.StorageKeyMismatch):
+        raise
+    except (storage_crypto.StorageIntegrityError, UnicodeDecodeError,
+            json.JSONDecodeError, TypeError, ValueError):
         return "corrupt", default
-
 
 def load_json(path, default):
     return load_json_status(path, default)[1]

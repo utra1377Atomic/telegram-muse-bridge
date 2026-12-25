@@ -68,3 +68,64 @@ jobs:
             [void][scriptblock]::Create((Get-Content -LiteralPath $file -Raw))
             Write-Host "parsed $file"
           }
+
+  secret-scan:
+    name: Gitleaks full Git history
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Scan all refs and commits (redacted report)
+        id: scan
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo" zricethezav/gitleaks:v8.24.2 git --log-opts="--all" --redact --report-format json --report-path /repo/gitleaks-report.json /repo
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Summarize findings without printing secret material
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os
+          p = "gitleaks-report.json"
+          if not os.path.exists(p):
+              print("Gitleaks report missing; scan is not verified.")
+              raise SystemExit(1)
+          with open(p, encoding="utf-8") as f:
+              data = json.load(f)
+          print(f"Gitleaks findings: {len(data)}")
+          for item in data:
+              print("Finding metadata: rule={}; commit={}; file={}; line={}".format(
+                  item.get("RuleID", "unknown"),
+                  item.get("Commit", "unknown"),
+                  item.get("File", "unknown"),
+                  item.get("StartLine", "unknown")))
+          PY
+
+      - name: Upload redacted scan report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gitleaks-history-report
+          path: gitleaks-report.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Fail if Gitleaks found secrets
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os, sys
+          p = "gitleaks-report.json"
+          if not os.path.exists(p):
+              sys.exit("Gitleaks did not produce a report.")
+          with open(p, encoding="utf-8") as f:
+              findings = json.load(f)
+          if findings:
+              sys.exit(f"Gitleaks found {len(findings)} finding(s); see redacted artifact.")
+          print("No Gitleaks findings in scanned Git history.")
+          PY

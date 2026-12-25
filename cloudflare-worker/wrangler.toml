@@ -1,8 +1,6 @@
-# telegram-bridge-ai — Workers AI proxy for the bridge fast path.
-# The shared secret is NOT here: set it with
-#   wrangler secret put SHARED_SECRET
-# and give the same value to the daemon as FAST_PATH_API_KEY.
-name = "telegram-bridge-ai"
+# telegram-bridge — one Worker for Workers AI and Telegram Bot API proxy.
+# Secret values are configured only in Cloudflare; never commit them.
+name = "telegram-bridge"
 main = "worker.js"
 compatibility_date = "2025-12-01"
 workers_dev = true
@@ -12,10 +10,12 @@ binding = "AI"
 
 [[kv_namespaces]]
 binding = "LIMITS"
-# Replace with your namespace id (wrangler kv namespace create LIMITS).
+# Replace with the id from: wrangler kv namespace create LIMITS
 id = "<KV_NAMESPACE_ID>"
 
 [vars]
 MODEL = "@cf/qwen/qwen3.8-27b"
-DAILY_CAP = "150"
-RATE_PER_MIN = "20"
+DAILY_CAP = "400"
+AI_RATE_PER_MIN = "20"
+TG_RATE_PER_MIN = "600"
+TG_DAILY_CAP = "10000"

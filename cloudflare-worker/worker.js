@@ -303,7 +303,7 @@ const TG_CHAT_METHODS = new Set([
 function parseIdSet(raw) {
   if (typeof raw !== "string" || !raw.trim()) return new Set();
   const values = raw.split(",").map((x) => x.trim());
-  if (values.some((x) => !/^-?\\d{1,20}$/.test(x))) return null;
+  if (values.some((x) => !/^-?\d{1,20}$/.test(x))) return null;
   return new Set(values);
 }
 
@@ -316,7 +316,7 @@ function getTgAllowlist(env) {
 
 function allowedChatId(value, allow) {
   if (value === undefined || value === null ||
-      !/^-?\\d{1,20}$/.test(String(value))) return false;
+      !/^-?\d{1,20}$/.test(String(value))) return false;
   const id = String(value);
   return allow.users.has(id) || allow.chats.has(id);
 }

@@ -80,17 +80,48 @@ def _append(event):
 
 
 
-def compact():
-    """Atomically collapse the append-only journal to its latest event per op.
+def _source_delivery_exists(delivery_id):
+    """Conservative queue-liveness check before expiring old confirmations."""
+    if not _path or not delivery_id:
+        return True
+    root = os.path.dirname(_path) or "."
+    raw = str(delivery_id)
+    rid = raw.split(":", 1)[1] if ":" in raw else raw
+    if not rid or any(ch in rid for ch in ("/", "\\", "..")):
+        return True
+    for sub, suffix in (("requests", ".json"), ("replies", ".json"),
+                        ("outbound", ".json"), ("drafts", ".json"),
+                        ("failed", ".json"), ("claims", ".claim")):
+        if os.path.exists(os.path.join(root, sub, rid + suffix)):
+            return True
+    return False
 
-    No operation tombstones are expired: deleting CONFIRMED/AMBIGUOUS keys
-    without proof that their source delivery can never reappear risks a
-    duplicate send. Retention is therefore intentionally indefinite.
+
+def compact(retention_seconds=90 * 86400):
+    """Atomically compact and expire only old CONFIRMED tombstones.
+
+    CONFIRMED entries are eligible only after the configured retention
+    window AND after every known source queue item has disappeared.
+    PREPARED, IN_FLIGHT and AMBIGUOUS are never age-expired. This is a
+    bounded retention policy for completed operations, not Exactly Once.
     """
     with _lock:
         _load()
         if not _path:
             raise RuntimeError("delivery intent journal is not configured")
+        now = time.time()
+        retention = max(0, int(retention_seconds))
+        expired = []
+        for op, event in list(_latest.items()):
+            at = event.get("at")
+            if (event.get("state") == "CONFIRMED"
+                    and isinstance(at, (int, float))
+                    and not isinstance(at, bool)
+                    and now - at >= retention
+                    and not _source_delivery_exists(event.get("delivery_id"))):
+                expired.append(op)
+        for op in expired:
+            _latest.pop(op, None)
         parent = os.path.dirname(_path) or "."
         os.makedirs(parent, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(
@@ -99,8 +130,7 @@ def compact():
         try:
             with os.fdopen(fd, "wb") as stream:
                 for op in sorted(_latest):
-                    event = _latest[op]
-                    stream.write(_encode_event(event))
+                    stream.write(_encode_event(_latest[op]))
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp, _path)
@@ -115,7 +145,63 @@ def compact():
                 os.unlink(tmp)
             except FileNotFoundError:
                 pass
-        return len(_latest)
+        return {"kept": len(_latest), "expired": len(expired)}
+
+
+def rotate_key(old_key, new_key):
+    """Re-encrypt every journal record under a new storage key atomically.
+
+    Caller must first preserve an offline backup of the old key and stop
+    other writers. The active process continues using its configured key;
+    restart/configure with the new key after this function returns.
+    """
+    with _lock:
+        if not _path or not os.path.exists(_path):
+            raise RuntimeError("delivery intent journal is not configured")
+        encoded = []
+        with open(_path, "rb") as stream:
+            for raw_line in stream:
+                line = raw_line[:-1] if raw_line.endswith(b"\n") else raw_line
+                if line.startswith(_JOURNAL_PREFIX):
+                    sealed = base64.b64decode(line[len(_JOURNAL_PREFIX):], validate=True)
+                    plain = storage_crypto.open_sealed(
+                        sealed, old_key, "delivery-intent-jsonl")
+                    if plain is None:
+                        raise storage_crypto.StorageIntegrityError(
+                            "journal key rotation found a non-envelope record")
+                    event = json.loads(plain.decode("utf-8"))
+                else:
+                    event = json.loads(line.decode("utf-8"))
+                raw = json.dumps(event, sort_keys=True,
+                                 separators=(",", ":")).encode("utf-8")
+                sealed_new = storage_crypto.seal(
+                    raw, new_key, "delivery-intent-jsonl")
+                encoded.append(_JOURNAL_PREFIX
+                               + base64.b64encode(sealed_new) + b"\n")
+        parent = os.path.dirname(_path) or "."
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".delivery-intents.rotate.", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                for line in encoded:
+                    stream.write(line)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_name, _path)
+            if os.name != "nt":
+                dfd = os.open(parent, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+        finally:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
+        _loaded = False
+        _latest = {}
+        return len(encoded)
 
 def _load():
     global _loaded, _latest

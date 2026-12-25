@@ -81,3 +81,39 @@ protection.
 The operator-reported topology improves the *conditional* credential-isolation assessment substantially compared with the old assumption that the Telegram token lived in `config.json` inside the VM. It does not justify a final score above 9.5 because the deployed source is not yet reconciled, shared-secret capabilities are unverified, local queue/history/media remain plaintext, and same-UID queue access remains possible.
 
 The source-reconciliation blocker is cleared for code review, but runtime parity and live deployment remain unverified. Report the security score as **unverified** until the PR Worker is configured, deployed by the operator, and tested against the daemon. Keep the release gate open.
+
+
+## Round 4 — operator-reported live Worker change (2026-12-25)
+
+The operator now reports that the **live** `telegram-bridge` Worker has been changed and deployed so that:
+- Telegram Bot API methods are restricted by a method allowlist;
+- the shared secret is no longer embedded in the URL and is sent in an Authorization header;
+- the live bot remains healthy.
+
+This is recorded as **operator-reported, not independently verified**. No deployed Worker export, commit SHA, route map, or secret-free binding/config snapshot was supplied in this round. The report must not be conflated with the PR Worker implementation, which additionally verifies a timestamped HMAC signature and one-use nonce using SQLite-backed Durable Object `STATE`, and enforces principal/capability constraints.
+
+### Compatibility matrix
+
+The daemon code currently present on `feat/production-hardening-1.2.0` sends Telegram proxy requests to `<telegram_api_base>/api/<method>`, places the shared secret in `Authorization: Bearer`, and adds `X-Bridge-Timestamp`, `X-Bridge-Nonce`, and `X-Bridge-Signature`. The PR Worker accepts the corresponding `/tg/api/<method>` and `/tg/file/<path>` routes and verifies those signed headers. The older source at `d2f19ea` used the secret in the URL path (`/tg/bot<secret>/<method>`) and KV binding `LIMITS`.
+
+| Daemon | Worker | Result | Evidence / conditions |
+|---|---|---|---|
+| VM daemon `f9c1725` (operator-reported) | Live Worker after reported Header + Allowlist deploy | **Unverified** | Bot health is reported, but the deployed Worker route, exact daemon file hash, HMAC requirement, file route, and bindings were not independently inspected. A healthy bot alone does not prove all media, polling, callback, and outbound paths work. |
+| PR daemon | Live Worker after reported Header + Allowlist deploy | **Unverified** | It works only if the live Worker exposes the PR daemon's `/tg/api/<method>` and `/tg/file/<path>` routes, accepts the Bearer header, and either validates the same HMAC canonicalization or intentionally ignores the extra signature headers. A different path, secret header scheme, or multipart contract breaks compatibility. |
+| PR daemon | PR Worker on `feat/production-hardening-1.2.0` | **Source-compatible** | Requires `telegram_api_base=https://<worker-host>/tg`, empty daemon `bot_token`, daemon `TELEGRAM_PROXY_SECRET` equal to Worker `TG_SHARED_SECRET`, and Worker secrets `TG_SHARED_SECRET` + `TELEGRAM_BOT_TOKEN`. Also requires `AI_SHARED_SECRET` for the AI route; bindings `AI` and SQLite DO `STATE`; migration `v1`; non-empty `TG_ALLOWED_USER_IDS` and/or `TG_ALLOWED_CHAT_IDS`; quota vars as documented. This is source-level compatibility, not a live runtime test. |
+
+**Hard incompatibility:** the old `d2f19ea` path-secret URL protocol is not compatible with the PR daemon's Header/HMAC protocol. The new PR Worker is also not a drop-in replacement for the old Worker configuration: it requires `STATE` (SQLite Durable Object) rather than `LIMITS` (KV). Do not combine a new daemon with an old Worker or deploy a Worker without its matching bindings/secrets.
+
+### Safe coordinated rollout and rollback — not executed
+
+1. Export and review the exact live Worker source/configuration without exporting secret values. Record its commit/hash, route paths, Authorization parsing, HMAC behavior, multipart handling, bindings, and allowlist variables. Record the exact VM daemon file SHA-256 and a secret-free config shape.
+2. Build and test a separate candidate Worker endpoint with a test bot first. Do not overwrite the live Worker. Configure the candidate with its own test token and secrets; verify getUpdates, sendMessage, typing, media upload/download, albums, inline/callback and allowed/denied chats.
+3. For production cutover, retain the old Worker endpoint and old daemon/config as rollback artifacts. Never run two pollers against the same bot token concurrently. Stop the old poller cleanly, preserve its offset/state and queue, switch the daemon config to the candidate endpoint and matching secret, then start exactly one poller. Telegram retains pending updates during a short poller pause, but this is not a claim of zero processing latency.
+4. Verify health, offset progress, queue drain, typing, text, media, callbacks, and logs before retiring the old endpoint. Keep old Worker route/config and daemon binary until a defined observation window passes.
+5. Rollback: stop the candidate poller, restore the previous daemon/config and previous Worker endpoint, then start exactly one poller. Do not restore an old state snapshot over newer queue/history state; preserve current data and reconcile offsets before restart.
+
+No rollout, rollback, Worker deployment, or live daemon restart was performed by this PR work.
+
+### Newly reported state and remaining evidence gap
+
+The previous statement that the live Worker still used the URL-path secret is now superseded by the operator's report. The old `d2f19ea` source in Git remains historical evidence and is not proof of the deployed post-change source. The live Worker security score remains **unverified** until its deployed source/config hash and an end-to-end test matrix are available.

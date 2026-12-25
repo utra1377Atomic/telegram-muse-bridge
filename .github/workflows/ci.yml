@@ -10,7 +10,7 @@ permissions:
 # Never cancel a matrix run because another push/PR event arrived.
 # Push and PR runs have separate groups; queued retries remain observable.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:

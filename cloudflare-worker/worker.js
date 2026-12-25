@@ -231,7 +231,8 @@ const TG_METHODS = new Set([
   "approveChatJoinRequest", "declineChatJoinRequest", "copyMessage",
   "forwardMessage", "deleteMessage", "pinChatMessage", "unpinChatMessage",
   "sendMediaGroup", "setMyCommands", "answerInlineQuery",
-  "answerCallbackQuery",
+  "answerCallbackQuery", "sendRichMessage", "sendRichMessageDraft",
+  "setChatMenuButton",
 ]);
 
 export function parseRoute(pathname) {

@@ -1,3 +1,5 @@
+> **Delivery intent addendum (2026-12-26):** The PR branch now implements the journal and crash-injection tests described in `PRODUCTION_HARDENING_REPORT.md`. This does not close the release gate until CI passes on the exact final commit and review confirms every send path. The journal is append-only and lacks compaction; this remains a release/operations item.
+
 # Release checklist — Telegram Muse Bridge 1.2.0
 
 ## Current candidate

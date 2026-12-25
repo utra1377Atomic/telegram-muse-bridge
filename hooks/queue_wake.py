@@ -286,12 +286,45 @@ def _pid_alive(pid):
     return True
 
 
+def _configure_kernel32(kernel32, ctypes_mod=None, wintypes_mod=None):
+    """Declare exact Win32 signatures. Without restype, ctypes assumes
+    C int, which truncates the pointer-sized HANDLE OpenProcess returns
+    on 64-bit Windows. HANDLE is c_void_p; BOOL/DWORD/UINT are exact."""
+    if ctypes_mod is None:
+        import ctypes as ctypes_mod
+    if wintypes_mod is None:
+        from ctypes import wintypes as wintypes_mod
+    HANDLE = ctypes_mod.c_void_p
+    kernel32.OpenProcess.restype = HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes_mod.DWORD, wintypes_mod.BOOL,
+                                     wintypes_mod.DWORD]
+    kernel32.GetExitCodeProcess.restype = wintypes_mod.BOOL
+    kernel32.GetExitCodeProcess.argtypes = [
+        HANDLE, ctypes_mod.POINTER(wintypes_mod.DWORD)]
+    kernel32.GetProcessTimes.restype = wintypes_mod.BOOL
+    kernel32.GetProcessTimes.argtypes = [
+        HANDLE, ctypes_mod.POINTER(wintypes_mod.FILETIME),
+        ctypes_mod.POINTER(wintypes_mod.FILETIME),
+        ctypes_mod.POINTER(wintypes_mod.FILETIME),
+        ctypes_mod.POINTER(wintypes_mod.FILETIME)]
+    kernel32.TerminateProcess.restype = wintypes_mod.BOOL
+    kernel32.TerminateProcess.argtypes = [HANDLE, wintypes_mod.UINT]
+    kernel32.CloseHandle.restype = wintypes_mod.BOOL
+    kernel32.CloseHandle.argtypes = [HANDLE]
+    return kernel32
+
+
+def _kernel32():
+    import ctypes
+    return _configure_kernel32(ctypes.windll.kernel32)
+
+
 def _win_process_state(pid):
     """(alive, creation_epoch_or_None) via ctypes; os.kill(pid, 0) on
     Windows would TERMINATE the process, so never use it there."""
     import ctypes
     from ctypes import wintypes
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _kernel32()
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     handle = kernel32.OpenProcess(
         PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -373,8 +406,7 @@ def _is_our_daemon(pid, bridge, pidfile_mtime):
 def _kill_daemon(pid):
     """Terminate a verified daemon; True once it is gone."""
     if os.name == "nt":
-        import ctypes
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = _kernel32()
         handle = kernel32.OpenProcess(0x0001, False, pid)  # TERMINATE
         if handle:
             kernel32.TerminateProcess(handle, 1)

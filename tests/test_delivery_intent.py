@@ -163,9 +163,9 @@ class DeliveryIntentTests(unittest.TestCase):
                                      (b"payload", "multipart"),
                                      lambda: sent.append("accepted") or {"ok": True})
         delivery_intent.set_crash_hook(None)
-        before = self.journal.read_text(encoding="utf-8").count("\\n")
+        before = self.journal.read_text(encoding="utf-8").count("\n")
         kept = delivery_intent.compact()
-        after = self.journal.read_text(encoding="utf-8").count("\\n")
+        after = self.journal.read_text(encoding="utf-8").count("\n")
         self.assertEqual(kept, 2)
         self.assertEqual(after, 2)
         self.assertLess(after, before)

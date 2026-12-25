@@ -348,7 +348,8 @@ function hex(bytes) {
 async function cacheOpaqueId(env, kind, value) {
   if (typeof value !== "string" || !value || value.length > 1024) return;
   const key = `tg:${kind}:${hex(await sha256(value))}`;
-  await env.LIMITS.put(key, "1", { expirationTtl: 86400 });
+  const ttl = kind === "fileid" ? 604800 : 86400;
+  await env.LIMITS.put(key, "1", { expirationTtl: ttl });
 }
 
 async function hasOpaqueId(env, kind, value) {
@@ -360,7 +361,7 @@ async function hasOpaqueId(env, kind, value) {
 async function cacheJoinCapability(env, chatId, userId) {
   if (chatId === undefined || userId === undefined) return;
   const key = `tg:join:${hex(await sha256(String(chatId) + ":" + String(userId)))}`;
-  await env.LIMITS.put(key, "1", { expirationTtl: 86400 });
+  await env.LIMITS.put(key, "1", { expirationTtl: 604800 });
 }
 
 async function hasJoinCapability(env, chatId, userId) {

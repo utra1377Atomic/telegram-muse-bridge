@@ -157,3 +157,19 @@ def decorate(kind):
         wrapped.__name__, wrapped.__doc__ = fn.__name__, fn.__doc__
         return wrapped
     return apply
+
+
+def decorate_update(kind):
+    """Stable delivery scope for Telegram updates, keyed by update_id."""
+    def apply(fn):
+        def wrapped(update, *args, **kwargs):
+            update_id = update.get("update_id") if isinstance(update, dict) else None
+            if isinstance(update_id, int) and not isinstance(update_id, bool) and update_id >= 0:
+                identity = str(update_id)
+            else:
+                identity = "unkeyed-" + uuid.uuid4().hex
+            with scope(f"{kind}:{identity}"):
+                return fn(update, *args, **kwargs)
+        wrapped.__name__, wrapped.__doc__ = fn.__name__, fn.__doc__
+        return wrapped
+    return apply

@@ -92,7 +92,7 @@ check("string chat denied", not d.chat_allowed("111"))
 
 # rich buttons escaping (M4)
 m = d.rich_buttons_markup([[{"text": "OK", "callback_data": "ok"}]])
-check("rich buttons", "<tg-button" in m and 'callback-data="ok"' in m)
+check("rich buttons", '<tg-button type="callback_data"' in m and 'data="ok"' in m)
 m = d.rich_buttons_markup([[{"text": '</tg-button><b>x', "callback_data": 'a"b',
                              "style": 'x" onclick="evil'}]])
 check("button injection escaped", "</tg-button><b>" not in m and "onclick" not in m

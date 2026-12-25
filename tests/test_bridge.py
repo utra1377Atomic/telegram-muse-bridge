@@ -1418,5 +1418,356 @@ class ClaimHookTests(unittest.TestCase):
         self.assertEqual(self.claims(), [])
 
 
+# ---------------------------------------------------------------------------
+class RetentionZeroTests(BridgeTestCase):
+    """Retention 0 must DISABLE time-based pruning, never delete all."""
+
+    def _aged_file(self, sub, name, days_old):
+        p = self.d.QUEUE / sub / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x", encoding="utf-8")
+        old = time.time() - days_old * 86400
+        os.utime(p, (old, old))
+        return p
+
+    def test_media_retention_zero_keeps_everything(self):
+        old = self._aged_file("media", "old.jpg", 365)
+        self.assertEqual(self.d.cleanup_media(ttl_days=0), 0)
+        self.assertTrue(old.exists())
+
+    def test_media_retention_positive_prunes_only_old(self):
+        old = self._aged_file("media", "old.jpg", 30)
+        new = self._aged_file("media", "new.jpg", 1)
+        self.assertEqual(self.d.cleanup_media(ttl_days=7), 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+
+    def test_failed_retention_zero_keeps_everything(self):
+        old = self._aged_file("failed", "old.json", 365)
+        self.assertEqual(self.d.cleanup_failed(ttl_days=0), 0)
+        self.assertTrue(old.exists())
+
+    def test_failed_retention_positive_prunes_only_old(self):
+        old = self._aged_file("failed", "old.json", 30)
+        new = self._aged_file("failed", "new.json", 1)
+        self.assertEqual(self.d.cleanup_failed(ttl_days=7), 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+
+    def test_history_retention_zero_keeps_everything(self):
+        now = int(time.time())
+        self.d.HISTORY.write_text(json.dumps(
+            {"ts": now - 999 * 86400, "role": "user", "text": "ancient",
+             "chat_id": USER, "thread": None}) + "\n", encoding="utf-8")
+        with mock.patch.dict(self.d.CFG, {"history_retention_days": 0,
+                                          "history_max_total_chars": 10**7}):
+            self.d.cleanup_history()
+        self.assertIn("ancient", self.d.HISTORY.read_text(encoding="utf-8"))
+
+
+class HistoryExactMatchTests(BridgeTestCase):
+    def test_main_conversation_excludes_topics(self):
+        d = self.d
+        d.history_add("user", "group-main", chat_id=GROUP, thread=None)
+        d.history_add("user", "topic-7", chat_id=GROUP, thread=7)
+        d.history_add("user", "topic-8", chat_id=GROUP, thread=8)
+        texts = [e["text"] for e in d.history_tail(10, chat_id=GROUP)]
+        self.assertEqual(texts, ["group-main"])
+
+    def test_chatless_update_gets_no_history(self):
+        d = self.d
+        d.history_add("user", "private", chat_id=USER, thread=None)
+        d.history_add("user", "topic-7", chat_id=GROUP, thread=7)
+        self.assertEqual(d.history_tail(10, chat_id=None), [])
+        self.assertEqual(d.history_tail(10), [])
+        rid = d.queue_generic("poll_answer", USER, None, None, "",
+                              {"poll_id": "p1", "option_ids": [0]})
+        self.assertTrue(rid)
+        self.assertEqual(self.requests()[0]["history"], [])
+
+
+class RichButtonSchemaTests(BridgeTestCase):
+    def test_official_button_markup_shapes(self):
+        m = self.d.rich_buttons_markup([[
+            {"text": "OK", "callback_data": "ok", "style": "link"},
+            {"text": "Site", "url": "https://example.com"},
+            {"text": "Copy", "copy_text": "secret-code"},
+        ]])
+        self.assertIn('<tg-button type="callback_data" style="link" '
+                      'data="ok">OK</tg-button>', m)
+        self.assertIn('<tg-button type="url" style="primary" '
+                      'url="https://example.com">Site</tg-button>', m)
+        self.assertIn('<tg-button type="copy_text" style="primary" '
+                      'text="secret-code">Copy</tg-button>', m)
+        self.assertNotIn("callback-data=", m)
+        self.assertNotIn("copy-text=", m)
+
+    def test_link_style_coerced_for_non_callback(self):
+        m = self.d.rich_buttons_markup(
+            [[{"text": "Site", "url": "https://example.com",
+               "style": "link"}]])
+        self.assertIn('style="primary"', m)
+
+
+class RichFallbackTests(BridgeTestCase):
+    def _rich_fails(self):
+        def flaky(method, payload=None, timeout=35, multipart=None):
+            self.api_calls.append((method, payload, {}))
+            if method == "sendRichMessage":
+                return {"ok": False, "description": "rich rejected"}
+            return {"ok": True, "result": {"message_id": 5}}
+        self.d.api = mock.MagicMock(side_effect=flaky)
+
+    def test_rich_html_fallback_extracts_text(self):
+        self._rich_fails()
+        r = self.d.send_text(USER, "", rich_html="<h1>Title</h1>"
+                             "<p>Hello &amp; <b>world</b></p>")
+        self.assertTrue(r["ok"])
+        plain = self.api_payloads("sendMessage")[0]["text"]
+        self.assertIn("Title", plain)
+        self.assertIn("Hello & world", plain)
+        self.assertNotEqual(plain.strip(), "…")
+
+    def test_rich_blocks_fallback_extracts_text(self):
+        self._rich_fails()
+        blocks = [{"type": "heading", "text": "Report"},
+                  {"type": "paragraph", "text": "All done."}]
+        r = self.d.send_text(USER, "", rich_blocks=blocks)
+        self.assertTrue(r["ok"])
+        plain = self.api_payloads("sendMessage")[0]["text"]
+        self.assertIn("Report", plain)
+        self.assertIn("All done.", plain)
+
+    def test_rich_fallback_without_extractable_text_fails_not_ellipsis(self):
+        self._rich_fails()
+        r = self.d.send_text(USER, "", rich_blocks=[{"type": "divider"}])
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.api_payloads("sendMessage"), [])
+
+
+class RawUpdateStorageTests(BridgeTestCase):
+    def test_minimal_payload_when_raw_disabled(self):
+        self.d.handle_update({"callback_query": {
+            "id": "cb1", "from": {"id": USER, "first_name": "Private"},
+            "data": "ok",
+            "message": {"message_id": 5, "chat": {"id": USER,
+                                                 "type": "private"}}}})
+        (req,) = self.requests()
+        self.assertNotIn("raw", req)
+        self.assertEqual(req["payload"]["id"], "cb1")
+        self.assertEqual(req["payload"]["data"], "ok")
+        self.assertEqual(req["payload"]["message_id"], 5)
+        self.assertNotIn("Private", json.dumps(req))
+
+    def test_raw_stored_when_enabled(self):
+        self.reload({"store_raw_updates": True})
+        self.d.handle_update({"callback_query": {
+            "id": "cb2", "from": {"id": USER, "first_name": "Private"},
+            "data": "ok",
+            "message": {"message_id": 5, "chat": {"id": USER}}}})
+        (req,) = self.requests()
+        self.assertEqual(req["raw"]["from"]["first_name"], "Private")
+        self.assertNotIn("payload", req)
+
+    def test_inline_minimal_payload_still_answers(self):
+        self.reload({"inline_mode": "queue"})
+        self.d.handle_update({"inline_query": {
+            "id": "q-min", "from": {"id": USER, "first_name": "Private"},
+            "query": "find", "chat_type": "sender"}})
+        (req,) = self.requests()
+        self.assertEqual(req["payload"], {"id": "q-min", "query": "find"})
+        self.assertNotIn("Private", json.dumps(req))
+        _, path = self.write_queue("replies", {"text": "answer"}, req["id"])
+        self.assertTrue(self.d.deliver_reply(path))
+        (payload,) = self.api_payloads("answerInlineQuery")
+        self.assertEqual(payload["inline_query_id"], "q-min")
+
+
+class InlineDeadlineTests(BridgeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.reload({"inline_mode": "queue",
+                     "inline_answer_timeout_seconds": 8})
+
+    def _queue_inline(self, qid="q-dl", query="find x"):
+        self.d.handle_update({"inline_query": {
+            "id": qid, "from": {"id": USER}, "query": query}})
+        (req,) = self.requests()
+        return req
+
+    def _expire(self, rid):
+        path = self.d.QUEUE / "requests" / f"{rid}.json"
+        req = json.loads(path.read_text(encoding="utf-8"))
+        req["inline_deadline_ts"] = time.time() - 1
+        self.d.atomic_write(path, req)
+        return req
+
+    def test_deadline_recorded_from_receipt(self):
+        before = time.time()
+        req = self._queue_inline()
+        self.assertEqual(req["inline_state"], "pending")
+        self.assertEqual(req["inline_query_id"], "q-dl")
+        self.assertGreaterEqual(req["inline_deadline_ts"], before + 7)
+        self.assertLessEqual(req["inline_deadline_ts"], time.time() + 8)
+
+    def test_timeout_sends_fallback_and_discards_late_reply(self):
+        req = self._queue_inline()
+        rid = req["id"]
+        self._expire(rid)
+        self.assertEqual(self.d.sweep_inline_deadlines(), 1)
+        (payload,) = self.api_payloads("answerInlineQuery")
+        self.assertEqual(payload["inline_query_id"], "q-dl")
+        self.assertEqual(payload["results"][0]["input_message_content"]
+                         ["message_text"], "find x")
+        self.assertEqual(self.requests(), [])
+        # Late worker reply: discarded, never answered a second time.
+        _, path = self.write_queue("replies", {"text": "too late"}, rid)
+        self.assertTrue(self.d.deliver_reply(path))
+        self.assertEqual(len(self.api_payloads("answerInlineQuery")), 1)
+        self.assertFalse(path.exists())
+
+    def test_late_reply_file_triggers_fallback_not_worker_answer(self):
+        req = self._queue_inline()
+        rid = req["id"]
+        self._expire(rid)
+        _, path = self.write_queue("replies", {"text": "worker answer"}, rid)
+        self.assertTrue(self.d.deliver_reply(path))
+        (payload,) = self.api_payloads("answerInlineQuery")
+        self.assertEqual(payload["results"][0]["input_message_content"]
+                         ["message_text"], "find x")  # fallback, not worker
+        self.assertEqual(self.requests(), [])
+
+    def test_api_failure_retries_with_state_then_parks(self):
+        req = self._queue_inline()
+        rid = req["id"]
+        _, path = self.write_queue("replies", {"text": "answer"}, rid)
+        def failing(method, payload=None, timeout=35, multipart=None):
+            self.api_calls.append((method, payload, {}))
+            return {"ok": False, "description": "telegram down"}
+        self.d.api = mock.MagicMock(side_effect=failing)
+        self.assertFalse(self.d.deliver_reply(path))
+        self.assertTrue(path.exists())               # not silently deleted
+        self.assertEqual(len(self.requests()), 1)
+        state = json.loads(path.read_text(encoding="utf-8"))["_delivery"]
+        self.assertEqual(state["attempts"], 1)
+        self.assertGreater(state["next_try"], time.time())
+        # Exhaust attempts: parked in failed/ with the reply preserved.
+        for _ in range(self.d._MAX_ATTEMPTS):
+            if not path.exists():
+                break
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["_delivery"]["next_try"] = 0
+            self.d.atomic_write(path, data)
+            self.d.deliver_reply(path)
+        self.assertFalse(path.exists())
+        self.assertEqual(len(self.queue_files("failed")), 1)
+        self.assertEqual(self.requests(), [])
+
+    def test_fallback_api_failure_keeps_request_for_retry(self):
+        req = self._queue_inline()
+        rid = req["id"]
+        self._expire(rid)
+        def failing(method, payload=None, timeout=35, multipart=None):
+            self.api_calls.append((method, payload, {}))
+            return {"ok": False, "description": "telegram down"}
+        self.d.api = mock.MagicMock(side_effect=failing)
+        self.d.sweep_inline_deadlines()
+        (kept,) = self.requests()                    # never silently deleted
+        self.assertEqual(kept["inline_state"], "fallback_retry")
+        self.assertEqual(kept["_inline_delivery"]["attempts"], 1)
+
+
+class DraftLifecycleTests(BridgeTestCase):
+    def _drafts(self):
+        if not self.d.DRAFTS_PATH.exists():
+            return {}
+        return json.loads(self.d.DRAFTS_PATH.read_text(encoding="utf-8"))
+
+    def _start(self, chat_id=USER):
+        rid = str(uuid.uuid4())
+        self.write_queue("requests", {"id": rid, "chat_id": chat_id}, rid)
+        self.d.do_action(chat_id, None, {"id": rid},
+                         {"type": "rich_draft", "text": "gen…"})
+        return rid
+
+    def test_composite_key_and_cleanup_on_completion(self):
+        rid = self._start()
+        drafts = self._drafts()
+        self.assertEqual(len(drafts), 1)
+        (key, entry), = drafts.items()
+        self.assertTrue(key.startswith(f"{USER}:"))
+        self.assertEqual(entry["rid"], rid)
+        _, path = self.write_queue(
+            "replies", {"chat_id": USER, "text": "final"}, rid)
+        self.assertTrue(self.d.deliver_reply(path))
+        self.assertEqual(self._drafts(), {})
+
+    def test_cleanup_on_cancel_and_failure(self):
+        rid = self._start()
+        self.d.cancel_all(USER)
+        self.assertEqual(self._drafts(), {})
+        rid2 = self._start()
+        self.assertEqual(len(self._drafts()), 1)
+        _, path = self.write_queue("replies", {"chat_id": USER,
+                                               "text": "x" * 40000}, rid2)
+        self.assertFalse(self.d.deliver_reply(path))  # poison -> failed/
+        self.assertEqual(self._drafts(), {})
+
+    def test_expired_mappings_pruned_fresh_kept(self):
+        self.d.register_draft(USER, 111, "rid-old")
+        self.d.register_draft(USER, 222, "rid-new")
+        m = self._drafts()
+        m[f"{USER}:111"]["ts"] = int(time.time()) - 7200
+        self.d.atomic_write(self.d.DRAFTS_PATH, m)
+        self.assertEqual(self.d.cleanup_drafts(), 1)
+        self.assertEqual(list(self._drafts()), [f"{USER}:222"])
+
+    def test_same_draft_id_in_two_chats_is_distinct(self):
+        self.d.register_draft(USER, 42, "rid-a")
+        self.d.register_draft(GROUP, 42, "rid-b")
+        self.assertEqual(len(self._drafts()), 2)
+        self.d.clear_draft_for_request("rid-a")
+        (entry,) = self._drafts().values()
+        self.assertEqual(entry["rid"], "rid-b")
+
+
+class Win32SignatureTests(unittest.TestCase):
+    """ctypes signature declarations, verified with a fake kernel32 on
+    any OS. Real Windows execution is covered by GitHub CI, not here."""
+
+    def test_kernel32_signatures_declared(self):
+        import ctypes
+        from ctypes import wintypes
+        spec = importlib.util.spec_from_file_location(
+            "queue_wake_under_test", ROOT / "hooks" / "queue_wake.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class FakeFunc:
+            restype = None
+            argtypes = None
+        class FakeKernel32:
+            OpenProcess = FakeFunc()
+            GetExitCodeProcess = FakeFunc()
+            GetProcessTimes = FakeFunc()
+            TerminateProcess = FakeFunc()
+            CloseHandle = FakeFunc()
+        fake = FakeKernel32()
+        mod._configure_kernel32(fake)
+        self.assertIs(fake.OpenProcess.restype, ctypes.c_void_p)
+        self.assertEqual(fake.OpenProcess.argtypes,
+                         [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD])
+        self.assertIs(fake.GetExitCodeProcess.restype, wintypes.BOOL)
+        self.assertEqual(fake.GetExitCodeProcess.argtypes[0],
+                         ctypes.c_void_p)
+        self.assertIs(fake.GetProcessTimes.restype, wintypes.BOOL)
+        self.assertEqual(len(fake.GetProcessTimes.argtypes), 5)
+        self.assertIs(fake.TerminateProcess.restype, wintypes.BOOL)
+        self.assertEqual(fake.TerminateProcess.argtypes,
+                         [ctypes.c_void_p, wintypes.UINT])
+        self.assertIs(fake.CloseHandle.restype, wintypes.BOOL)
+        self.assertEqual(fake.CloseHandle.argtypes, [ctypes.c_void_p])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

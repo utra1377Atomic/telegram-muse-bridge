@@ -80,14 +80,155 @@ function clampInt(value, fallback, min, max) {
   return Math.min(max, Math.max(min, n));
 }
 
-// KV counters are approximate (eventual consistency, read-modify-write
-// races): they are a quota brake, not an exact ledger. The daemon's
-// own persistent daily cap remains the primary limit.
-async function bumpCounter(kv, key, cap, ttlSeconds) {
-  const current = Number.parseInt((await kv.get(key)) || "0", 10) || 0;
-  if (current >= cap) return false;
-  await kv.put(key, String(current + 1), { expirationTtl: ttlSeconds });
-  return true;
+// All stateful security controls use one SQLite-backed Durable Object.
+// Unlike KV, its transactions are strongly consistent and atomic. This
+// avoids per-poll KV write exhaustion and gives nonce replay checks a
+// linearizable single-writer boundary.
+async function stateCall(env, payload) {
+  if (!env.STATE || typeof env.STATE.idFromName !== "function") {
+    throw new Error("state binding missing");
+  }
+  const stub = env.STATE.get(env.STATE.idFromName("telegram-muse-bridge-state"));
+  const response = await stub.fetch("https://bridge-state.internal/operation", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error("state operation failed");
+  const result = await response.json();
+  if (!result || typeof result.ok !== "boolean") {
+    throw new Error("invalid state response");
+  }
+  return result;
+}
+
+export class BridgeState {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.sql = ctx.storage.sql;
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS bridge_state (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      expires_at INTEGER
+    )`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS bridge_counters (
+      key TEXT PRIMARY KEY,
+      value INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    )`);
+  }
+
+  _get(key, now) {
+    const row = this.sql.exec(
+      "SELECT value FROM bridge_state WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
+      key, now,
+    ).toArray()[0];
+    return row ? row.value : null;
+  }
+
+  _set(key, value, expiresAt = null) {
+    this.sql.exec(
+      `INSERT INTO bridge_state (key, value, expires_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`,
+      key, String(value), expiresAt,
+    );
+  }
+
+  _increment(key, expiresAt) {
+    const row = this.sql.exec(
+      `INSERT INTO bridge_counters (key, value, expires_at) VALUES (?, 1, ?)
+       ON CONFLICT(key) DO UPDATE SET value = bridge_counters.value + 1,
+       expires_at = excluded.expires_at RETURNING value`,
+      key, expiresAt,
+    ).one();
+    return row.value;
+  }
+
+  _clean(now) {
+    this.sql.exec("DELETE FROM bridge_state WHERE expires_at IS NOT NULL AND expires_at <= ?", now);
+    this.sql.exec("DELETE FROM bridge_counters WHERE expires_at <= ?", now);
+  }
+
+  _operation(body) {
+    if (!body || typeof body !== "object" || typeof body.op !== "string") {
+      return { ok: false, reason: "invalid" };
+    }
+    const now = Number(body.now);
+    if (!Number.isSafeInteger(now) || now < 0) return { ok: false, reason: "invalid" };
+    this._clean(now);
+
+    if (body.op === "consumeTg" || body.op === "consumeAi") {
+      if (body.op === "consumeTg") {
+        if (typeof body.nonce !== "string" || !/^[a-f0-9]{32}$/.test(body.nonce)) {
+          return { ok: false, reason: "invalid" };
+        }
+        const nonceKey = `nonce:${body.nonce}`;
+        if (this._get(nonceKey, now) !== null) return { ok: false, reason: "replay" };
+        this._set(nonceKey, "1", now + 120);
+        if (body.offset !== null && body.offset !== undefined) {
+          if (!Number.isSafeInteger(body.offset) || body.offset < 0) {
+            return { ok: false, reason: "offset" };
+          }
+          const maximum = this._get("tg:max_update_id", now);
+          if (maximum !== null) {
+            const maxId = Number(maximum);
+            if (!Number.isSafeInteger(maxId) || maxId < 0 || body.offset > maxId + 1) {
+              return { ok: false, reason: "offset" };
+            }
+          }
+        }
+        if (body.required && typeof body.required.kind === "string" &&
+            typeof body.required.digest === "string") {
+          const key = `cap:${body.required.kind}:${body.required.digest}`;
+          if (this._get(key, now) === null) return { ok: false, reason: "capability" };
+        }
+      }
+      const minute = this._increment(String(body.minuteKey), now + 180);
+      if (minute > Number(body.minuteCap)) return { ok: false, reason: "rate" };
+      const day = this._increment(String(body.dayKey), now + 172800);
+      if (day > Number(body.dayCap)) return { ok: false, reason: "daily" };
+      return { ok: true };
+    }
+
+    if (body.op === "recordUpdates" || body.op === "recordCapabilities") {
+      const capabilities = Array.isArray(body.capabilities) ? body.capabilities : [];
+      for (const cap of capabilities) {
+        if (!cap || typeof cap.kind !== "string" ||
+            typeof cap.digest !== "string" || !/^[a-f0-9]{64}$/.test(cap.digest)) {
+          return { ok: false, reason: "invalid" };
+        }
+        const ttl = Number.isSafeInteger(cap.ttl) ? Math.min(604800, Math.max(60, cap.ttl)) : 86400;
+        this._set(`cap:${cap.kind}:${cap.digest}`, "1", now + ttl);
+      }
+      if (body.op === "recordUpdates" && body.maxUpdateId !== null &&
+          body.maxUpdateId !== undefined) {
+        if (!Number.isSafeInteger(body.maxUpdateId) || body.maxUpdateId < 0) {
+          return { ok: false, reason: "invalid" };
+        }
+        const previous = this._get("tg:max_update_id", now);
+        const prevNum = previous === null ? -1 : Number(previous);
+        if (previous !== null && (!Number.isSafeInteger(prevNum) || prevNum < 0)) {
+          return { ok: false, reason: "invalid" };
+        }
+        this._set("tg:max_update_id", String(Math.max(prevNum, body.maxUpdateId)), null);
+      }
+      return { ok: true };
+    }
+    return { ok: false, reason: "unknown_operation" };
+  }
+
+  async fetch(request) {
+    if (request.method !== "POST") return json(405, { ok: false, reason: "method" });
+    let body;
+    try { body = await request.json(); }
+    catch { return json(400, { ok: false, reason: "json" }); }
+    try {
+      const result = this.ctx.storage.transactionSync(() => this._operation(body));
+      return json(200, result);
+    } catch {
+      return json(503, { ok: false, reason: "storage" });
+    }
+  }
 }
 
 export function extractText(result) {

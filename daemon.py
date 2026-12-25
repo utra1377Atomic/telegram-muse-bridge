@@ -1479,6 +1479,9 @@ def send_file(chat_id, kind, file_path, caption=None, thread=None,
     if should_cancel and should_cancel():
         fh.close()
         return _cancelled_result()
+    if size > CFG["max_upload_mb"] * 1024 * 1024:
+        fh.close()
+        return {"ok": False, "description": "file over upload limit"}
     if should_cancel and should_cancel():
         fh.close()
         return _cancelled_result()

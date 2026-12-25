@@ -1921,7 +1921,7 @@ class EncryptedStorageIntegrationTests(BridgeTestCase):
         self.addCleanup(self.key_patch.stop)
 
     def test_queue_json_is_encrypted_and_round_trips(self):
-        path = self.d.QUEUE / "requests" / "encrypted.json"
+        path = self.d.QUEUE / "replies" / "encrypted.json"
         value = {"text": "private queue content", "chat_id": USER}
         self.d.atomic_write(path, value)
         raw = path.read_bytes()
@@ -1932,7 +1932,7 @@ class EncryptedStorageIntegrationTests(BridgeTestCase):
         self.assertEqual(loaded, value)
 
     def test_legacy_queue_record_migrates_atomically_on_read(self):
-        path = self.d.QUEUE / "replies" / "legacy.json"
+        path = self.d.QUEUE / "outbound" / "legacy.json"
         value = {"text": "legacy private reply"}
         path.write_text(json.dumps(value), encoding="utf-8")
         status, loaded = self.d.load_json_status(path, None)
@@ -1983,8 +1983,8 @@ class EncryptedStorageIntegrationTests(BridgeTestCase):
         self.assertIn(b"new private history", self.d._history_read_bytes())
 
     def test_staged_migration_resumes_after_partial_progress(self):
-        request = self.d.QUEUE / "requests" / "migrate.json"
-        reply = self.d.QUEUE / "replies" / "already.json"
+        request = self.d.QUEUE / "outbound" / "migrate.json"
+        reply = self.d.QUEUE / "failed" / "already.json"
         request.write_text('{"text":"old"}', encoding="utf-8")
         self.d.atomic_write(reply, {"text": "already encrypted"})
         self.d.HISTORY.write_text(

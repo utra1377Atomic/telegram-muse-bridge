@@ -117,8 +117,38 @@ export async function handleAiRequest(request, env, now = new Date()) {
   if (!(await secretMatches(presented, env.AI_SHARED_SECRET))) {
     return errorJson(401, "unauthorized", "authentication_error");
   }
-  const raw = await request.text();
-  if (raw.length > MAX_BODY_BYTES) return errorJson(413, "body too large");
+  const declaredLength = Number(request.headers.get("Content-Length") || 0);
+  if (declaredLength > MAX_BODY_BYTES) return errorJson(413, "body too large");
+  // Enforce a UTF-8 byte limit while streaming; do not buffer unbounded input.
+  let raw;
+  try {
+    const reader = request.body && request.body.getReader ? request.body.getReader() : null;
+    if (!reader) {
+      raw = "";
+    } else {
+      const chunks = [];
+      let totalBytes = 0;
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        totalBytes += part.value.byteLength;
+        if (totalBytes > MAX_BODY_BYTES) {
+          await reader.cancel();
+          return errorJson(413, "body too large");
+        }
+        chunks.push(part.value);
+      }
+      const bytes = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    }
+  } catch {
+    return errorJson(400, "invalid request body");
+  }
   let body;
   try {
     body = JSON.parse(raw);
@@ -133,20 +163,16 @@ export async function handleAiRequest(request, env, now = new Date()) {
   const ratePerMin = clampInt(env.AI_RATE_PER_MIN, 20, 1, 10000);
   const day = now.toISOString().slice(0, 10);
   const minute = now.toISOString().slice(0, 16);
-  const [minOk, dayOk] = await Promise.all([
-    bumpCounter(env.LIMITS, `ai:min:${minute}`, ratePerMin, 180),
-    bumpCounter(env.LIMITS, `ai:day:${day}`, dailyCap, 172800),
-  ]);
-  if (!minOk) {
-    return errorJson(429, "rate limit exceeded", "rate_limit_error", {
-      "Retry-After": "60",
-    });
+  let minOk;
+  let dayOk;
+  try {
+    minOk = await bumpCounter(env.LIMITS, `ai:min:${minute}`, ratePerMin, 180);
+    if (!minOk) return errorJson(429, "rate limit exceeded", "rate_limit_error", { "Retry-After": "60" });
+    dayOk = await bumpCounter(env.LIMITS, `ai:day:${day}`, dailyCap, 172800);
+  } catch {
+    return errorJson(503, "quota service unavailable", "server_error", { "Retry-After": "60" });
   }
-  if (!dayOk) {
-    return errorJson(429, "daily cap exceeded", "rate_limit_error", {
-      "Retry-After": "3600",
-    });
-  }
+  if (!dayOk) return errorJson(429, "daily cap exceeded", "rate_limit_error", { "Retry-After": "3600" });
 
   const model = env.MODEL || DEFAULT_MODEL;
   const maxTokens = clampInt(body.max_tokens, 4096, 1, 4096);
@@ -265,7 +291,7 @@ export async function handleTgRequest(request, env, now = new Date(),
                                     fetchFn = fetch) {
   const url = new URL(request.url);
   const route = parseRoute(url.pathname);
-  if (!route) return json(404, { ok: false, description: "not found" });
+  if (!route || url.search) return json(404, { ok: false, description: "not found" });
   if (!env.TG_SHARED_SECRET || !env.TELEGRAM_BOT_TOKEN || !env.LIMITS) {
     return json(500, { ok: false, description: "worker is not configured" });
   }

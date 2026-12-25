@@ -1942,6 +1942,8 @@ class EncryptedStorageIntegrationTests(BridgeTestCase):
 
     def test_queue_json_is_encrypted_and_round_trips(self):
         path = self.d.QUEUE / "replies" / "encrypted.json"
+        self.assertEqual(self.d._queue_encryption_kind(path), "queue-json",
+                         f"CFG={self.d.CFG!r} QUEUE={self.d.QUEUE} PATH={path}")
         value = {"text": "private queue content", "chat_id": USER}
         self.d.atomic_write(path, value)
         raw = path.read_bytes()

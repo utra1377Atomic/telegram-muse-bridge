@@ -8,10 +8,13 @@ workers_dev = true
 [ai]
 binding = "AI"
 
-[[kv_namespaces]]
-binding = "LIMITS"
-# Replace with the id from: wrangler kv namespace create LIMITS
-id = "<KV_NAMESPACE_ID>"
+[[durable_objects.bindings]]
+name = "STATE"
+class_name = "BridgeState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BridgeState"]
 
 [vars]
 MODEL = "@cf/qwen/qwen3.8-27b"

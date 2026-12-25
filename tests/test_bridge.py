@@ -2000,6 +2000,31 @@ class EncryptedStorageIntegrationTests(BridgeTestCase):
         self.assertNotIn(b"new private history", encrypted)
         self.assertIn(b"new private history", self.d._history_read_bytes())
 
+    def test_interrupted_legacy_migration_keeps_original_and_can_resume(self):
+        path = self.d.QUEUE / "outbound" / "interrupted-migration.json"
+        original = b'{"text":"still readable legacy"}'
+        path.write_bytes(original)
+        with mock.patch.object(self.d, "_replace_with_retry",
+                               side_effect=OSError("simulated crash before rename")):
+            with self.assertRaises(OSError):
+                self.d.load_json_status(path, None)
+        self.assertEqual(path.read_bytes(), original)
+        status, value = self.d.load_json_status(path, None)
+        self.assertEqual(status, "ok")
+        self.assertEqual(value, {"text": "still readable legacy"})
+        self.assertTrue(self.d.storage_crypto.is_envelope(path.read_bytes()))
+
+    def test_interrupted_history_replace_preserves_previous_ciphertext(self):
+        old = b'{"role":"user","text":"old"}' + bytes((10,))
+        self.d._history_write_bytes(old)
+        before = self.d.HISTORY.read_bytes()
+        with mock.patch.object(self.d.storage_crypto.os, "replace",
+                               side_effect=OSError("simulated crash before rename")):
+            with self.assertRaises(OSError):
+                self.d._history_write_bytes(b'{"role":"assistant","text":"new"}')
+        self.assertEqual(self.d.HISTORY.read_bytes(), before)
+        self.assertEqual(self.d._history_read_bytes(), old)
+
     def test_staged_migration_resumes_after_partial_progress(self):
         request = self.d.QUEUE / "outbound" / "migrate.json"
         reply = self.d.QUEUE / "failed" / "already.json"

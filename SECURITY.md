@@ -151,11 +151,48 @@ capability boundary against exposure of the real token and Cloudflare
 account credentials, not a boundary against malicious code running as
 the daemon user.
 
+## Encrypted storage (opt-in, version 1)
+
+Set `storage_encryption_enabled: true` only after installing the pinned
+`cryptography` dependency, creating a random 32-byte key, storing it outside
+the workspace, and taking a recoverable backup. Inject the base64-encoded key
+as `BRIDGE_STORAGE_KEY` into the daemon environment; never put it in
+`config.json`, the queue, Muse prompt, or Git. Generate one with:
+
+```bash
+python -c "import secrets,base64; print(base64.b64encode(secrets.token_bytes(32)).decode())"
+```
+
+Version 1 uses AES-256-GCM with a fresh 96-bit nonce, authenticated
+version/algorithm/storage-domain metadata, and a key identifier. It encrypts
+JSON records under `queue/requests`, `replies`, `outbound`, `failed`,
+and `drafts`, plus the complete `history.jsonl` blob. Legacy JSON records
+and history are migrated one file at a time by writing ciphertext to a
+same-directory temporary, fsyncing it, and atomically replacing the original.
+The reader accepts both legacy and encrypted files during migration, so a
+crash leaves a resumable mixed state. A wrong/missing key aborts startup and
+does not quarantine or overwrite ciphertext. Authentication failure is
+reported as corrupt; evidence is preserved for inspection/quarantine.
+
+**Not encrypted in this first release subset:** downloaded raw media files
+under `queue/media/`, user-staged attachment files under `outbox/`, claim
+lock files, operational `state.json`, status/log files, config, and backup
+copies. JSON media metadata inside encrypted queue records is encrypted, but
+the referenced media bytes are not. Do not treat this as full-disk encryption.
+
+**Same-identity limitation:** a process running as the daemon's UID can
+usually read the daemon environment/key and can observe plaintext while the
+daemon decrypts or processes it. AES-GCM protects offline copies/backups only
+when the key is stored separately; it is not isolation from same-UID Muse
+code, root, or Administrator. Key loss makes encrypted data unrecoverable.
+Keep an offline key backup and test restoration before enabling this setting.
+The setting defaults to false for compatibility; enable it deliberately.
+
 ## Plaintext at rest
 
-The queue, history and media are plaintext files on disk: requests, replies,
-drafts, outbound, failed, downloaded media (including locations/contacts if
-sent), and `history.jsonl`. Consequences and mitigations:
+When encryption is disabled (the default), queue and history remain plaintext.
+When enabled, only the areas listed above are encrypted; raw media and staged
+attachments remain plaintext. Consequences and mitigations:
 
 - Restrict the bridge folder's permissions to the user running the daemon
   and worker; encrypt the disk/backups that contain it. On POSIX the

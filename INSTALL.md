@@ -111,7 +111,7 @@ runs every 5 seconds:
 
 ```bash
 BRIDGE_DIR=/path/to/telegram-muse-bridge \
-  /path/to/telegram-muse-bridge/hooks/queue-wake.sh
+  bash /path/to/telegram-muse-bridge/hooks/queue-wake.sh
 # equivalently: python3 /path/to/telegram-muse-bridge/hooks/queue_wake.py
 ```
 
@@ -165,7 +165,7 @@ refuses a token env file wider than mode 0600, and enables the daemon
 service plus the keepalive timer:
 
 ```bash
-scripts/linux/install.sh            # add --no-start to only enable
+bash scripts/linux/install.sh       # add --no-start to only enable
 loginctl enable-linger "$USER"      # optional: run at boot, pre-login
 ```
 
@@ -178,7 +178,7 @@ heartbeats are all fresh, so a hung thread makes systemd restart it.
 Token: `TELEGRAM_BOT_TOKEN` in
 `~/.config/telegram-muse-bridge/env` (create it yourself, `chmod 600`)
 or `bot_token` in `config.json`. Uninstall:
-`scripts/linux/install.sh --uninstall` (config/queue/logs untouched).
+`bash scripts/linux/install.sh --uninstall` (config/queue/logs untouched).
 
 **Ownership rule:** with the systemd service owning the daemon, the
 wake hook (section 3) must run with `--daemon-managed`:
@@ -197,7 +197,7 @@ daemon (no `--daemon-managed`): adapt `hooks/keepalive.cron.example`
 via the environment if not in config):
 
 ```cron
-*/5 * * * * BRIDGE_DIR=/path/to/telegram-muse-bridge /path/to/telegram-muse-bridge/hooks/queue-wake.sh --keepalive-only >>/path/to/telegram-muse-bridge/keepalive.log 2>&1
+*/5 * * * * BRIDGE_DIR=/path/to/telegram-muse-bridge bash /path/to/telegram-muse-bridge/hooks/queue-wake.sh --keepalive-only >>/path/to/telegram-muse-bridge/keepalive.log 2>&1
 ```
 
 (`hooks/keepalive.py` is the same keepalive with `--keepalive-only`

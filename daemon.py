@@ -280,11 +280,12 @@ def _rotate_log_locked():
         src = LOG_PATH.with_name(f"{LOG_PATH.name}.{i}")
         dst = LOG_PATH.with_name(f"{LOG_PATH.name}.{i + 1}")
         try:
-            os.replace(src, dst)
+            _replace_with_retry(src, dst)
         except OSError:
             pass
     try:
-        os.replace(LOG_PATH, LOG_PATH.with_name(f"{LOG_PATH.name}.1"))
+        _replace_with_retry(LOG_PATH,
+                            LOG_PATH.with_name(f"{LOG_PATH.name}.1"))
     except OSError:
         pass
 
@@ -464,6 +465,29 @@ def _fsync_dir(dir_path):
         os.close(fd)
 
 
+_REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5)
+
+
+def _replace_with_retry(src, dst):
+    """os.replace with bounded retry on PermissionError.
+
+    On Windows, replacing (or reading) a file that another process
+    momentarily has open -- antivirus, indexer, a concurrent reader
+    -- raises PermissionError (sharing violation) even though the
+    operation is legal and succeeds milliseconds later. Without the
+    retry, one transient violation during the final media-state
+    write left an album request stuck at media_pending=True forever
+    (observed on Windows CI). Genuine permission errors still raise
+    after the bounded delays (~1.2s total)."""
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    os.replace(src, dst)
+
+
 def atomic_write(path, obj):
     """Atomic JSON write, 0600 (queue/state may hold private content).
     The tmp file lives in the same directory, is fsynced before the
@@ -489,7 +513,7 @@ def atomic_write(path, obj):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False)
             f.flush(); os.fsync(f.fileno())
-        os.replace(tmp, path)
+        _replace_with_retry(tmp, path)
         tmp = None  # rename consumed it; nothing left to clean up
         try:
             _fsync_dir(path.parent)
@@ -510,11 +534,22 @@ def load_json_status(path, default=None):
     (state, cancelled, thinking, drafts) use this instead of load_json,
     whose silent default once turned corruption into data loss."""
     path = Path(path)
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return "missing", default
-    except Exception:
+    text = None
+    for delay in (0.01, 0.02, 0.05, 0.1, 0.2):
+        try:
+            text = path.read_text(encoding="utf-8")
+            break
+        except FileNotFoundError:
+            return "missing", default
+        except PermissionError:
+            # Transient Windows sharing violation (see
+            # _replace_with_retry): retry before calling it corrupt,
+            # or a momentarily-locked request file reads as "gone"
+            # and its terminal state is never written.
+            time.sleep(delay)
+        except Exception:
+            return "corrupt", default
+    if text is None:
         return "corrupt", default
     try:
         return "ok", json.loads(text)
@@ -537,7 +572,7 @@ def _quarantine_file(path, label):
         n += 1
         dest = path.with_name(f"{path.name}.corrupt-{ts}-{n}")
     try:
-        os.replace(path, dest)
+        _replace_with_retry(path, dest)
     except FileNotFoundError:
         return None
     try:
@@ -1890,7 +1925,7 @@ def _rewrite_history(lines):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + ("\n" if lines else ""))
             f.flush(); os.fsync(f.fileno())
-        os.replace(tmp, HISTORY)
+        _replace_with_retry(tmp, HISTORY)
         tmp = None
         try:
             _fsync_dir(HISTORY.parent)
@@ -2124,7 +2159,7 @@ def download_media(msg, rid):
                             raise ValueError("media exceeds download cap")
                         f.write(chunk)
                     f.flush(); os.fsync(f.fileno())
-            os.replace(tmp, dest)
+            _replace_with_retry(tmp, dest)
             tmp = None
             try:
                 _fsync_dir(dest.parent)
@@ -5026,7 +5061,7 @@ def _write_instance_info(fh):
         tmp = BRIDGE / f".daemon.pid.tmp.{os.getpid()}"
         tmp.write_text(f"{os.getpid()}\n{started_at}\n",
                        encoding="utf-8")
-        os.replace(tmp, BRIDGE / "daemon.pid")
+        _replace_with_retry(tmp, BRIDGE / "daemon.pid")
     except Exception as e:
         log(f"could not write daemon.pid: {scrub(str(e))[:120]}")
     return record

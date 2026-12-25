@@ -185,7 +185,9 @@ if not QUEUE.is_absolute():
 for d in ("requests", "replies", "claims", "outbound", "failed", "media", "drafts"):
     (QUEUE / d).mkdir(parents=True, exist_ok=True)
 import delivery_intent as _delivery_intent
-_delivery_intent.configure(QUEUE / "delivery-intents.jsonl")
+_delivery_intent.configure(
+    QUEUE / "delivery-intents.jsonl",
+    encrypt=bool(CFG.get("storage_encryption_enabled", False)))
 if os.name != "nt":
     # Queue contents are private conversation data: 0700 however the
     # daemon was started (umask of a scheduler must not widen it).

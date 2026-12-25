@@ -1093,6 +1093,8 @@ class InlineEditedTests(BridgeTestCase):
                                  "query": query}}
 
     def test_inline_echo_mode_answers_with_query_text(self):
+        # Default is now "disabled" (conservative); echo is opt-in.
+        self.reload({"inline_mode": "echo"})
         self.d.handle_update(self.inline("echo me"))
         (payload,) = self.api_payloads("answerInlineQuery")
         self.assertEqual(payload["inline_query_id"], "q1")

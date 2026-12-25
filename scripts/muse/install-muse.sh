@@ -18,6 +18,7 @@
 # this script only creates config.json from the example if missing
 # and locks it to 0600.
 set -euo pipefail
+umask 077
 
 BRIDGE_DIR="${BRIDGE_DIR:-$HOME/workspace/telegram-muse-bridge}"
 ALLOWED_USER_ID=""
@@ -63,18 +64,41 @@ if [ "$MODE" = "check" ]; then
 fi
 
 # --- install (idempotent) -------------------------------------------------
-# Backup any existing config before touching anything.
+# Secure the bridge dir BEFORE any backup exists (Finding D): a
+# backup of a token-bearing config must never be world-readable,
+# and permission failures are fatal, never swallowed.
+chmod 700 "$BRIDGE_DIR" || {
+  echo "cannot chmod 700 $BRIDGE_DIR - refusing to continue" >&2; exit 1; }
+verify_mode() {  # path expected_octal
+  mode="$(python3 -c 'import os,stat,sys;print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode))[2:])' "$1")"
+  [ "$mode" = "$2" ] || {
+    echo "permission check failed: $1 is $mode, expected $2" >&2; exit 1; }
+}
+verify_mode "$BRIDGE_DIR" 700
 if [ -f "$BRIDGE_DIR/config.json" ]; then
-  cp -p "$BRIDGE_DIR/config.json" \
-    "$BRIDGE_DIR/config.json.bak.$(date +%Y%m%d%H%M%S)"
+  backup="$BRIDGE_DIR/config.json.bak.$(date +%Y%m%d%H%M%S)"
+  # install -m 600: backup is restrictive from creation, whatever
+  # the source mode was (cp -p preserved a readable 0644).
+  install -m 600 "$BRIDGE_DIR/config.json" "$backup"
+  verify_mode "$backup" 600
+  # Bounded rotation: keep the 5 newest backups, never the only one.
+  ls -t "$BRIDGE_DIR"/config.json.bak.* 2>/dev/null | tail -n +6 | \
+    while IFS= read -r old; do rm -f "$old"; done
   echo "existing config.json backed up (not overwritten)"
 else
-  cp "$BRIDGE_DIR/config.example.json" "$BRIDGE_DIR/config.json"
+  install -m 600 "$BRIDGE_DIR/config.example.json" "$BRIDGE_DIR/config.json"
   echo "config.json created from config.example.json - edit it now:"
   echo "  bot_token        your TEST/DEDICATED bot token (never commit)"
   echo "  allowed_user_ids your numeric Telegram user id"
 fi
-chmod 600 "$BRIDGE_DIR/config.json"
+chmod 600 "$BRIDGE_DIR/config.json" || {
+  echo "cannot chmod 600 config.json - refusing to continue" >&2; exit 1; }
+verify_mode "$BRIDGE_DIR/config.json" 600
+# Pre-existing backups from older installers get locked down too.
+for old in "$BRIDGE_DIR"/config.json.bak.*; do
+  [ -e "$old" ] || continue
+  chmod 600 "$old" || { echo "cannot chmod 600 $old" >&2; exit 1; }
+done
 
 if [ -n "$ALLOWED_USER_ID" ]; then
   case "$ALLOWED_USER_ID" in
@@ -98,7 +122,10 @@ for sub in requests replies claims outbound failed media drafts; do
   mkdir -p "$BRIDGE_DIR/queue/$sub"
 done
 mkdir -p "$BRIDGE_DIR/outbox"
-chmod 700 "$BRIDGE_DIR/queue" "$BRIDGE_DIR/outbox" 2>/dev/null || true
+chmod 700 "$BRIDGE_DIR/queue" "$BRIDGE_DIR/outbox" || {
+  echo "cannot chmod 700 queue/outbox - refusing to continue" >&2; exit 1; }
+verify_mode "$BRIDGE_DIR/queue" 700
+verify_mode "$BRIDGE_DIR/outbox" 700
 
 echo
 echo "Validating (read-only check):"

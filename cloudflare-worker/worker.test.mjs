@@ -388,7 +388,20 @@ test("TG: multipart upload enforces the same chat allowlist", async () => {
   const request = await tgReq("/tg/api/sendDocument", env, {
     contentType: `multipart/form-data; boundary=${boundary}`, body,
   });
-  const result = await handleRequest(request, env, new Date(), async () => new Response('{"ok":true}', { status: 200 }));
+  const result = await handleRequest(request, env, new Date(), async (_url, init) => {
+    assert.ok(init.body instanceof ReadableStream);
+    const reader = init.body.getReader();
+    const chunks = [];
+    while (true) {
+      const part = await reader.read();
+      if (part.done) break;
+      chunks.push(Buffer.from(part.value));
+    }
+    const uploaded = Buffer.concat(chunks).toString("latin1");
+    assert.ok(uploaded.includes('name="chat_id"'));
+    assert.ok(uploaded.includes('name="document"'));
+    return new Response('{"ok":true}', { status: 200 });
+  });
   assert.equal(result.status, 200);
 });
 test("TG: join approvals are limited to a join request observed in an authorized update", async () => {

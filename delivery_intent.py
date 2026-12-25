@@ -213,6 +213,13 @@ def call(method, payload, multipart, sender):
             if old.get("state") == "AMBIGUOUS":
                 return {"ok": False, "ambiguous": True,
                         "description": "prior Telegram call is ambiguous; parked without retry"}
+            if old.get("state") == "IN_FLIGHT":
+                parked = dict(old, state="AMBIGUOUS", at=time.time(),
+                              reason="previous sender exited without a durable result")
+                _append(parked)
+                _latest[op] = parked
+                return {"ok": False, "ambiguous": True,
+                        "description": "previous Telegram call has no durable result; parked"}
         prepared = {"v": 1, "op": op, "delivery_id": ctx["id"], "seq": seq,
                     "method": method, "fingerprint": fingerprint,
                     "state": "PREPARED", "at": time.time()}
@@ -224,7 +231,18 @@ def call(method, payload, multipart, sender):
         _append(inflight)
         _latest[op] = inflight
     _inject("before_send")
-    result = sender()
+    try:
+        result = sender()
+    except Exception:
+        # A transport exception does not prove that Telegram rejected the
+        # request. Persist ambiguity and never retry this operation key.
+        with _lock:
+            final = dict(inflight, state="AMBIGUOUS", at=time.time(),
+                         reason="transport exception; Telegram outcome is unknown")
+            _append(final)
+            _latest[op] = final
+        return {"ok": False, "ambiguous": True,
+                "description": "Telegram transport failed with unknown outcome; parked"}
     _inject("after_sender_before_confirm")
     with _lock:
         if result.get("ok"):

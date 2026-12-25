@@ -29,7 +29,9 @@ class WorkerSourceInvariants(unittest.TestCase):
         self.assertNotIn("CLOUDFLARE_API_TOKEN", self.src)
 
     def test_shared_secret_and_caps_present(self):
-        for needle in ("SHARED_SECRET", "DAILY_CAP", "RATE_PER_MIN",
+        for needle in ("AI_SHARED_SECRET", "TG_SHARED_SECRET",
+                       "TELEGRAM_BOT_TOKEN", "DAILY_CAP",
+                       "AI_RATE_PER_MIN", "TG_RATE_PER_MIN",
                        "secretMatches", "429"):
             self.assertIn(needle, self.src)
 

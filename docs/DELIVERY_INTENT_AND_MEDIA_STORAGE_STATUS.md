@@ -1,0 +1,38 @@
+# Delivery Intent, Media Storage, and Journal Policy — Evidence Status
+
+**This is an implementation status record, not a release approval.** It describes source and tests on the PR branch. No live Telegram acceptance test or production deployment was performed.
+
+## Durable operation identity audit
+| Path | Identity / scope in source | Evidence and limitation |
+|---|---|---|
+| Reply | `reply:<queue-file-stem>` | Reply text chunks use named logical slots; actions and attachments use indexed slots. Regression tests cover chunk resumption and changed fingerprints. |
+| Outbound | `outbound:<queue-file-stem>` | Outbound delivery has a stable queue-file scope; attachment/action calls are indexed. Multipart fingerprint includes the file-byte digest. |
+| Multipart | Parent reply/outbound scope plus attachment/action slot | Crash test covers possible acceptance before CONFIRMED; no Telegram live E2E. |
+| Draft | `draft:<queue-file-stem>` | Fixed in this PR: removed random per-invocation suffix and retain the draft file until journal result. PREPARED can resume; IN_FLIGHT is recovered as AMBIGUOUS and parked. |
+| Inline update | `update:<update_id>` | Immediate inline responses inherit update identity; fallback/edit paths use their own stable queue-file scopes and named slots. Updates lacking a valid numeric `update_id` still use a random fallback identity and cannot be deduplicated across restart. |
+
+Calls made outside a delivery/update scope are not journaled. This includes best-effort typing indicators (`sendChatAction`) and unrelated administrative/control calls. They are intentionally non-delivery/control operations; they are not user-message sends and should not be retried as message delivery. Any newly added externally visible send path must either enter a stable scope or have an explicit idempotency/reconciliation argument and regression test.
+
+## Crash-state contract
+- `PREPARED` is fsynced before `IN_FLIGHT`; after restart it may be resumed because the sender was not entered.
+- `IN_FLIGHT` found on restart is durably changed to `AMBIGUOUS`; it is not automatically sent again.
+- `CONFIRMED` suppresses a duplicate send for the same stable operation key.
+- `AMBIGUOUS` is parked and requires manual reconciliation. This can produce a missing message if the crash happened after IN_FLIGHT but before the socket write; that is the deliberate safety tradeoff.
+- This is neither Exactly Once nor At Least Once delivery.
+
+Tests on the PR branch include crash after PREPARED, crash after possible acceptance before CONFIRMED, restart recovery of IN_FLIGHT, confirmed suppression, retryable known pre-send failure, changed fingerprint fail-closed, chunk-slot stability, immediate inline update identity, draft stable identity/restart, and compaction interruption/retention of terminal states. These remain subject to the full CI result on the final commit.
+
+## Journal compaction and retention policy
+- Implemented: `delivery_intent.compact()` writes one latest event per operation to a same-directory temporary file, fsyncs it, atomically replaces the journal, and fsyncs the directory on POSIX. A failed replace leaves the original journal intact. Regression tests verify the compaction result and interrupted-replace behavior.
+- Retention: operation tombstones are retained indefinitely. There is no automatic age-based deletion. This is intentional because deleting a CONFIRMED or AMBIGUOUS key without proving its source queue item can never reappear can re-enable duplicate sends. Compaction reduces transition history but does not reduce the count of distinct operations.
+- Encryption: journal records are currently plaintext JSONL metadata. They contain operation IDs, method names, state, timestamps, fingerprints, and limited API result metadata; they do not contain message bodies, tokens, or media bytes. Journal metadata encryption is **not implemented**. Filesystem ACLs/permissions remain part of the at-rest boundary. A future encrypted-journal migration must use a versioned authenticated envelope, AAD bound to the journal domain, strict wrong-key/tamper failure, atomic migration, and key-rotation/restore tests before being enabled.
+
+## Raw media and Outbox attachment bytes
+- Raw downloaded media under `queue/media` is **not encrypted at rest** in this commit.
+- User-supplied Outbox attachment files are **not encrypted at rest** in this commit.
+- Existing queue JSON and History encryption does not cover these binary payloads. Do not interpret `storage_encryption_enabled` as protecting raw media or Outbox files.
+- Encrypting these files in place without updating the Muse-side reader would break the current file-path contract. The safe migration requires an explicit encrypted-media envelope and versioned descriptor, a reader that decrypts to a private temporary stream/file without exposing plaintext paths to logs, cleanup after use, and compatibility tests for legacy plaintext records. The Muse consumer's exact file-read contract must be confirmed before rollout.
+- Wrong-key, tamper, legacy migration, interrupted write, and key rotation tests for raw media/Outbox are still release blockers. No claim of media encryption is made.
+
+## Current decision
+Journal operation-key stability and compaction are improved and regression tests were added. Journal metadata encryption, finite retention, raw-media encryption, Outbox attachment encryption, key rotation, and real Telegram acceptance-boundary testing remain unverified or unimplemented. Keep PR #1 Draft.

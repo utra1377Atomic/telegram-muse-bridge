@@ -18,7 +18,7 @@ import hashlib, html, json, os, queue as _queue_mod, random, re, stat, sys, thre
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.2.0rc1"
 MIN_PYTHON = (3, 11)
 if sys.version_info < MIN_PYTHON:
     raise SystemExit(
@@ -126,14 +126,47 @@ def validate_config(cfg):
         raise SystemExit("FATAL: invalid bridge config:\n- " + "\n- ".join(errs))
     return cfg
 def _load_fast_path_env():
-    """Load FAST_PATH_* from .fast-path.env next to config when the
-    process environment lacks them (hook-spawned daemon has no shell
-    env). Only FAST_PATH_* keys; existing env wins; never logged."""
+    """Load FAST_PATH_* from a private, regular, owner-controlled file.
+
+    Windows deployments must inject secrets through a protected process
+    environment; this file is accepted only on POSIX where ownership and
+    mode can be checked. The file is opened with O_NOFOLLOW and validated
+    on the opened descriptor before any value is read. Unsafe files are
+    ignored (the Muse queue path remains available).
+    """
     env_path = BRIDGE / ".fast-path.env"
-    try:
-        lines = env_path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    if os.name == "nt":
+        if env_path.exists():
+            sys.stderr.write(
+                "WARNING: ignoring .fast-path.env on Windows; inject "
+                "FAST_PATH_* through the protected daemon environment.\n")
         return
+    fd = None
+    try:
+        fd = os.open(env_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(".fast-path.env is not a regular file")
+        if st.st_uid != os.geteuid():
+            raise PermissionError(".fast-path.env is not owned by daemon user")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise PermissionError(".fast-path.env must not grant group/other access")
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = None
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        sys.stderr.write(
+            "WARNING: ignoring unsafe .fast-path.env: "
+            f"{type(e).__name__}: {e}\n")
+        return
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     for line in lines:
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -2035,8 +2068,8 @@ def history_add(role, text, chat_id=None, thread=None):
     try:
         with _history_lock:
             _history_add_locked(role, text, chat_id, thread)
-    except Exception:
-        pass
+    except Exception as e:
+        _history_note_failure(e)
 
 
 def _history_add_locked(role, text, chat_id=None, thread=None):
@@ -2064,7 +2097,7 @@ def _history_add_locked(role, text, chat_id=None, thread=None):
             if len(lines) > _HISTORY_MAX_LINES:
                 _rewrite_history(lines[-(_HISTORY_MAX_LINES // 2):])
     except Exception:
-        pass
+        raise
 
 
 def cleanup_history():
@@ -2662,44 +2695,74 @@ def cleanup_failed(ttl_days=7):
 _CANCELLED_MARKER = BRIDGE / "cancelled.json.corrupt_marker"
 _CANCELLED_KEEP = 500
 _CANCELLED_MIN_AGE = 86400  # a tombstone younger than 24h is never evicted
+_CANCELLED_STATE_FATAL = False
 
 
 def _load_cancelled():
-    """Load tombstones. A corrupt file is quarantined AND a marker is
-    left behind: while the marker exists is_cancelled() fails CLOSED
-    (everything counts as cancelled) instead of silently forgetting
-    every cancellation. The operator inspects the quarantined file,
-    restores what they can into cancelled.json, then deletes
-    cancelled.json.corrupt_marker to resume delivery."""
+    """Load tombstones and fail closed even if marker creation fails.
+
+    The durable marker is created BEFORE the corrupt state is quarantined.
+    If the filesystem refuses marker creation, the original corrupt file
+    is left in place and an in-process fatal flag suppresses every request;
+    the daemon never converts an unknown cancellation state into an empty
+    one. The hook independently refuses claims while cancelled.json is
+    corrupt or the marker exists.
+    """
+    global _CANCELLED_STATE_FATAL
     with lock:
+        if _CANCELLED_STATE_FATAL or _CANCELLED_MARKER.exists():
+            return {}
         status, value = load_json_status(CANCELLED_PATH, {})
         if status == "ok" and isinstance(value, dict):
             return value
         if status == "missing":
             return {}
-        _quarantine_file(CANCELLED_PATH, "cancelled state")
+        # Establish the fail-closed guard first. O_EXCL avoids truncating
+        # an existing operator marker and a failed write never deletes the
+        # original corrupt state.
         try:
             fd = os.open(_CANCELLED_MARKER,
-                         os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write("cancelled.json was corrupt and quarantined; "
-                        "delivery is fail-closed until the operator "
-                        "inspects it and deletes this marker.\n")
-        except Exception:
+                f.write("cancelled.json was corrupt; delivery and claims "
+                        "are fail-closed until the operator inspects "
+                        "the quarantined state and removes this marker.\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except FileExistsError:
             pass
+        except Exception as e:
+            _CANCELLED_STATE_FATAL = True
+            log("CRITICAL: cancelled state is corrupt and the durable "
+                "fail-closed marker could not be created; all delivery "
+                "is suppressed in this process. Restore filesystem "
+                "permissions and restart after inspecting the state. "
+                f"({type(e).__name__})")
+            return {}
+        if not _CANCELLED_MARKER.is_file():
+            _CANCELLED_STATE_FATAL = True
+            log("CRITICAL: cancelled state is corrupt and its fail-closed "
+                "marker is unavailable; all delivery is suppressed")
+            return {}
+        try:
+            _quarantine_file(CANCELLED_PATH, "cancelled state")
+        except Exception as e:
+            # Marker already exists, so claims and delivery remain blocked.
+            log("WARNING: cancelled state quarantine failed; durable "
+                "marker remains active (" + type(e).__name__ + ")")
         log("WARNING: cancelled state corrupt; FAIL-CLOSED (all "
-            "delivery suppressed) until cancelled.json.corrupt_marker "
-            "is removed by the operator")
+            "delivery and claims suppressed) until cancelled.json.corrupt_marker "
+            "is removed by the operator after inspection")
         return {}
 
 
 def is_cancelled(rid):
     with lock:
-        cancelled = _load_cancelled()  # quarantines + marks corruption
-        if _CANCELLED_MARKER.exists():
-            return True  # fail closed until the operator clears it
-        return rid in cancelled
-
+        if _CANCELLED_STATE_FATAL or _CANCELLED_MARKER.exists():
+            return True
+        cancelled = _load_cancelled()
+        return (_CANCELLED_STATE_FATAL or _CANCELLED_MARKER.exists()
+                or rid in cancelled)
 
 def add_cancelled(rids):
     rids = [r for r in rids if r]
@@ -2707,6 +2770,8 @@ def add_cancelled(rids):
         return
     with lock:
         m = _load_cancelled()
+        if _CANCELLED_STATE_FATAL or _CANCELLED_MARKER.exists():
+            return
         now = int(time.time())
         for r in rids:
             m[r] = now
@@ -3360,6 +3425,12 @@ def status_text():
             lines.append(f"last poll error: {scrub(str(err['description']))[:120]}")
         if snap.get("fatal_error"):
             lines.append(f"fatal error: {scrub(str(snap['fatal_error']))[:160]}")
+        history_failures = snap.get("history_write_failures", 0)
+        if isinstance(history_failures, int) and history_failures > 0:
+            last_history = snap.get("last_history_error") or {}
+            desc = scrub(str(last_history.get("description") or "unknown"))[:120]
+            lines.append(
+                f"history write failures: {history_failures} (last: {desc})")
         lines += [
             f"queued requests: {counts.get('pending', count('requests'))}",
             f"active claims/workers: {counts.get('processing', count('claims', '*.claim'))}/{CFG.get('max_workers', 2)}",
@@ -4902,7 +4973,27 @@ _STATUS = {
     "offset": None,
     "fatal_error": None,
     "last_event": None,            # notify-only update kinds
+    "history_write_failures": 0,
+    "last_history_error": None,
 }
+
+
+def _history_note_failure(exc):
+    """Expose history persistence failures without logging conversation data."""
+    detail = scrub(f"{type(exc).__name__}: {exc}")[:160]
+    try:
+        with _STATUS_LOCK:
+            _STATUS["history_write_failures"] = (
+                int(_STATUS.get("history_write_failures", 0)) + 1)
+            _STATUS["last_history_error"] = {
+                "at": time.time(), "description": detail}
+        log("history write failed; conversation processing continues: "
+            + detail)
+        _write_status()
+    except Exception:
+        # Observability must not turn a non-fatal history failure into
+        # a failure of Telegram message handling.
+        pass
 
 
 def _beat(thread_name):
@@ -5000,6 +5091,8 @@ def _status_snapshot(now=None):
             "offset": _STATUS["offset"],
             "fatal_error": _STATUS["fatal_error"],
             "last_event": _STATUS["last_event"],
+            "history_write_failures": _STATUS["history_write_failures"],
+            "last_history_error": _STATUS["last_history_error"],
         }
     stale = _stale_threads(snap["heartbeats"], now)
     snap["stale_threads"] = stale

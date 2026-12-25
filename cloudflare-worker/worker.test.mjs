@@ -108,6 +108,45 @@ test("secretMatches", async () => {
   assert.ok(!(await secretMatches("", "abc")));
 });
 
+test("body size is enforced in UTF-8 bytes before message parsing", async () => {
+  const env = mockEnv();
+  // 90k CJK characters use fewer than 256k JS code units but more than
+  // 256 KiB when encoded as UTF-8.
+  const body = { messages: [{ role: "user", content: "漢".repeat(90000) }] };
+  const response = await handleRequest(req(body), env);
+  assert.equal(response.status, 413);
+  assert.equal(env.AI.calls, 0);
+});
+
+test("KV failures fail closed with retryable 503 and do not call the model", async () => {
+  const env = mockEnv({
+    LIMITS: {
+      async get() { throw new Error("KV unavailable"); },
+      async put() { throw new Error("KV unavailable"); },
+    },
+  });
+  const response = await handleRequest(req(good), env);
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get("Retry-After"), "60");
+  assert.equal(env.AI.calls, 0);
+});
+
+test("per-minute cap is checked before daily usage is consumed", async () => {
+  const store = new Map();
+  const env = mockEnv({
+    RATE_PER_MIN: "1",
+    DAILY_CAP: "100",
+    LIMITS: {
+      async get(k) { return store.get(k) ?? null; },
+      async put(k, v) { store.set(k, v); },
+    },
+  });
+  const now = new Date("2026-12-25T12:00:00Z");
+  assert.equal((await handleRequest(req(good), env, now)).status, 200);
+  assert.equal((await handleRequest(req(good), env, now)).status, 429);
+  assert.equal(store.get("day:2026-12-25"), "1");
+});
+
 test("thinking on by default, off only when explicitly false", async () => {
   const seen = [];
   const env = mockEnv({ AI: { calls: 0, async run(model, input) {

@@ -121,8 +121,42 @@ export async function handleRequest(request, env, now = new Date()) {
   if (!(await secretMatches(presented, env.SHARED_SECRET))) {
     return errorJson(401, "unauthorized", "authentication_error");
   }
-  const raw = await request.text();
-  if (raw.length > MAX_BODY_BYTES) return errorJson(413, "body too large");
+  const declaredLength = Number(request.headers.get("Content-Length") || 0);
+  if (declaredLength > MAX_BODY_BYTES) {
+    return errorJson(413, "body too large");
+  }
+  // Enforce the limit in bytes, not JS UTF-16 code units. A streaming
+  // reader also stops oversized bodies before buffering the whole payload.
+  let raw;
+  try {
+    const reader = request.body && request.body.getReader
+      ? request.body.getReader() : null;
+    if (!reader) {
+      raw = "";
+    } else {
+      const chunks = [];
+      let totalBytes = 0;
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        totalBytes += part.value.byteLength;
+        if (totalBytes > MAX_BODY_BYTES) {
+          await reader.cancel();
+          return errorJson(413, "body too large");
+        }
+        chunks.push(part.value);
+      }
+      const bytes = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    }
+  } catch {
+    return errorJson(400, "invalid request body");
+  }
   let body;
   try {
     body = JSON.parse(raw);
@@ -137,12 +171,24 @@ export async function handleRequest(request, env, now = new Date()) {
   const ratePerMin = clampInt(env.RATE_PER_MIN, 20, 1, 10000);
   const day = now.toISOString().slice(0, 10);
   const minute = now.toISOString().slice(0, 16);
-  const [minOk, dayOk] = await Promise.all([
-    bumpCounter(env.LIMITS, `min:${minute}`, ratePerMin, 180),
-    bumpCounter(env.LIMITS, `day:${day}`, dailyCap, 172800),
-  ]);
-  if (!minOk) {
-    return errorJson(429, "rate limit exceeded", "rate_limit_error", {
+  let minOk;
+  let dayOk;
+  try {
+    minOk = await bumpCounter(env.LIMITS, \`min:\${minute}\`,
+                              ratePerMin, 180);
+    if (!minOk) {
+      return errorJson(429, "rate limit exceeded", "rate_limit_error", {
+        "Retry-After": "60",
+      });
+    }
+    dayOk = await bumpCounter(env.LIMITS, \`day:\${day}\`,
+                              dailyCap, 172800);
+  } catch {
+    // KV can throttle writes (including same-key writes during bursts)
+    // or be temporarily unavailable. Fail closed and let the bridge's
+    // normal provider-error path fall back to Muse; never call the model
+    // when the quota guard could not be consulted/updated.
+    return errorJson(503, "quota service unavailable", "server_error", {
       "Retry-After": "60",
     });
   }

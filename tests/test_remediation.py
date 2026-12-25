@@ -321,5 +321,131 @@ class HookErrorAndDeliveryTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class ReleaseHardeningTests(unittest.TestCase):
+    """Regression tests for release-candidate hardening findings."""
+
+    def test_corrupt_cancel_state_is_fail_closed_when_marker_creation_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = load_daemon(tmp)
+            corrupt = d.CANCELLED_PATH
+            corrupt.write_text("{broken", encoding="utf-8")
+            original = d.os.open
+
+            def deny_marker(path, flags, *args, **kwargs):
+                if Path(path) == d._CANCELLED_MARKER:
+                    raise PermissionError("marker write denied")
+                return original(path, flags, *args, **kwargs)
+
+            with mock.patch.object(d.os, "open", side_effect=deny_marker):
+                self.assertTrue(d.is_cancelled("any-request"))
+                d.add_cancelled(["another-request"])
+            self.assertTrue(corrupt.exists())
+            self.assertEqual(corrupt.read_text(encoding="utf-8"), "{broken")
+            self.assertFalse(d._CANCELLED_MARKER.exists())
+            self.assertTrue(d.is_cancelled("still-fail-closed"))
+
+    def test_corrupt_cancel_state_persists_marker_before_quarantine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = load_daemon(tmp)
+            d.CANCELLED_PATH.write_text("{broken", encoding="utf-8")
+            self.assertTrue(d.is_cancelled("any-request"))
+            self.assertTrue(d._CANCELLED_MARKER.is_file())
+            self.assertFalse(d.CANCELLED_PATH.exists())
+            self.assertTrue(list(Path(tmp).glob("cancelled.json.corrupt-*")))
+            d.add_cancelled(["new-id"])
+            self.assertTrue(d._CANCELLED_MARKER.is_file())
+
+    def test_history_write_failure_is_observable_and_does_not_log_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = load_daemon(tmp)
+            logs = []
+            d.log = lambda message: logs.append(str(message))
+            before = d._STATUS["history_write_failures"]
+            with mock.patch.object(
+                    d, "_history_add_locked",
+                    side_effect=OSError("disk full")):
+                d.history_add("user", "PRIVATE-CONVERSATION-CONTENT", 111)
+            self.assertEqual(
+                d._STATUS["history_write_failures"], before + 1)
+            self.assertTrue(any("history write failed" in x for x in logs))
+            self.assertFalse(any("PRIVATE-CONVERSATION-CONTENT" in x
+                                 for x in logs))
+            snap = d._status_snapshot()
+            self.assertEqual(snap["history_write_failures"], before + 1)
+            self.assertEqual(
+                snap["last_history_error"]["description"], "OSError: disk full")
+            self.assertIn("history write failures:", d.status_text())
+
+    def test_windows_path_containment_is_case_insensitive_and_component_safe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = load_daemon(tmp)
+            root = r"C:\Bridge\Outbox"
+            self.assertTrue(d._windows_path_is_within_root(
+                r"c:\bridge\outbox\photo.jpg", root))
+            self.assertFalse(d._windows_path_is_within_root(
+                r"C:\Bridge\Outbox-evil\secret.txt", root))
+            self.assertFalse(d._windows_path_is_within_root(
+                r"C:\Bridge\config.json", root))
+
+    def test_windows_handle_validation_uses_open_handle_final_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = load_daemon(tmp)
+            out = Path(tmp) / "outbox"
+            out.mkdir(exist_ok=True)
+            file_path = out / "safe.txt"
+            file_path.write_text("safe", encoding="utf-8")
+            fd = os.open(file_path, os.O_RDONLY)
+            try:
+                st = os.fstat(fd)
+                with mock.patch.object(
+                        d, "ATTACHMENT_ROOT", Path(r"C:\bridge\outbox")), \
+                     mock.patch.object(
+                        d, "_windows_final_path_for_fd",
+                        return_value=r"C:\bridge\config.json"):
+                    with self.assertRaisesRegex(ValueError, "outside"):
+                        d._validate_windows_attachment_handle(fd, st)
+            finally:
+                os.close(fd)
+
+    @unittest.skipUnless(os.name == "nt", "Windows handle API only")
+    def test_windows_final_path_is_resolved_from_real_open_handle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = load_daemon(tmp)
+            out = Path(tmp) / "outbox"
+            out.mkdir(exist_ok=True)
+            file_path = out / "inside.txt"
+            file_path.write_text("data", encoding="utf-8")
+            d.ATTACHMENT_ROOT = out
+            fd = os.open(file_path, os.O_RDONLY)
+            try:
+                final = d._windows_final_path_for_fd(fd)
+                self.assertTrue(d._windows_path_is_within_root(
+                    final, d.ATTACHMENT_ROOT))
+            finally:
+                os.close(fd)
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode checks are not portable to Windows ACLs")
+    def test_fast_path_env_file_must_be_private_and_owned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = load_daemon(tmp)
+            env_file = Path(tmp) / ".fast-path.env"
+            env_file.write_text("FAST_PATH_API_KEY=TEST-ONLY-KEY\n",
+                                encoding="utf-8")
+            old = os.environ.pop("FAST_PATH_API_KEY", None)
+            try:
+                with mock.patch.object(d, "BRIDGE", Path(tmp)):
+                    os.chmod(env_file, 0o644)
+                    d._load_fast_path_env()
+                    self.assertNotIn("FAST_PATH_API_KEY", os.environ)
+                    os.chmod(env_file, 0o600)
+                    d._load_fast_path_env()
+                    self.assertEqual(os.environ.get("FAST_PATH_API_KEY"),
+                                     "TEST-ONLY-KEY")
+            finally:
+                os.environ.pop("FAST_PATH_API_KEY", None)
+                if old is not None:
+                    os.environ["FAST_PATH_API_KEY"] = old
+
+
 if __name__ == "__main__":
     unittest.main()

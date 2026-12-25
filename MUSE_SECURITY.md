@@ -69,8 +69,7 @@ PR.
 The PR branch contains a proposed hardened Worker/daemon protocol:
 - distinct AI and Telegram shared secrets;
 - Telegram secret in an Authorization header, not URL;
-- timestamp + HMAC + nonce checks (KV replay cache is best-effort, not
-  linearizable);
+- timestamp + HMAC + nonce checks backed by a SQLite Durable Object transaction;
 - explicit Bot API method allowlist;
 - Worker-side user/chat allowlists and filtered `getUpdates`;
 - `getFile` only for file IDs seen in authorized updates, and downloads

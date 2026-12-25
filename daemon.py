@@ -255,7 +255,8 @@ def scrub(text):
     t = str(text)
     if TOKEN:
         t = t.replace(TOKEN, "<redacted>").replace(f"bot{TOKEN}", "bot<redacted>")
-    for _secret_name in ("FAST_PATH_API_KEY", "TELEGRAM_PROXY_SECRET"):
+    for _secret_name in ("FAST_PATH_API_KEY", "TELEGRAM_PROXY_SECRET",
+                         "BRIDGE_STORAGE_KEY"):
         _secret = os.environ.get(_secret_name) or ""
         if _secret:
             t = t.replace(_secret, "<redacted>")

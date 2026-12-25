@@ -26,6 +26,16 @@ what was fixed and what is still NOT TESTED: [AUDIT_REPORT.md](AUDIT_REPORT.md),
 >    resent automatically and may remain undelivered. Every manual replay
 >    or resend below can duplicate a message; check the chat first.
 
+## Media cache full
+
+The default `max_media_cache_mb` is 512 MiB. Check `/status` for current
+media-cache usage. If the cache is full, the daemon leaves affected requests
+in `media_pending` and retries after a short delay; it does not consume the
+media-download failure budget. Allow normal `media_retention_days` cleanup
+to run, or inspect old request/media files before manual removal. Do not
+delete files referenced by live requests. Increase the cache limit only when
+the host has sufficient free disk space.
+
 ## Queue full / stale requests
 
 The default `max_pending_requests` is 1,000. When the request queue is

@@ -15,6 +15,14 @@ All notable changes to this project are documented here. The format follows
 > mocked suites and the CI evidence named in
 > [TEST_REPORT.md](TEST_REPORT.md) — not live verification.
 
+### Aggregate media cache quota
+
+- Added a default 512 MiB aggregate media-cache ceiling with concurrent
+  in-flight reservations, in addition to the per-file download limit.
+- Cache pressure leaves requests pending and retries later without
+  consuming the media-download failure-attempt budget.
+- `/status` reports cache usage and configured limit.
+
 ### Queue backpressure and request lifetime
 
 - Added a configurable queue ceiling (default 1,000 pending requests).

@@ -16,6 +16,8 @@ Fast Path is disabled unless explicitly enabled.
   liveness recovery.
 - Queue backpressure that leaves a full-queue Telegram update unacknowledged,
   plus 7-day default TTL for unclaimed requests with tombstoned archival.
+- Aggregate 512 MiB default media-cache quota with retryable disk-pressure
+  behavior and `/status` usage reporting.
 - Hardening for corrupt cancellation state, outbound attachment
   confinement, secret-file handling and Worker proxy request/quota checks.
 - History persistence failures are visible in operator status.

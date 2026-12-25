@@ -30,6 +30,7 @@
   "rich_rtl": false,
   "max_download_mb": 20,
   "max_upload_mb": 50,
+  "max_media_cache_mb": 512,
   "bot_commands": [
     {
       "command": "start",

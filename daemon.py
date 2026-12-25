@@ -2370,7 +2370,78 @@ def _release_media(rid):
         _media_inflight.discard(rid)
 
 
+_MEDIA_CACHE_LOCK = threading.Lock()
+_MEDIA_CACHE_RESERVED_BYTES = 0
+_MEDIA_CACHE_RETRY_SECONDS = 30
+
+
+def _media_cache_usage_bytes():
+    """Size regular files in queue/media without following symlinks."""
+    total = 0
+    with os.scandir(QUEUE / "media") as entries:
+        for entry in entries:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+    return total
+
+
+def _reserve_media_cache_bytes(amount):
+    """Reserve worst-case per-download bytes before streaming to disk.
+
+    Concurrent download workers account for in-flight reservations as well
+    as completed files. If the directory cannot be inspected, fail closed.
+    """
+    global _MEDIA_CACHE_RESERVED_BYTES
+    maximum = int(CFG.get("max_media_cache_mb", 512)) * 1024 * 1024
+    amount = max(0, int(amount))
+    with _MEDIA_CACHE_LOCK:
+        try:
+            used = _media_cache_usage_bytes()
+        except OSError:
+            return False
+        if used + _MEDIA_CACHE_RESERVED_BYTES + amount > maximum:
+            return False
+        _MEDIA_CACHE_RESERVED_BYTES += amount
+        return True
+
+
+def _release_media_cache_bytes(amount):
+    global _MEDIA_CACHE_RESERVED_BYTES
+    with _MEDIA_CACHE_LOCK:
+        _MEDIA_CACHE_RESERVED_BYTES = max(
+            0, _MEDIA_CACHE_RESERVED_BYTES - max(0, int(amount)))
+
+
+def _media_cache_full_result(msg):
+    kind = next((name for name in _MEDIA_KINDS if msg.get(name)), "media")
+    obj = msg.get(kind)
+    if kind == "photo" and isinstance(obj, list):
+        obj = obj[-1] if obj else {}
+    fid = obj.get("file_id") if isinstance(obj, dict) else None
+    return {
+        "kind": kind, "file_id": fid,
+        "error": "media cache quota is full; download deferred",
+        "media_cache_full": True,
+    }
+
+
 def download_media(msg, rid):
+    """Bound cache usage across concurrent downloads; cache pressure is
+    retryable and does not consume the media failure-attempt budget."""
+    reservation = int(CFG.get("max_download_mb", 20)) * 1024 * 1024
+    if not _reserve_media_cache_bytes(reservation):
+        return _media_cache_full_result(msg)
+    try:
+        return _download_media_unreserved(msg, rid)
+    finally:
+        _release_media_cache_bytes(reservation)
+
+
+def _download_media_unreserved(msg, rid):
     """Download first attachment to queue/media; return info or None.
     Bytes are capped while streaming (declared file_size is not trusted),
     partials are deleted, extension is allowlisted, errors are scrubbed
@@ -2701,12 +2772,21 @@ def _process_media_pending_claimed(rid, now=None):
         retryable = [it for it in items
                      if it.get("error") and not it.get("terminal")]
         errors = [it for it in items if it.get("error")]
+        cache_full = any(it.get("media_cache_full") for it in items)
         if grew:
             # New album members arrived during the download; stay
             # pending so the timer/sweeper processes the full album.
             latest["media_pending"] = True
             latest["media_next_try"] = now
             status = "pending"
+        elif cache_full:
+            # Cache pressure is environmental backpressure, not a failed
+            # Telegram download. Return this attempt to the budget and
+            # retry after retention/operator cleanup frees disk space.
+            latest["media_pending"] = True
+            latest["media_attempts"] = max(0, attempts - 1)
+            latest["media_next_try"] = now + _MEDIA_CACHE_RETRY_SECONDS
+            status = "cache_backpressure"
         elif retryable and attempts < _MEDIA_MAX_ATTEMPTS:
             latest["media_pending"] = True
             latest["media_next_try"] = now + _media_backoff(attempts)

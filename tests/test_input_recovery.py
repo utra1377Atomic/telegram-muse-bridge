@@ -498,6 +498,45 @@ class QueueCapacityAndTTLTests(RecoveryTestCase):
         self.assertEqual(sorted(results), ["accepted", "backpressure"])
         self.assertEqual(len(self.queue_files("requests")), 1)
 
+    def test_media_cache_quota_rejects_download_before_network_call(self):
+        self.d.CFG["max_media_cache_mb"] = 32
+        self.d.CFG["max_download_mb"] = 20
+        fill = self.d.QUEUE / "media" / "existing.bin"
+        with open(fill, "wb") as stream:
+            stream.truncate(13 * 1024 * 1024)
+        result = self.d.download_media({
+            "document": {"file_id": "test-file", "file_size": 1024}
+        }, "cache-full-test")
+        self.assertTrue(result["media_cache_full"])
+        self.assertIn("cache quota", result["error"])
+        self.assertNotIn("getFile", [call[0] for call in self.api_calls])
+        self.assertEqual(self.d._MEDIA_CACHE_RESERVED_BYTES, 0)
+
+    def test_media_cache_pressure_does_not_consume_download_attempts(self):
+        self.d.CFG["max_media_cache_mb"] = 32
+        self.d.CFG["max_download_mb"] = 20
+        fill = self.d.QUEUE / "media" / "existing.bin"
+        with open(fill, "wb") as stream:
+            stream.truncate(13 * 1024 * 1024)
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "media",
+            "media_pending": True,
+            "media_source": {"kind": "document", "file_id": "test-file",
+                             "file_size": 1024},
+            "media_attempts": 2, "media_next_try": 0,
+            "created_ts": now})
+        result = self.d._process_media_pending_claimed(rid, now=now)
+        self.assertEqual(result, "cache_backpressure")
+        req = self.read_request(rid)
+        self.assertTrue(req["media_pending"])
+        self.assertEqual(req["media_attempts"], 2)
+        self.assertGreaterEqual(
+            req["media_next_try"], now + self.d._MEDIA_CACHE_RETRY_SECONDS)
+        self.assertTrue(req["media"]["media_cache_full"])
+        self.assertNotIn("getFile", [call[0] for call in self.api_calls])
+
+
     def test_generic_update_uses_the_same_capacity_guard(self):
         self.d.handle_update(self.upd(1))
         with self.assertRaises(self.d._QueueCapacityError):

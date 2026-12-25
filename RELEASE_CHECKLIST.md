@@ -21,6 +21,8 @@ deployed Cloudflare Worker works end to end.
   must resume after capacity is freed.
 - [ ] Request TTL is verified with active/stale claims, existing replies,
   cancellation tombstones, archive retention and late-reply suppression.
+- [ ] Aggregate media-cache quota is verified under concurrent downloads,
+  including retry-without-consuming-attempts when the cache is full.
 - [ ] Live Telegram E2E with a dedicated Test Bot only: inbound text,
   Persian/English, long reply, media download, outbound attachment,
   `/cancel`, failed send, daemon restart and offset/recovery.

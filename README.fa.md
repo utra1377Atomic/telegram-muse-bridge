@@ -133,7 +133,8 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 | `thinking_indicator` | `"typing"` | `"typing"` (وضعیت نوشتن تلگرام و تمدید حین پردازش)، `"message"` (پیام قدیمی thinking)، یا `"off"` |
 | `thinking_text` | `"thinking..."` | فقط وقتی `thinking_indicator: "message"` باشد |
 | `rich_rtl` | `false` | مقدار `is_rtl` پیام و draft ریچ |
-| `max_download_mb` / `max_upload_mb` | `20` / `50` | سقف اندازه مدیا |
+| `max_download_mb` / `max_upload_mb` | `20` / `50` | سقف اندازه هر فایل مدیا |
+| `max_media_cache_mb` | `512` | سقف کلی cache مدیای دانلودشده؛ با پرشدن فضا دانلودها pending می‌مانند و بدون مصرف تلاش خطای دانلود، بعداً retry می‌شوند |
 | `game_url` | `""` | آدرس https پاسخ به callback بازی؛ خالی یعنی بازی با «پیکربندی نشده» جواب داده می‌شود |
 | `bot_commands` | start/help/status/cancel/rich | منوی دستورات (ثبت منو کل منو را بازنویسی می‌کند) |
 

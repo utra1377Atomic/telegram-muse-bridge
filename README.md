@@ -239,7 +239,8 @@ or empty allowlist, or out-of-range values.
 | `thinking_indicator` | `"typing"` | `"typing"` (Telegram chat action, renewed while work is pending), `"message"` (legacy thinking message), or `"off"` |
 | `thinking_text` | `"thinking..."` | Text used only when `thinking_indicator: "message"` |
 | `rich_rtl` | `false` | `is_rtl` for Rich messages/drafts |
-| `max_download_mb` / `max_upload_mb` | `20` / `50` | Media size caps |
+| `max_download_mb` / `max_upload_mb` | `20` / `50` | Per-file media size caps |
+| `max_media_cache_mb` | `512` | Aggregate downloaded-media cache ceiling. If full, downloads stay pending and retry without consuming media-failure attempts. |
 | `game_url` | `""` | https URL answering game callbacks (`answerCallbackQuery` url); empty = games answered "not configured" |
 | `bot_commands` | start/help/status/cancel/rich | Command menu (registration overwrites the whole menu) |
 

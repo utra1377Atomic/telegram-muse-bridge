@@ -78,6 +78,9 @@ Explicit limitations of the Muse deployment on branch
   Identifiable transient failures retry durably; ambiguous outcomes park
   in `queue/failed/` for operator review and may remain undelivered.
   Replies can be lost or duplicated.
+- **Media disk usage**: the downloaded-media cache is capped at 512 MiB
+  by default (configurable); downloads defer while it is full and rely on
+  media retention or operator cleanup.
 - **Sequential delivery** (inherited): a long upload delays later
   replies. The queue is now bounded (1,000 pending by default) and applies
   Telegram offset backpressure when full. Unclaimed requests expire after

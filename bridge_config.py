@@ -36,6 +36,7 @@ DEFAULTS = {
     "thinking_indicator": "typing",
     "attachment_root": "outbox",
     "max_download_mb": 20, "max_upload_mb": 50,
+    "max_media_cache_mb": 512,
     "max_workers": 2, "lease_seconds": 300, "hook_interval_seconds": 5,
     "history_max_total_chars": 20000, "history_retention_days": 30,
     "media_retention_days": 7, "failed_retention_days": 7,
@@ -115,6 +116,7 @@ def config_errors(cfg):
     for key, lo, hi in (("max_workers", 1, 32),
                         ("max_pending_requests", 1, 100000),
                         ("request_ttl_seconds", 0, 31536000),
+                        ("max_media_cache_mb", 64, 32768),
                         ("lease_seconds", 60, 86400),
                         ("hook_interval_seconds", 1, 3600),
                         ("history_max_total_chars", 0, 10_000_000),
@@ -132,6 +134,10 @@ def config_errors(cfg):
             errs.append(f"{key} must be an integer {lo}-{hi}")
     if cfg.get("edited_message_mode") not in ("ignore", "queue"):
         errs.append("edited_message_mode must be 'ignore' or 'queue'")
+    if (isinstance(cfg.get("max_media_cache_mb"), int)
+            and isinstance(cfg.get("max_download_mb"), int)
+            and cfg["max_media_cache_mb"] < cfg["max_download_mb"]):
+        errs.append("max_media_cache_mb must be >= max_download_mb")
     if cfg.get("thinking_indicator") not in ("typing", "message", "off"):
         errs.append("thinking_indicator must be 'typing', 'message' or 'off'")
     if cfg.get("inline_mode") not in ("echo", "queue", "disabled"):

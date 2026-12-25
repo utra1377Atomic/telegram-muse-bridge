@@ -248,10 +248,11 @@ test("TG: unauthorized file IDs and target chats are denied before upstream", as
 test("TG: multipart upload enforces the same chat allowlist", async () => {
   const env = tgEnv();
   const boundary = "test-boundary";
+  const crlf = String.fromCharCode(13, 10);
   const body = [
-    `--${boundary}\\r\\nContent-Disposition: form-data; name="chat_id"\\r\\n\\r\\n1\\r\\n`,
-    `--${boundary}\\r\\nContent-Disposition: form-data; name="document"; filename="a.txt"\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\nhello\\r\\n`,
-    `--${boundary}--\\r\\n`,
+    `--${boundary}${crlf}Content-Disposition: form-data; name="chat_id"${crlf}${crlf}1${crlf}`,
+    `--${boundary}${crlf}Content-Disposition: form-data; name="document"; filename="a.txt"${crlf}Content-Type: application/octet-stream${crlf}${crlf}hello${crlf}`,
+    `--${boundary}--${crlf}`,
   ].join("");
   const request = await tgReq("/tg/api/sendDocument", env, {
     contentType: `multipart/form-data; boundary=${boundary}`, body,

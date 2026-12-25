@@ -1072,7 +1072,8 @@ def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=Non
                                      {"markdown": chunk, "is_rtl": bool(CFG.get("rich_rtl"))})}
             if reply_to and idx == 0:
                 rich_payload["reply_parameters"] = {"message_id": reply_to}
-            r = api("sendRichMessage", rich_payload)
+            with _delivery_intent.operation(f"text:chunk:{idx}:rich"):
+                r = api("sendRichMessage", rich_payload)
             if r.get("ok"):
                 last = r
                 if isinstance(progress, dict):
@@ -1123,14 +1124,16 @@ def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=Non
                 if thread: p["message_thread_id"] = thread
                 if reply_to and idx == 0 and piece_idx == 0:
                     p["reply_parameters"] = {"message_id": reply_to}
-                last = api("sendMessage", p)
+                with _delivery_intent.operation(f"text:chunk:{idx}:fallback:{piece_idx}"):
+                    last = api("sendMessage", p)
                 if not last.get("ok"):
                     if reply_to and idx == 0 and piece_idx == 0 \
                             and _is_definite_format_error(last):
                         if _cancelled():
                             return _cancelled_result()
                         p.pop("reply_parameters", None)
-                        last = api("sendMessage", p)
+                        with _delivery_intent.operation(f"text:chunk:{idx}:fallback:{piece_idx}:without-reply"):
+                            last = api("sendMessage", p)
                     if not last.get("ok"):
                         return last
                 if isinstance(progress, dict):
@@ -1155,7 +1158,8 @@ def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=Non
             safe = _safe_inline_keyboard(buttons)
             if safe:
                 payload["reply_markup"] = {"inline_keyboard": safe}
-        last = api("sendMessage", payload)
+        with _delivery_intent.operation(f"text:chunk:{idx}:plain"):
+            last = api("sendMessage", payload)
         if not last.get("ok") and reply_to and idx == 0 \
                 and _is_definite_format_error(last):
             # Only a definite rejection (e.g. reply target deleted)
@@ -1164,7 +1168,8 @@ def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=Non
             if _cancelled():
                 return _cancelled_result()
             payload.pop("reply_parameters", None)
-            last = api("sendMessage", payload)
+            with _delivery_intent.operation(f"text:chunk:{idx}:plain:without-reply"):
+                last = api("sendMessage", payload)
         if not last.get("ok"):
             return last
         if isinstance(progress, dict):
@@ -5065,9 +5070,10 @@ def _deliver_actions_part(path, data, st, rid, chat_id, thread, req,
             continue
         if is_cancelled(rid):
             return _cancelled_result()
-        r = do_action(chat_id, thread, req, act,
-                      should_cancel=lambda: is_cancelled(rid),
-                      business_connection_id=business_connection_id)
+        with _delivery_intent.operation(f"action:{i}"):
+            r = do_action(chat_id, thread, req, act,
+                          should_cancel=lambda: is_cancelled(rid),
+                          business_connection_id=business_connection_id)
         if not r.get("ok"):
             return {"ok": False,
                     "description": f"action {act.get('type')}: "
@@ -5087,9 +5093,10 @@ def _deliver_attachments_part(path, data, st, rid, chat_id, thread, req,
             continue
         if is_cancelled(rid):
             return _cancelled_result()
-        if att.get("file_id"):
-            r = do_action(chat_id, thread, req,
-                          {"type": att.get("type", "document"),
+        with _delivery_intent.operation(f"attachment:{i}"):
+            if att.get("file_id"):
+                r = do_action(chat_id, thread, req,
+                              {"type": att.get("type", "document"),
                            "file_id": att["file_id"],
                            "caption": att.get("caption"),
                            "caption_parse_mode":
@@ -5099,12 +5106,12 @@ def _deliver_attachments_part(path, data, st, rid, chat_id, thread, req,
                           should_cancel=lambda: is_cancelled(rid),
                           business_connection_id=business_connection_id)
         else:
-            r = send_file(chat_id, att.get("type", "document"),
-                          att.get("file_path") or att.get("path", ""),
-                          att.get("caption"), thread,
-                          att.get("caption_parse_mode"),
-                          should_cancel=lambda: is_cancelled(rid),
-                          business_connection_id=business_connection_id)
+                r = send_file(chat_id, att.get("type", "document"),
+                              att.get("file_path") or att.get("path", ""),
+                              att.get("caption"), thread,
+                              att.get("caption_parse_mode"),
+                              should_cancel=lambda: is_cancelled(rid),
+                              business_connection_id=business_connection_id)
         if not r.get("ok"):
             return {"ok": False,
                     "description": f"attachment: {r.get('description')}",
@@ -5162,8 +5169,9 @@ def _deliver_inline_edit(path, reply, st, rid, req):
                                                 or act["rich_blocks"]):
                 log(f"inline edit text truncated to 4096 chars {rid}")
                 act["text"] = act["text"][:4095] + "…"
-            r = do_action(None, None, req, act,
-                          should_cancel=lambda: is_cancelled(rid))
+            with _delivery_intent.operation("inline-edit:text"):
+                r = do_action(None, None, req, act,
+                              should_cancel=lambda: is_cancelled(rid))
             if not r.get("ok"):
                 return _handle_part_failure(
                     path, reply, st, rid,
@@ -5260,7 +5268,8 @@ def deliver_reply(path):
         if is_cancelled(rid):
             _cleanup_cancelled(rid, path)
             return True
-        r = api("answerInlineQuery", {"inline_query_id": _inline_query_id_of(req),
+        with _delivery_intent.operation("inline:answer"):
+            r = api("answerInlineQuery", {"inline_query_id": _inline_query_id_of(req),
                 "cache_time": 0, "results": results[:50]}, timeout=15)
         if not r.get("ok"):
             return _retry_or_park(path, reply, st, rid,

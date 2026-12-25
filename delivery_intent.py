@@ -1,0 +1,159 @@
+"""Crash-safe journal for externally visible Telegram delivery calls.
+Only operation metadata is persisted; message bodies, tokens and media are not.
+An IN_FLIGHT call found after restart becomes AMBIGUOUS and is never replayed.
+"""
+import contextlib, hashlib, json, os, threading, time, uuid
+_local = threading.local()
+_lock = threading.RLock()
+_path = None
+_loaded = False
+_latest = {}
+_crash_hook = None
+
+
+def configure(path):
+    global _path, _loaded, _latest
+    with _lock:
+        _path, _loaded, _latest = os.fspath(path), False, {}
+
+
+def set_crash_hook(hook):
+    global _crash_hook
+    _crash_hook = hook
+
+
+def _inject(point):
+    if _crash_hook:
+        _crash_hook(point)
+
+
+def _append(event):
+    if not _path:
+        raise RuntimeError("delivery intent journal is not configured")
+    parent = os.path.dirname(_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    raw = (json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    fd = os.open(_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        view = memoryview(raw)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if os.name != "nt":
+        dfd = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
+
+def _load():
+    global _loaded, _latest
+    if _loaded:
+        return
+    _latest = {}
+    if _path and os.path.exists(_path):
+        with open(_path, "r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                    if isinstance(e, dict) and isinstance(e.get("op"), str):
+                        _latest[e["op"]] = e
+                except (ValueError, TypeError):
+                    if line.endswith("\n"):
+                        raise RuntimeError("delivery intent journal is corrupt")
+    _loaded = True
+    for op, e in list(_latest.items()):
+        if e.get("state") == "IN_FLIGHT":
+            n = dict(e, state="AMBIGUOUS", recovered_at=time.time(),
+                     reason="process restarted while Telegram call was in flight")
+            _append(n)
+            _latest[op] = n
+
+
+@contextlib.contextmanager
+def scope(delivery_id):
+    previous = getattr(_local, "scope", None)
+    _local.scope = {"id": str(delivery_id), "seq": 0}
+    try:
+        with _lock:
+            _load()
+        yield
+    finally:
+        _local.scope = previous
+
+
+def active():
+    return getattr(_local, "scope", None) is not None
+
+
+def call(method, payload, multipart, sender):
+    ctx = getattr(_local, "scope", None)
+    if ctx is None:
+        return sender()
+    with _lock:
+        _load()
+        ctx["seq"] += 1
+        seq = ctx["seq"]
+        material = json.dumps(payload or {}, sort_keys=True, separators=(",", ":"),
+                              ensure_ascii=False, default=str).encode()
+        if multipart:
+            material += b"\0multipart\0" + hashlib.sha256(multipart[0]).digest()
+        fingerprint = hashlib.sha256(method.encode() + b"\0" + material).hexdigest()
+        op = f"{ctx['id']}:{seq}"
+        old = _latest.get(op)
+        if old:
+            if old.get("fingerprint") != fingerprint:
+                return {"ok": False, "ambiguous": True,
+                        "description": "delivery intent fingerprint changed; parked"}
+            if old.get("state") == "CONFIRMED":
+                result = old.get("result") or {}
+                return dict(result) if isinstance(result, dict) else {"ok": True}
+            if old.get("state") == "AMBIGUOUS":
+                return {"ok": False, "ambiguous": True,
+                        "description": "prior Telegram call is ambiguous; parked without retry"}
+        prepared = {"v": 1, "op": op, "delivery_id": ctx["id"], "seq": seq,
+                    "method": method, "fingerprint": fingerprint,
+                    "state": "PREPARED", "at": time.time()}
+        if not old:
+            _append(prepared)
+            _latest[op] = prepared
+        _inject("after_prepared")
+        inflight = dict(prepared, state="IN_FLIGHT", at=time.time())
+        _append(inflight)
+        _latest[op] = inflight
+    _inject("before_send")
+    result = sender()
+    _inject("after_sender_before_confirm")
+    with _lock:
+        if result.get("ok"):
+            final = dict(inflight, state="CONFIRMED", at=time.time(),
+                         result={"ok": True})
+        elif result.get("ambiguous"):
+            final = dict(inflight, state="AMBIGUOUS", at=time.time(),
+                         reason="Telegram outcome may have been accepted")
+        elif result.get("transient") or result.get("error_code") == 429:
+            final = dict(prepared, state="PREPARED", at=time.time(),
+                         reason="known retryable non-delivery")
+        else:
+            final = dict(inflight, state="CONFIRMED", at=time.time(),
+                         result={k: result[k] for k in
+                                 ("ok", "description", "error_code", "parameters")
+                                 if k in result})
+        _append(final)
+        _latest[op] = final
+    return result
+
+
+def decorate(kind):
+    def apply(fn):
+        def wrapped(path, *args, **kwargs):
+            suffix = ":" + uuid.uuid4().hex if kind == "draft" else ""
+            with scope(f"{kind}:{getattr(path, 'stem', str(path))}{suffix}"):
+                return fn(path, *args, **kwargs)
+        wrapped.__name__, wrapped.__doc__ = fn.__name__, fn.__doc__
+        return wrapped
+    return apply

@@ -135,7 +135,17 @@ def atomic_replace_bytes(path, data, mode=0o600):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp, path)
+        # Match the daemon's Windows sharing-violation tolerance.
+        delays = (0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5)
+        for delay in delays:
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                import time
+                time.sleep(delay)
+        else:
+            os.replace(tmp, path)
         if os.name != "nt":
             try:
                 dfd = os.open(path.parent, os.O_RDONLY)

@@ -1921,88 +1921,170 @@ def set_thinking(rid, chat_id, msg_id, thread=None,
                      if business_connection_id else {})}
         atomic_write(THINKING, m)
 
-_typing_active = {}  # rid -> {chat_id, thread, bcid, since, last_sent}
-_typing_thread_started = False
-# Telegram keeps a chat action visible ~5s and offers no cancel, so
-# sending typing for a sub-second fast-path reply leaves "typing..."
-# on screen AFTER the answer. Delay the first action by a grace
-# period (fast replies never show it) and stop renewing the moment a
-# reply is queued for delivery.
+_typing_active = {}  # rid -> target + delivery/retry state
+_typing_thread = None
+# Telegram keeps a chat action visible for roughly five seconds and offers
+# no cancel. Delay the first action so sub-second Fast Path replies never
+# flash typing after the answer; renew before expiry while work is pending.
 _TYPING_GRACE_SECONDS = 1.2
 _TYPING_RENEW_SECONDS = 4.0
+_TYPING_RETRY_BASE_SECONDS = 2.0
+_TYPING_RETRY_MAX_SECONDS = 30.0
+
 
 def _send_typing(chat_id, thread=None, business_connection_id=None):
+    """Send one typing action and report Telegram's actual API result.
+
+    The old implementation ignored {ok:false} responses as well as network
+    exceptions, so the daemon silently treated rejected actions as success.
+    Typing is best-effort, but failure must be observable and retryable.
+    """
     payload = {"chat_id": chat_id, "action": "typing"}
-    if thread:
+    if thread is not None:
         payload["message_thread_id"] = thread
     if business_connection_id:
         payload["business_connection_id"] = business_connection_id
     try:
-        api("sendChatAction", payload, timeout=10)
-    except Exception:
-        pass  # indicator is best-effort; never block the reply path
+        result = api("sendChatAction", payload, timeout=10)
+    except Exception as e:
+        result = {"ok": False,
+                  "description": f"{type(e).__name__}: {scrub(str(e))[:120]}"}
+    if not isinstance(result, dict):
+        result = {"ok": False, "description": "invalid Telegram API response"}
+    if result.get("ok") is not True:
+        code = result.get("error_code")
+        detail = scrub(str(result.get("description") or
+                            "Telegram rejected sendChatAction"))[:160]
+        log(f"typing action failed (code={code}): {detail}")
+        return False, result
+    return True, result
+
 
 def _typing_due_targets(now=None):
-    """Chat targets due a typing action now. Side effect: entries
-    whose reply is already queued for delivery are dropped, so no
-    renewal can land after the answer. Caller must NOT hold
-    thinking_lock."""
+    """Return chat targets due for a typing action.
+
+    Failed API attempts use bounded backoff. An in-flight target is never
+    submitted twice, and queued replies are removed before another action
+    can be sent.
+    """
     now = time.monotonic() if now is None else now
     due = {}
     with thinking_lock:
-        for rid, v in list(_typing_active.items()):
+        for rid, state in list(_typing_active.items()):
             if (QUEUE / "replies" / f"{rid}.json").exists():
                 _typing_active.pop(rid, None)
                 continue
-            if now - v["since"] < _TYPING_GRACE_SECONDS:
+            if state.get("in_flight"):
                 continue
-            if v["last_sent"] is not None and \
-                    now - v["last_sent"] < _TYPING_RENEW_SECONDS:
+            if now - state["since"] < _TYPING_GRACE_SECONDS:
                 continue
-            key = (v["chat_id"], v["thread"], v["bcid"])
+            if now < state.get("next_try", 0):
+                continue
+            last_sent = state.get("last_sent")
+            if last_sent is not None and \
+                    now - last_sent < _TYPING_RENEW_SECONDS:
+                continue
+            key = (state["chat_id"], state.get("thread"),
+                   state.get("bcid"))
             due.setdefault(key, []).append(rid)
     return due
+
+
+def _typing_renew_once(now=None):
+    """Perform one renewal pass; split out for deterministic regression tests."""
+    now = time.monotonic() if now is None else now
+    attempted = 0
+    for (chat_id, thread, bcid), rids in _typing_due_targets(now).items():
+        with thinking_lock:
+            live = [rid for rid in rids
+                    if rid in _typing_active
+                    and not (QUEUE / "replies" / f"{rid}.json").exists()]
+            for rid in live:
+                _typing_active[rid]["in_flight"] = True
+        if not live:
+            continue
+
+        ok, result = _send_typing(chat_id, thread, bcid)
+        finished = time.monotonic()
+        params = result.get("parameters") if isinstance(result, dict) else None
+        retry_after = params.get("retry_after") if isinstance(params, dict) else None
+        if retry_after is None and isinstance(result, dict):
+            retry_after = result.get("retry_after")
+        if (isinstance(retry_after, (int, float))
+                and not isinstance(retry_after, bool) and retry_after > 0):
+            retry_delay = min(60.0, max(1.0, float(retry_after) + 1.0))
+        else:
+            retry_delay = None
+
+        with thinking_lock:
+            for rid in live:
+                state = _typing_active.get(rid)
+                if state is None:
+                    continue
+                state["in_flight"] = False
+                if ok:
+                    # Only a confirmed Telegram success advances last_sent.
+                    state["last_sent"] = finished
+                    state["failures"] = 0
+                    state["next_try"] = 0.0
+                else:
+                    failures = int(state.get("failures", 0)) + 1
+                    state["failures"] = failures
+                    delay = (retry_delay if retry_delay is not None else
+                             min(_TYPING_RETRY_MAX_SECONDS,
+                                 _TYPING_RETRY_BASE_SECONDS *
+                                 (2 ** min(failures - 1, 4))))
+                    state["next_try"] = finished + delay
+        attempted += 1
+    return attempted
+
 
 def _typing_renewal_loop():
     while True:
         time.sleep(0.25)
-        for (chat_id, thread, bcid), rids in _typing_due_targets().items():
-            # Re-check right before sending: delivery may have
-            # cleared/queued the reply since the snapshot, and a
-            # typing action sent now would outlive the answer.
-            now = time.monotonic()
-            with thinking_lock:
-                live = [r for r in rids if r in _typing_active and
-                        not (QUEUE / "replies" / f"{r}.json").exists()]
-                for r in live:
-                    _typing_active[r]["last_sent"] = now
-            if live:
-                _send_typing(chat_id, thread, bcid)
+        try:
+            _typing_renew_once()
+        except Exception as e:
+            # One malformed state entry or transient filesystem error must
+            # not permanently kill the only renewal thread.
+            log("typing renewal loop recovered from "
+                f"{type(e).__name__}: {scrub(str(e))[:120]}")
+
+
+def _ensure_typing_thread():
+    """Start/restart the renewal thread if it is absent or has died."""
+    global _typing_thread
+    with thinking_lock:
+        if _typing_thread is not None and _typing_thread.is_alive():
+            return True
+        thread = threading.Thread(target=_typing_renewal_loop, daemon=True,
+                                  name="typing-renewal")
+        _typing_thread = thread
+        try:
+            thread.start()
+            return True
+        except Exception as e:
+            _typing_thread = None
+            log("could not start typing renewal thread: "
+                f"{type(e).__name__}: {scrub(str(e))[:120]}")
+            return False
 
 def send_thinking(rid, chat_id, thread=None, business_connection_id=None):
-    # One shared Thinking... per chat+thread+business connection; the
-    # whole check-send-record sequence holds thinking_lock so
-    # concurrent requests cannot double-post. Only conversational
-    # kinds call this (message/album/business/edited/callback-with-
-    # chat); notifications never post a thinking indicator.
+    # One shared indicator per chat+thread+business connection.
+    # Notifications never post a thinking indicator.
     indicator = CFG.get("thinking_indicator", "typing")
     if indicator == "off":
         return
     if indicator == "typing":
-        global _typing_thread_started
         with thinking_lock:
             _typing_active[rid] = {
                 "chat_id": chat_id, "thread": thread,
                 "bcid": business_connection_id,
-                "since": time.monotonic(), "last_sent": None}
-            start = not _typing_thread_started
-            _typing_thread_started = True
-        if start:
-            threading.Thread(target=_typing_renewal_loop, daemon=True,
-                             name="typing-renewal").start()
-        # No immediate action: the renewal loop sends the first one
-        # only if the request is still pending after the grace
-        # period, so fast replies never flash typing after delivery.
+                "since": time.monotonic(), "last_sent": None,
+                "next_try": 0.0, "failures": 0, "in_flight": False}
+        # Always check liveness, not a one-way boolean: if the previous
+        # renewal thread died, the next request must be able to restart it.
+        _ensure_typing_thread()
         return
     with thinking_lock:
         for info in thinking_map().values():

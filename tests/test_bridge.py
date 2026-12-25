@@ -1796,5 +1796,112 @@ class Win32SignatureTests(unittest.TestCase):
         self.assertEqual(fake.CloseHandle.argtypes, [ctypes.c_void_p])
 
 
+class TypingIndicatorTests(BridgeTestCase):
+    def setUp(self):
+        super().setUp()
+        with self.d.thinking_lock:
+            self.d._typing_active.clear()
+        self.logs = []
+        self.d.log = lambda message: self.logs.append(str(message))
+
+    def _activate(self, rid="typing-test", chat_id=USER, thread=None):
+        now = time.monotonic()
+        with self.d.thinking_lock:
+            self.d._typing_active[rid] = {
+                "chat_id": chat_id, "thread": thread, "bcid": None,
+                "since": now - self.d._TYPING_GRACE_SECONDS - 1,
+                "last_sent": None, "next_try": 0.0,
+                "failures": 0, "in_flight": False}
+        return rid, now
+
+    def test_send_typing_reports_and_logs_telegram_rejection(self):
+        self.d.api.return_value = {
+            "ok": False, "error_code": 403,
+            "description": "Forbidden: bot was blocked by the user"}
+        ok, result = self.d._send_typing(USER, thread=12)
+        self.assertFalse(ok)
+        self.assertEqual(result["error_code"], 403)
+        self.assertEqual(self.d.api.call_args.args[0], "sendChatAction")
+        payload = self.d.api.call_args.args[1]
+        self.assertEqual(payload, {
+            "chat_id": USER, "action": "typing", "message_thread_id": 12})
+        self.assertTrue(any("typing action failed" in line for line in self.logs))
+
+    def test_typing_retries_after_failed_api_call_without_marking_it_sent(self):
+        rid, now = self._activate()
+        self.d.api.return_value = {
+            "ok": False, "error_code": 429,
+            "description": "Too Many Requests",
+            "parameters": {"retry_after": 6}}
+        self.assertEqual(self.d._typing_renew_once(now=now), 1)
+        state = self.d._typing_active[rid]
+        self.assertIsNone(state["last_sent"])
+        self.assertFalse(state["in_flight"])
+        self.assertGreaterEqual(state["next_try"], time.monotonic() + 5.5)
+        self.assertEqual(state["failures"], 1)
+        calls = self.d.api.call_count
+        self.assertEqual(
+            self.d._typing_renew_once(now=state["next_try"] - 0.1), 0)
+        self.assertEqual(self.d.api.call_count, calls)
+
+    def test_successful_typing_renews_only_after_the_previous_action_expires(self):
+        rid, now = self._activate()
+        self.d.api.return_value = {"ok": True, "result": True}
+        self.assertEqual(self.d._typing_renew_once(now=now), 1)
+        state = self.d._typing_active[rid]
+        self.assertIsNotNone(state["last_sent"])
+        self.assertEqual(state["failures"], 0)
+        self.assertEqual(state["next_try"], 0.0)
+        self.assertEqual(
+            self.d._typing_due_targets(
+                now=state["last_sent"] + self.d._TYPING_RENEW_SECONDS - 0.1), {})
+        self.assertIn(
+            (USER, None, None),
+            self.d._typing_due_targets(
+                now=state["last_sent"] + self.d._TYPING_RENEW_SECONDS + 0.1))
+
+    def test_typing_stops_when_a_reply_is_already_queued(self):
+        rid, now = self._activate()
+        self.write_queue("replies", {"text": "finished"}, rid)
+        self.assertEqual(self.d._typing_renew_once(now=now), 0)
+        self.assertNotIn(rid, self.d._typing_active)
+        self.d.api.assert_not_called()
+
+    def test_send_thinking_stores_target_and_ensures_live_renewal_thread(self):
+        with mock.patch.object(self.d, "_ensure_typing_thread") as ensure:
+            self.d.CFG["thinking_indicator"] = "typing"
+            self.d.send_thinking("request-1", USER, thread=7)
+        state = self.d._typing_active["request-1"]
+        self.assertEqual(state["chat_id"], USER)
+        self.assertEqual(state["thread"], 7)
+        self.assertFalse(state["in_flight"])
+        ensure.assert_called_once_with()
+
+    def test_thread_loop_survives_a_failed_renewal_pass(self):
+        sleep_calls = []
+        renew_calls = []
+        failures = [True]
+
+        def fake_sleep(_seconds):
+            sleep_calls.append(1)
+            if failures:
+                failures.pop()
+                raise RuntimeError("simulated transient failure")
+            raise SystemExit()
+
+        def fake_renew():
+            renew_calls.append(1)
+
+        with mock.patch.object(self.d.time, "sleep", side_effect=fake_sleep), \
+             mock.patch.object(self.d, "_typing_renew_once",
+                                side_effect=fake_renew):
+            with self.assertRaises(SystemExit):
+                self.d._typing_renewal_loop()
+        self.assertEqual(len(sleep_calls), 2)
+        self.assertEqual(len(renew_calls), 1)
+        self.assertTrue(any("typing renewal loop recovered" in x
+                            for x in self.logs))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

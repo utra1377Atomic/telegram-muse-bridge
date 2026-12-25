@@ -7,6 +7,7 @@ Side-effect free: importing this module touches no files.
 """
 import re
 from urllib.parse import urlparse
+from urllib.parse import urlparse
 
 # Zero-cost fast path (fast_path.py). The API key is NEVER a config
 # field: it comes only from the FAST_PATH_API_KEY environment
@@ -27,6 +28,7 @@ FAST_PATH_FORBIDDEN_KEYS = ("fast_path_api_key", "fast_path_key",
 DEFAULTS = {
     "allowed_user_ids": [], "allowed_chat_ids": [],
     "bot_token": "", "queue_dir": "./queue",
+    "telegram_api_base": "https://api.telegram.org",
     "max_pending_requests": 1000,
     "request_ttl_seconds": 604800,
     "history_limit": 4, "history_char_cap": 600,
@@ -89,11 +91,19 @@ def config_errors(cfg):
     """All schema/semantic errors for a merged config; [] == valid.
     Never includes the token value in any message."""
     errs = []
+    base = cfg.get("telegram_api_base")
+    proxy_mode = isinstance(base, str) and base.rstrip("/") != "https://api.telegram.org"
+    if not isinstance(base, str) or not base.strip() or len(base) > 2048:
+        errs.append("telegram_api_base must be a non-empty https URL")
+    else:
+        p = urlparse(base)
+        if p.scheme != "https" or not p.hostname or p.username or p.password or p.query or p.fragment or any(c.isspace() or ord(c) < 0x20 for c in base):
+            errs.append("telegram_api_base must be a plain https:// URL without credentials, query or fragment")
     tok = cfg.get("bot_token")
-    if not isinstance(tok, str) or not TOKEN_RE.fullmatch(tok or ""):
-        errs.append("bot_token missing/placeholder/malformed: set a real "
-                    "token via TELEGRAM_BOT_TOKEN env (preferred) or "
-                    "config bot_token, format '<digits>:<30+ chars>'")
+    if not proxy_mode and (not isinstance(tok, str) or not TOKEN_RE.fullmatch(tok or "")):
+        errs.append("bot_token missing/placeholder/malformed: set a real token via TELEGRAM_BOT_TOKEN env (preferred) or config bot_token, format '<digits>:<30+ chars>'")
+    if proxy_mode and isinstance(tok, str) and TOKEN_RE.fullmatch(tok or ""):
+        errs.append("bot_token must be empty in proxy mode; the real token belongs only in the proxy Worker secret")
     for key in ("allowed_user_ids", "allowed_chat_ids"):
         v = cfg.get(key)
         if not isinstance(v, list) or any(

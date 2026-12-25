@@ -551,7 +551,7 @@ def _queue_encryption_kind(path):
     area = rel.parts[0]
     if area not in {"replies", "outbound", "failed", "drafts"}:
         return None
-    return "queue-json:" + area
+    # One domain across daemon-owned queue folders: records are moved\n    # between replies/outbound/failed during normal lifecycle transitions.\n    return "queue-json"
 
 
 def _storage_key():

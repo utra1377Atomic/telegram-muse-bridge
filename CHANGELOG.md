@@ -14,8 +14,7 @@ branch wholesale and did not deploy to Cloudflare.
   daemon URL.
 - Restricted Telegram methods, HTTP verbs, user/chat destinations, inbound
   `getUpdates`, file IDs/paths and inline/callback/join capabilities.
-- Added per-minute/daily caps and fail-closed KV handling. KV counters and
-  nonce replay cache are best-effort, not linearizable.
+- Added per-minute/daily caps and fail-closed SQLite Durable Object state. Nonce replay, counters, update cursor and file/query capabilities are atomic within the single bot state object.
 - Added Worker abuse/regression tests, daemon signature tests, migration
   documentation and a full-history Gitleaks CI job.
 

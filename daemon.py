@@ -4040,12 +4040,13 @@ def _set_queue_backpressure(active, pending=None, maximum=None):
         _write_status()
 
 
-def _ensure_queue_capacity():
-    """Refuse a new request before writing when the pending queue is full.
+def _write_request_with_capacity(path, request):
+    """Atomically reserve queue capacity and publish a new request.
 
-    If the directory cannot be inspected, fail closed. poll_once handles the
-    capacity exception without advancing the Telegram offset or dead-lettering
-    the current update.
+    Counting and durable publication are inside the same process lock, so
+    simultaneous inbound paths (poller, album timer, generic updates) cannot
+    all observe the same final free slot and exceed max_pending_requests.
+    The update is not acknowledged by poll_once if this raises.
     """
     maximum = int(CFG.get("max_pending_requests", 1000))
     with _queue_capacity_lock:
@@ -4059,10 +4060,16 @@ def _ensure_queue_capacity():
         if pending >= maximum:
             _set_queue_backpressure(True, pending, maximum)
             raise _QueueCapacityError(pending, maximum)
+        try:
+            atomic_write(path, request)
+        except Exception:
+            # Capacity was checked but no slot was successfully consumed.
+            raise
         with _STATUS_LOCK:
             was_backpressured = bool(_STATUS.get("queue_backpressure"))
         if was_backpressured:
             _set_queue_backpressure(False)
+        return True
 
 
 def _refresh_queue_backpressure():
@@ -4091,7 +4098,6 @@ def _queue_request(msg, rid, media, extra_instruction=None,
     if _valid_update_id(update_id) and _request_seen(rid):
         log(f"duplicate update {update_id} skipped (request {rid} seen)")
         return False
-    _ensure_queue_capacity()
     chat = msg.get("chat") or {}
     sender = msg.get("from") or {}
     chat_id, user_id = chat.get("id"), sender.get("id")
@@ -4129,7 +4135,7 @@ def _queue_request(msg, rid, media, extra_instruction=None,
            **optional,
            **({"update_id": update_id} if _valid_update_id(update_id) else {}),
            **({"raw": msg} if CFG.get("store_raw_updates") else {}), **(extra_fields or {})}
-    atomic_write(QUEUE / "requests" / f"{rid}.json", req)
+    _write_request_with_capacity(QUEUE / "requests" / f"{rid}.json", req)
     history_add("user", text or f"[{(media or {}).get('kind', 'media')}]", chat_id, thread)
     send_thinking(rid, chat_id, thread,
                   business_connection_id=req.get("business_connection_id"))
@@ -5472,6 +5478,12 @@ def _expire_stale_requests(now=None, limit=100):
         return 0
     now = time.time() if now is None else now
     lease = int(CFG.get("lease_seconds", 300))
+    # Muse Secure VM injects the hook's lease (normally 900s) into the
+    # daemon environment. Never expire a request using a shorter config
+    # lease than the supervisor actually uses for its claim files.
+    env_lease = os.environ.get("LEASE", "")
+    if env_lease.isdigit():
+        lease = max(lease, min(86400, max(60, int(env_lease))))
     try:
         paths = list((QUEUE / "requests").glob("*.json"))
     except OSError as e:
@@ -5787,7 +5799,6 @@ def queue_generic(kind, user_id, chat_id, thread, text, raw, message_id=None,
     if _valid_update_id(update_id) and _request_seen(rid):
         log(f"duplicate update {update_id} skipped (request {rid} seen)")
         return False
-    _ensure_queue_capacity()
     req = {"protocol_version": PROTOCOL_VERSION,
            "id": rid, "kind": kind, "chat_id": chat_id,
            "user_id": user_id, "message_id": message_id,
@@ -5802,7 +5813,7 @@ def queue_generic(kind, user_id, chat_id, thread, text, raw, message_id=None,
            "created_at": now_iso(), "created_ts": time.time(),
            **({"update_id": update_id} if _valid_update_id(update_id) else {}),
            **(extra_fields or {})}
-    atomic_write(QUEUE / "requests" / f"{rid}.json", req)
+    _write_request_with_capacity(QUEUE / "requests" / f"{rid}.json", req)
     if kind == "inline_query":
         _inline_hint_add(rid)
     if thinking and chat_id is not None and chat_allowed(chat_id):

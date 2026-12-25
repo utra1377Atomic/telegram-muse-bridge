@@ -468,6 +468,35 @@ class QueueCapacityAndTTLTests(RecoveryTestCase):
         req = json.loads(read_text_retry(self.requests()[0]))
         self.assertEqual(req["update_id"], 2)
 
+    def test_capacity_check_and_file_publish_are_atomic_under_concurrency(self):
+        barrier = threading.Barrier(2)
+        results = []
+        result_lock = threading.Lock()
+
+        def contender(rid):
+            barrier.wait(timeout=3)
+            try:
+                self.d._write_request_with_capacity(
+                    self.d.QUEUE / "requests" / f"{rid}.json",
+                    {"id": rid, "chat_id": USER, "text": rid})
+                outcome = "accepted"
+            except self.d._QueueCapacityError:
+                outcome = "backpressure"
+            with result_lock:
+                results.append(outcome)
+
+        threads = [
+            threading.Thread(target=contender, args=("race-a",)),
+            threading.Thread(target=contender, args=("race-b",)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(sorted(results), ["accepted", "backpressure"])
+        self.assertEqual(len(self.queue_files("requests")), 1)
+
     def test_generic_update_uses_the_same_capacity_guard(self):
         self.d.handle_update(self.upd(1))
         with self.assertRaises(self.d._QueueCapacityError):
@@ -507,6 +536,24 @@ class QueueCapacityAndTTLTests(RecoveryTestCase):
         stale = now - self.d.CFG["lease_seconds"] - 10
         os.utime(claim, (stale, stale))
         self.assertEqual(self.d._expire_stale_requests(now=now), 1)
+        self.assertTrue(self.d.is_cancelled(rid))
+
+    def test_ttl_respects_muse_environment_lease_longer_than_config(self):
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "long Muse job",
+            "created_ts": now - 7200})
+        claim = self.d.QUEUE / "claims" / f"{rid}.claim"
+        claim.write_text("active", encoding="utf-8")
+        # Config says 300s, Muse hook lease is 900s. A 500s-old claim
+        # is still live according to the supervisor and must not expire.
+        claim_time = now - 500
+        os.utime(claim, (claim_time, claim_time))
+        with mock.patch.dict(os.environ, {"LEASE": "900"}):
+            self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+            claim_time = now - 901
+            os.utime(claim, (claim_time, claim_time))
+            self.assertEqual(self.d._expire_stale_requests(now=now), 1)
         self.assertTrue(self.d.is_cancelled(rid))
 
     def test_request_with_reply_is_never_expired(self):

@@ -121,14 +121,11 @@ def call(method, payload, multipart, sender):
         slots = ctx.get("slots") or []
         if slots:
             slot_key = "/".join(slots)
-            count_key = slot_key + ":" + fingerprint
-            occurrence = ctx["counts"].get(count_key, 0)
-            ctx["counts"][count_key] = occurrence + 1
-            suffix = f"{slot_key}:fp:{fingerprint}:{occurrence}"
+            occurrence = ctx["counts"].get(slot_key, 0)
+            ctx["counts"][slot_key] = occurrence + 1
+            suffix = f"{slot_key}:call:{occurrence}"
         else:
-            occurrence = ctx["counts"].get(fingerprint, 0)
-            ctx["counts"][fingerprint] = occurrence + 1
-            suffix = f"fp:{fingerprint}:{occurrence}"
+            suffix = f"seq:{seq}"
         op = f"{ctx['id']}:{suffix}"
         old = _latest.get(op)
         if old:

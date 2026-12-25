@@ -31,6 +31,9 @@ def _encode_event(event):
 
 
 def _decode_event(line):
+    # Windows text-mode append historically translated LF to CRLF. Accept
+    # those existing records while new appends explicitly use binary mode.
+    line = line.rstrip(b"\\r")
     if line.startswith(_JOURNAL_PREFIX):
         try:
             sealed = base64.b64decode(line[len(_JOURNAL_PREFIX):], validate=True)
@@ -62,7 +65,8 @@ def _append(event):
     parent = os.path.dirname(_path) or "."
     os.makedirs(parent, exist_ok=True)
     raw = _encode_event(event)
-    fd = os.open(_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = os.open(_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                 | getattr(os, "O_BINARY", 0), 0o600)
     try:
         view = memoryview(raw)
         while view:

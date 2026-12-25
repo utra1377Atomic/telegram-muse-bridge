@@ -499,6 +499,76 @@ function hex(bytes) {
   return [...bytes].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
+async function readTelegramRequestBody(request, contentType) {
+  if (contentType.startsWith("multipart/form-data;")) {
+    const lengthHeader = request.headers.get("Content-Length");
+    if (lengthHeader !== null) {
+      const length = Number(lengthHeader);
+      if (!Number.isSafeInteger(length) || length < 0) return { error: 400 };
+      if (length > TG_MAX_BODY_BYTES) return { error: 413 };
+    }
+    if (!request.body) return { body: new Uint8Array(), fields: {} };
+    const [inspect, forward] = request.body.tee();
+    const reader = inspect.getReader();
+    const prefixChunks = [];
+    let prefixLength = 0;
+    try {
+      while (prefixLength < 131072) {
+        const part = await reader.read();
+        if (part.done) break;
+        const take = Math.min(part.value.byteLength, 131072 - prefixLength);
+        prefixChunks.push(part.value.subarray(0, take));
+        prefixLength += take;
+      }
+    } finally {
+      try { await reader.cancel(); } catch {}
+    }
+    const prefix = new Uint8Array(prefixLength);
+    let at = 0;
+    for (const chunk of prefixChunks) {
+      prefix.set(chunk, at);
+      at += chunk.byteLength;
+    }
+    let total = 0;
+    let tooLarge = false;
+    const body = forward.pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        total += chunk.byteLength;
+        if (total > TG_MAX_BODY_BYTES) {
+          tooLarge = true;
+          controller.error(new Error("Telegram request body too large"));
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+    }));
+    return { body, fields: extractFormFields(prefix, contentType),
+             tooLarge: () => tooLarge };
+  }
+
+  const reader = request.body && request.body.getReader ? request.body.getReader() : null;
+  if (!reader) return { body: new Uint8Array(), fields: null };
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const part = await reader.read();
+    if (part.done) break;
+    total += part.value.byteLength;
+    if (total > MAX_BODY_BYTES) {
+      await reader.cancel();
+      return { error: 413 };
+    }
+    chunks.push(part.value);
+  }
+  const body = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return { body, fields: extractFormFields(body, contentType) };
+}
+
 async function makeCapability(kind, value, ttl = 86400) {
   if (typeof value !== "string" || !value || value.length > 1024) return null;
   return { kind, digest: hex(await sha256(value)), ttl };
@@ -632,28 +702,13 @@ export async function handleTgRequest(request, env, now = new Date(),
           ctype.startsWith("multipart/form-data;"))) {
       return json(415, { ok: false, description: "unsupported content type" });
     }
+    let tooLarge = () => false;
     try {
-      const reader = request.body && request.body.getReader ? request.body.getReader() : null;
-      if (reader) {
-        const chunks = [];
-        let total = 0;
-        while (true) {
-          const part = await reader.read();
-          if (part.done) break;
-          total += part.value.byteLength;
-          if (total > TG_MAX_BODY_BYTES) {
-            await reader.cancel();
-            return json(413, { ok: false, description: "body too large" });
-          }
-          chunks.push(part.value);
-        }
-        body = new Uint8Array(total);
-        let offsetBytes = 0;
-        for (const chunk of chunks) { body.set(chunk, offsetBytes); offsetBytes += chunk.byteLength; }
-      } else {
-        body = new Uint8Array();
-      }
-      fields = extractFormFields(body, ctype);
+      const read = await readTelegramRequestBody(request, ctype);
+      if (read.error) return json(read.error, { ok: false, description: read.error === 413 ? "body too large" : "invalid content length" });
+      body = read.body;
+      fields = read.fields;
+      tooLarge = read.tooLarge || tooLarge;
     } catch {
       return json(400, { ok: false, description: "invalid request body" });
     }
@@ -741,6 +796,7 @@ export async function handleTgRequest(request, env, now = new Date(),
       method: request.method, headers, body, redirect: "manual",
     });
   } catch {
+    if (tooLarge()) return json(413, { ok: false, description: "body too large" });
     return json(502, { ok: false, description: "upstream request failed" });
   }
 

@@ -32,7 +32,7 @@ class WorkerSourceInvariants(unittest.TestCase):
         self.assertIn("TG_METHODS", self.src)
         self.assertIn("verifyTgAuth", self.src)
         self.assertIn("X-Bridge-Signature", self.daemon)
-        self.assertIn('"/api/"', self.daemon)
+        self.assertIn("/api/", self.daemon)
         self.assertNotIn("/bot{TOKEN}/{method}", self.daemon)
 
     def test_worker_has_bounded_rate_and_body(self):

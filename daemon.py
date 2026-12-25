@@ -510,7 +510,7 @@ def _api_transport(method, payload=None, timeout=35, multipart=None):
 def api(method, payload=None, timeout=35, multipart=None):
     """Telegram API transport, journaled inside delivery scopes."""
     sender = lambda: _api_transport(method, payload, timeout, multipart)
-    if _delivery_intent.active():
+    if _delivery_intent.active() and not method.startswith("get"):
         return _delivery_intent.call(method, payload, multipart, sender)
     return sender()
 
@@ -6213,6 +6213,7 @@ def _notify_update(kind, obj):
     return True
 
 
+@_delivery_intent.decorate_update("update")
 def handle_update(upd):
     """Dispatch one update per UPDATE_POLICY. update_id (when
     present) must be a non-negative int; request-creating updates

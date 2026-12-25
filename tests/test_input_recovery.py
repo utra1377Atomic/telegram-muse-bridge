@@ -465,7 +465,8 @@ class QueueCapacityAndTTLTests(RecoveryTestCase):
         offset, failures, sleep_s = self.d.poll_once(offset, failures)
         self.assertEqual(offset, 3)
         self.assertEqual(len(self.requests()), 1)
-        req = json.loads(read_text_retry(self.requests()[0]))
+        req_path = self.queue_files("requests")[0]
+        req = json.loads(read_text_retry(req_path))
         self.assertEqual(req["update_id"], 2)
 
     def test_capacity_check_and_file_publish_are_atomic_under_concurrency(self):

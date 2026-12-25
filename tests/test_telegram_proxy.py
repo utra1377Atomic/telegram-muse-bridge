@@ -37,6 +37,26 @@ class WorkerSourceInvariants(unittest.TestCase):
         self.assertIn("secretMatches", self.src)
         self.assertIn("TG_RATE_PER_MIN", self.src)
 
+    def test_allowlist_matches_daemon_methods_exactly(self):
+        import re
+        with open(os.path.join(ROOT, "daemon.py"), encoding="utf-8") as fh:
+            daemon = fh.read()
+        used = set(re.findall(
+            r'"((?:get|send|edit|delete|pin|unpin|copy|forward|answer'
+            r'|set|approve|decline)[A-Za-z]+)"', daemon))
+        block = self.src.split("ALLOWED_TG_METHODS")[1].split("]);")[0]
+        allowed = set(re.findall(r'"([A-Za-z]+)"', block))
+        self.assertEqual(used, allowed)
+        for dangerous in ("setWebhook", "deleteWebhook", "banChatMember"):
+            self.assertNotIn(dangerous, allowed)
+
+    def test_secret_in_header_not_url(self):
+        self.assertIn("X-Bridge-Secret", self.src)
+        with open(os.path.join(ROOT, "daemon.py"), encoding="utf-8") as fh:
+            daemon = fh.read()
+        self.assertIn("botproxy", daemon)
+        self.assertIn("X-Bridge-Secret", daemon)
+
     def test_no_logging(self):
         self.assertNotIn("console.log", self.src)
         self.assertNotIn("console.error", self.src)

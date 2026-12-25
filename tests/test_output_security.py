@@ -531,6 +531,45 @@ class AttachmentSecurityTests(BridgeTestCase):
         self.assertIn(b"safe caption", captured["body"])
         self.assertEqual(source.read_bytes(), payload)
 
+    def test_legacy_outbound_attachment_migrates_before_multipart_and_preserves_source(self):
+        source = self.outbox / "legacy-muse-file.txt"
+        payload = b"legacy attachment plaintext"
+        source.write_bytes(payload)
+        queue_dir = self.d.QUEUE / "outbound"
+        queue_dir.mkdir(parents=True, exist_ok=True)
+        delivery_path = queue_dir / "legacy-outbound-test.json"
+        delivery_path.write_text("{}", encoding="utf-8")
+        rid = delivery_path.stem
+        data = {"chat_id": GROUP, "attachments": [
+            {"type": "document", "file_path": str(source)}]}
+        state = self.d._delivery_state(data, rid)
+        captured = {}
+        def fake_api(method, payload=None, timeout=35, multipart=None):
+            stream, content_type = multipart
+            captured["body"] = stream.read()
+            return {"ok": True, "result": {"message_id": 88}}
+        self.d.api = mock.MagicMock(side_effect=fake_api)
+        failure = self.d._deliver_attachments_part(
+            delivery_path, data, state, rid, GROUP, None, {},
+            self.d.outbound_attachments(data))
+        self.assertIsNone(failure)
+        descriptor = data["_outbox_descriptors"]["0"]
+        self.assertEqual(descriptor["version"], 1)
+        self.assertEqual(descriptor["ownership"], "daemon")
+        self.assertEqual(descriptor["source_ownership"], "user")
+        self.assertIn(payload, captured["body"])
+        self.assertTrue(source.exists())
+        self.assertEqual(source.read_bytes(), payload)
+        restored = self.d.outbound_attachments(data)[0]
+        self.assertEqual(restored["_outbox"], descriptor)
+        encrypted = self.d.QUEUE / descriptor["encrypted_path"]
+        self.assertTrue(encrypted.exists())
+        self.assertNotIn(payload, encrypted.read_bytes())
+        self.d._cleanup_outbox_owned(rid)
+        self.assertFalse(encrypted.exists())
+        self.assertTrue(source.exists())
+        self.assertEqual(source.read_bytes(), payload)
+
     def test_outbox_crash_before_descriptor_persist_is_idempotently_recoverable(self):
         source = self.outbox / "crash-recovery.bin"
         payload = os.urandom(8192)

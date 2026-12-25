@@ -84,7 +84,7 @@ jobs:
         continue-on-error: true
         run: |
           set +e
-          docker run --rm -v "$GITHUB_WORKSPACE:/repo" zricethezav/gitleaks:v8.24.2 git --log-opts="--all" --redact --report-format json --report-path /repo/gitleaks-report.json /repo
+          docker run --rm --user "$(id -u):$(id -g)" -v "$GITHUB_WORKSPACE:/repo" zricethezav/gitleaks:v8.24.2 git --log-opts="--all" --redact --report-format json --report-path /repo/gitleaks-report.json /repo
           rc=$?
           echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
           exit 0

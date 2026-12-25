@@ -143,8 +143,10 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 1. Create a bot with [@BotFather](https://t.me/BotFather) and note your
    numeric Telegram user id (a number, not your username).
 2. Copy `config.example.json` to `config.json`, set `allowed_user_ids` to
-   your id as a JSON number, and supply the token via the
-   `TELEGRAM_BOT_TOKEN` environment variable (preferred) or `bot_token`.
+   your id as a JSON number. Choose either direct Bot API mode (set
+   `TELEGRAM_BOT_TOKEN` in the daemon environment or `bot_token` in config)
+   or the single-Worker proxy mode described in
+   [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md).
 3. Register the 5-second wake hook and the 5-minute keepalive for your
    platform — Linux: `scripts/linux/install.sh` (systemd user units) or
    cron; Windows: `scripts/windows/install-task.ps1` (Task Scheduler).
@@ -165,11 +167,15 @@ through chat — UI registration is not documented) runs
 wake (`MAX_WORKERS=1`, `LEASE=900`); idle polls end `silent` and wake
 nobody, so no keepalive/cron layer is used. The worker follows the fixed
 prompt in `hooks/muse-worker-prompt.md`; install with
-`scripts/muse/install-muse.sh`. Hooks run without secrets, so the token
-lives in `config.json` (0600, folder 0700) — a same-user worker can read
-it, an explicitly accepted limitation bounded by using a dedicated bot,
-the attachment denylist, outgoing scrubbing and `actor_trust` marking.
-`inline_mode` defaults to `"disabled"`. Full procedure, evidence labels
+`scripts/muse/install-muse.sh`. The operator-reported live topology keeps
+the real bot token only in the Cloudflare Worker Secret; the VM holds
+`TELEGRAM_PROXY_SECRET` and the AI shared secret, not the bot token or a
+Cloudflare account token. A same-UID worker can still read and use those
+shared-secret capabilities. The supplied live Worker revision
+(`d2f19ea`) has broad Bot API proxy authority; the hardened Worker in this
+PR is not live until explicitly deployed and configured. See
+[MUSE_SECURITY.md](MUSE_SECURITY.md). `inline_mode` defaults to
+`"disabled"`. Full procedure, evidence labels
 and honest NOT TESTED list: [MUSE_SETUP.md](MUSE_SETUP.md),
 [MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md),
 [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md),
@@ -214,7 +220,8 @@ or empty allowlist, or out-of-range values.
 |---|---|---|
 | `allowed_user_ids` | — (required) | Numeric Telegram user ids allowed to use the bot |
 | `allowed_chat_ids` | `[]` | Extra allowed group/forum chats; empty = private only |
-| `bot_token` | `""` | Prefer `TELEGRAM_BOT_TOKEN` env; placeholder is rejected |
+| `bot_token` | `""` | Direct mode only; proxy mode requires empty token and `TELEGRAM_PROXY_SECRET` env |
+| `telegram_api_base` | `https://api.telegram.org` | Set to `https://<worker>/tg` for the single-Worker Telegram proxy |
 | `queue_dir` | `./queue` | Queue folder (requests/replies/claims/drafts/outbound/failed/media) |
 | `attachment_root` | `outbox` | Only root outbound attachments may come from |
 | `history_limit` / `history_char_cap` | `4` / `600` | History messages per request / chars per message |

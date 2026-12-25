@@ -1,8 +1,10 @@
 # Telegram Muse Bridge 1.2.0
 
-This release combines the Muse Secure VM runtime integration with an
-optional OpenAI-compatible Fast Path. The Muse queue remains the default;
-Fast Path is disabled unless explicitly enabled.
+This document describes a pre-release candidate combining Muse Secure VM
+runtime integration, the optional OpenAI-compatible Fast Path and the
+production-hardening branch `feat/production-hardening-1.2.0`. It is not a
+stable release announcement. The Muse queue remains the default; Fast Path
+is disabled unless explicitly enabled.
 
 ## Highlights
 
@@ -17,7 +19,12 @@ Fast Path is disabled unless explicitly enabled.
 - Queue backpressure that leaves a full-queue Telegram update unacknowledged,
   plus 7-day default TTL for unclaimed requests with tombstoned archival.
 - Aggregate 512 MiB default media-cache quota with retryable disk-pressure
-  behavior and `/status` usage reporting.
+  behavior, orphan partial cleanup and `/status` usage reporting.
+- Claim-lock serialized TTL expiry with fresh-claim and active-media
+  protection; album backpressure redelivery no longer leaves a ghost
+  in-memory manifest.
+- CI run #70 passed all 9 OS/Python jobs (383 tests per job); see
+  `TEST_REPORT.md` for scope and known live-test exclusions.
 - Hardening for corrupt cancellation state, outbound attachment
   confinement, secret-file handling and Worker proxy request/quota checks.
 - History persistence failures are visible in operator status.

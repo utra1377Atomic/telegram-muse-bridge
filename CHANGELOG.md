@@ -1,5 +1,22 @@
 # Changelog
 
+## Production-hardening branch — 2026-12-25
+
+Current branch: `feat/production-hardening-1.2.0`.
+Verified code commit: `3bc2eb2d3ac2755787fb0b8251df0aeed3462e6e`.
+CI run [#70](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51819544830)
+passed all nine OS/Python jobs (383 tests per matrix job).
+
+This branch adds atomic queue backpressure, seven-day unclaimed-request TTL
+with claim-lock fencing and active-media protection, aggregate media-cache
+limits, orphan partial cleanup, album redelivery recovery and typing
+indicator retry/liveness hardening. See
+[PRODUCTION_HARDENING_REPORT.md](PRODUCTION_HARDENING_REPORT.md).
+
+This is not a stable release: live Muse/Telegram and desktop acceptance
+remain open, and the same-root/plaintext and ambiguous-delivery limitations
+remain explicit.
+
 ## [1.2.0-rc.1] - 2026-12-25
 
 Release candidate combining the Muse Secure VM runtime and optional Fast Path.

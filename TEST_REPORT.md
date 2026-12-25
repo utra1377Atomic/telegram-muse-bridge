@@ -1,5 +1,22 @@
 # Test Report
 
+## Current production-hardening branch evidence
+
+Branch: `feat/production-hardening-1.2.0`
+Commit: `3bc2eb2d3ac2755787fb0b8251df0aeed3462e6e`
+GitHub Actions [run #70](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51819544830): **success, 9/9 jobs** on Ubuntu, Windows and macOS × Python 3.11, 3.12 and 3.13.
+Each matrix job ran **383 unittest cases**. Windows jobs reported 16 platform-specific skips; Ubuntu/macOS jobs reported one platform skip. The workflow's offline regression checks also reported `ALL PASS`.
+
+New coverage in this hardening branch includes:
+- queue capacity backpressure, no-offset-advance behavior and concurrent admission race;
+- TTL expiry with claim leases, Muse's longer environment lease, claim creation race, active/queued media work, cancellation fencing and archive behavior;
+- aggregate media-cache reservations, concurrency, retry-budget preservation, status reporting and orphan partial cleanup;
+- album redelivery after a capacity rejection, typing API failure/backoff/liveness, and previous attachment/Worker/cancellation regressions.
+
+**Scope:** CI uses mocked Telegram APIs and synthetic queue files. It does not prove a live Test Bot conversation, actual Muse worker wake, VM restart recovery, real Windows Task Scheduler/desktop behaviour or a deployed Cloudflare Worker matching the source tree. Those are separate release gates in `RELEASE_CHECKLIST.md`.
+
+---
+## Historical test records from earlier branches/RCs
 ## Release candidate CI evidence — v1.2.0-rc.1
 
 GitHub Actions run [#51](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51812353918)

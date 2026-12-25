@@ -2,11 +2,13 @@
 
 ## Current candidate
 
-- Candidate: `v1.2.0-rc.1`
-- Branch: `release/v1.2.0-rc.1`
-- Status: release candidate; not a stable production release.
+- Candidate marker: `v1.2.0-rc.1` (pre-release marker; no stable tag published)
+- Current hardening branch: `feat/production-hardening-1.2.0`
+- Verified code commit: `3bc2eb2d3ac2755787fb0b8251df0aeed3462e6e`
+- Status: hardening candidate; not a stable production release.
 - The branch combines Muse Secure VM integration, optional Fast Path and
   release hardening. The Fast Path remains OFF by default.
+- Current code CI: [run #70](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51819544830), 9/9 green, 383 tests per matrix job.
 
 A green GitHub Actions matrix proves tests passed in GitHub-hosted runners.
 It does not prove a user's Windows desktop, Muse account, Telegram bot or
@@ -14,15 +16,20 @@ deployed Cloudflare Worker works end to end.
 
 ## Required before stable 1.2.0
 
-- [ ] All 9 CI jobs pass on the final commit: Ubuntu, Windows and macOS ×
-  Python 3.11, 3.12 and 3.13.
-- [ ] Queue backpressure is verified with a full synthetic queue: Telegram
-  offset must not advance, the update must not be dead-lettered, and polling
-  must resume after capacity is freed.
-- [ ] Request TTL is verified with active/stale claims, existing replies,
-  cancellation tombstones, archive retention and late-reply suppression.
-- [ ] Aggregate media-cache quota is verified under concurrent downloads,
+- [x] All 9 CI jobs passed on the verified code commit: Ubuntu, Windows and macOS ×
+  Python 3.11, 3.12 and 3.13 (run #70).
+- [x] Queue backpressure verified with a full synthetic queue: Telegram
+  offset does not advance, the update is not dead-lettered, and polling
+  resumes after capacity is freed.
+- [x] Request TTL verified with active/stale claims, existing replies,
+  Muse's longer environment lease, claim-creation race, queued/in-flight
+  media work, cancellation tombstones and archive behavior.
+- [x] Aggregate media-cache quota verified under concurrent reservations,
   including retry-without-consuming-attempts when the cache is full.
+- [x] Album redelivery after a capacity rejection verified; the in-memory
+  manifest is discarded and Telegram redelivery creates the durable request.
+- [x] Orphan partial media cleanup and `/status` cache-usage reporting
+  verified by regression tests.
 - [ ] Live Telegram E2E with a dedicated Test Bot only: inbound text,
   Persian/English, long reply, media download, outbound attachment,
   `/cancel`, failed send, daemon restart and offset/recovery.
@@ -59,7 +66,9 @@ deployed Cloudflare Worker works end to end.
 - Release hardening covers corrupt cancellation state, handle-bound Windows
   attachment checks, visible history persistence failures, safer POSIX
   Fast Path secret-file loading, bounded UTF-8 Worker request bodies,
-  fail-closed quota-service errors, and typing API response/retry/liveness.
+  fail-closed quota-service errors, typing API response/retry/liveness,
+  bounded queue admission, TTL/claim fencing, media-cache quota and
+  album backpressure recovery.
 - Fast Path is OFF by default; Muse remains the fallback path.
 - Neither exactly-once nor at-least-once delivery is guaranteed.
 
@@ -71,8 +80,10 @@ deployed Cloudflare Worker works end to end.
    runs daemon and worker as root. File mode 0600/0700 does not prevent a
    same-identity worker from reading the bot token or Fast Path key.
 3. DPAPI/Credential Manager integration is not implemented on Windows.
-4. There is no queue TTL. Unclaimed requests can persist indefinitely;
-   operators must monitor queue age and disk usage.
+4. Queue TTL applies only to unclaimed requests (default 7 days). Active
+   claims and queued/in-flight media work are preserved. Expired payloads
+   are archived under failed-file retention; operators still need to monitor
+   queue age, archive volume and disk usage.
 5. Delivery is sequential. A long upload can delay later outbound messages.
 6. Ambiguous Telegram send outcomes are parked for operator review. A crash
    around API success can cause loss or duplication.

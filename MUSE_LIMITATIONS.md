@@ -1,7 +1,7 @@
 # Muse Secure VM limitations
 
-Explicit limitations of the Muse deployment on branch
-`feat/muse-secure-vm-runtime`. Anything not listed as verified in
+Explicit limitations of the Muse deployment inherited by
+`feat/production-hardening-1.2.0`. Anything not listed as verified in
 [MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md) /
 [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md) must not be assumed to work.
 
@@ -27,10 +27,11 @@ Explicit limitations of the Muse deployment on branch
   recovery.
 - **CPU/RAM quota**: no definite quota established; long/heavy worker
   tasks may hit unknown limits.
-- **CI for this branch**: final [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115), head
-  `aab82e7`, **all 9 jobs green**. (History: run #29 failed the 3
-  Windows jobs on the WSL `bash` stub; CI #22/#23 cover the pre-branch
-  tree and main CI #24 passed all 9 jobs.)
+- **Production-hardening CI**: [run #70](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51819544830), commit
+  `3bc2eb2d3ac2755787fb0b8251df0aeed3462e6e`, **all 9 jobs green**;
+  each job ran 383 unittest cases. This does not close the live Muse,
+  Telegram or VM-restart gates below. Historical Muse runtime CI #31 remains
+  in the test report.
 
 ## Accepted design limitations
 

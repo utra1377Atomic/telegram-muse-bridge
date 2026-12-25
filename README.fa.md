@@ -19,18 +19,18 @@ Muse Secure VM: ‏[MUSE_SETUP.md](MUSE_SETUP.md) ·
 [MUSE_RECOVERY.md](MUSE_RECOVERY.md) ·
 [MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md) ·
 [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md) ·
-[MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md) · [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) · [RELEASE_NOTES.md](RELEASE_NOTES.md)
+[MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md) · [PRODUCTION_HARDENING_REPORT.md](PRODUCTION_HARDENING_REPORT.md) · [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) · [RELEASE_NOTES.md](RELEASE_NOTES.md)
 
-> **وضعیت — کاندید انتشار 1.2.0-rc.1 (نه نسخه پایدار)**
+> **وضعیت — شاخه سخت‌سازی تولید (پیش‌انتشار، نه پایدار)**
 >
-> - شاخه `release/v1.2.0-rc.1` از شاخه Muse + Fast Path ساخته شده؛ تا تأیید نهایی، `main` تغییر نکرده است.
-> - اجرای CI شماره [51](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51812353918) برای commit `82ed2df899bc1921d4d96969391a02a0ca6953ea` هر ۹ Job روی Ubuntu/Windows/macOS و Pythonهای 3.11/3.12/3.13 را گذراند. commitهای بعدی کاندید باید دوباره CI شوند.
-> - تست خودکار از API شبیه‌سازی‌شده تلگرام استفاده می‌کند. Windows Desktop واقعی، Task Scheduler، بات آزمایشی زنده، wake واقعی Muse و بازیابی restart VM جداگانه تست می‌خواهند.
-> - **نه Exactly-once و نه At-least-once تضمین نمی‌شود.** ارسال مبهم ممکن است گم یا تکراری شود.
-> - در Secure VM فعلی daemon و worker با هویت root مشترک اجرا می‌شوند؛ مجوز فایل توکن را از worker جدا نمی‌کند.
-> - صف، تاریخچه و فایل‌های مدیا روی دیسک رمزگذاری نشده‌اند و متن ساده‌اند.
-> - Fast Path اختیاری و پیش‌فرض خاموش است؛ در حالت remote متن و تاریخچه از VM خارج می‌شوند. سقف درخواست، تضمین هزینه صفر نیست.
-> - محدودیت‌های باقی‌مانده: DPAPI، رمزگذاری at-rest، TTL صف، تحویل هم‌زمان per-chat و exactly-once.
+> - **شاخه فعلی:** `feat/production-hardening-1.2.0` با commit `3bc2eb2d3ac2755787fb0b8251df0aeed3462e6e`؛ بر پایه Muse runtime و Fast Path اختیاری.
+> - **CI شماره [۷۰](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51819544830) با موفقیت ۹ از ۹ Job را گذراند**: Ubuntu، Windows و macOS با Pythonهای 3.11، 3.12 و 3.13. در هر Job تعداد ۳۸۳ تست اجرا شد؛ skipهای مختص پلتفرم در `TEST_REPORT.md` ثبت شده‌اند.
+> - سخت‌سازی‌های جدید: backpressure اتمیک صف (پیش‌فرض ۱۰۰۰)، TTL هفت‌روزه‌ی درخواست‌های بدون claim با قفل مشترک claim و محافظت از دانلود مدیای فعال، سقف تجمیعی ۵۱۲ MiB برای cache مدیا، پاک‌سازی فایل موقت یتیم، بازیابی آلبوم هنگام پر بودن صف، اصلاح retry/liveness تایپینگ و اصلاحات قبلی لغو/پیوست/Worker.
+> - CI از API شبیه‌سازی‌شده تلگرام استفاده می‌کند. تست زنده با Test Bot، wake واقعی Muse، بازیابی restart VM، پذیرش Windows Desktop/Task Scheduler و تطبیق Worker دیپلوی‌شده با سورس هنوز تأیید نشده‌اند.
+> - **نه Exactly-once و نه At-least-once تضمین نمی‌شود.** نتیجه مبهم ممکن است برای بررسی اپراتور park شود؛ crash اطراف پذیرش پیام توسط تلگرام همچنان می‌تواند باعث گم‌شدن یا تکرار شود.
+> - در VM مستندشده Muse، daemon و worker هر دو هویت root دارند؛ مجوز فایل توکن را از worker جدا نمی‌کند. صف، تاریخچه و مدیا روی دیسک متن‌واضح‌اند.
+> - Fast Path پیش‌فرض خاموش است. مسیر remote متن و تاریخچه را از VM خارج می‌کند. محدودیت تعداد درخواست تضمین‌کننده صورتحساب نیست.
+> - این شاخه کاندید سخت‌سازی است؛ ادعای نمره ۹٫۵ یا آمادگی Production ندارد. `PRODUCTION_HARDENING_REPORT.md` و `RELEASE_CHECKLIST.md` را ببین.
 ## چطور کار می‌کند؟
 
 </div>

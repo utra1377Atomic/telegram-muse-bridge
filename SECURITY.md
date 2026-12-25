@@ -165,9 +165,12 @@ python -c "import secrets,base64; print(base64.b64encode(secrets.token_bytes(32)
 
 Version 1 uses AES-256-GCM with a fresh 96-bit nonce, authenticated
 version/algorithm/storage-domain metadata, and a key identifier. It encrypts
-JSON records under `queue/requests`, `replies`, `outbound`, `failed`,
-and `drafts`, plus the complete `history.jsonl` blob. Legacy JSON records
-and history are migrated one file at a time by writing ciphertext to a
+JSON records under `queue/replies`, `outbound`, `failed`, and `drafts`,
+plus the complete `history.jsonl` blob. Request JSON under
+`queue/requests/` remains plaintext because the Muse worker reads those files
+directly through the existing file-queue contract; encrypting them without a
+worker-side decrypt protocol would break message processing. Legacy covered
+JSON records and history are migrated one file at a time by writing ciphertext to a
 same-directory temporary, fsyncing it, and atomically replacing the original.
 The reader accepts both legacy and encrypted files during migration, so a
 crash leaves a resumable mixed state. A wrong/missing key aborts startup and

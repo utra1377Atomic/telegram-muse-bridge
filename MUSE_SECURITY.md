@@ -121,13 +121,28 @@ untrusted data. Muse-deployment specifics:
 - Approval cards remain a human gate: actions needing approval wait for
   the operator; the worker is instructed not to work around approvals.
 
-## Plaintext at rest: queue, history, outbox, status
+## Encrypted storage and same-identity limitation
 
-- Queue, history (`history.jsonl`, default 4 messages × 600 chars per
-  request, same chat/thread only), downloaded media and parked failures
-  are plaintext files in `0700` folders. Retention prunes by age
-  (media/failed 7 days, history 30 days by default; `0` disables pruning
-  and the disk grows). Pruning is ordinary deletion, not secure erasure.
+The branch now contains opt-in version-1 AES-256-GCM encryption for queue
+JSON records (`requests`, `replies`, `outbound`, `failed`, `drafts`)
+and the complete `history.jsonl` blob. Enable with
+`storage_encryption_enabled: true` and inject a separately stored
+base64-encoded 32-byte `BRIDGE_STORAGE_KEY` into the daemon. The first
+startup migrates legacy records one at a time using fsync + atomic replace;
+mixed plaintext/encrypted state is restart-safe. Wrong keys abort without
+overwriting data; authentication failures are treated as corruption.
+
+Raw downloaded media in `queue/media/` and user-staged attachments in
+`outbox/` are **not encrypted by this implementation**. Neither are
+operational state, logs, config or backups. This is a partial storage
+protection, not full-disk encryption.
+
+A Muse worker running as the same UID can usually read the daemon environment
+and key and can observe plaintext during processing. Encryption therefore
+protects offline copies only when the key is stored separately; it does not
+protect against same-UID code, root or Administrator. Key loss is permanent.
+The feature defaults off until the operator configures and tests key backup.
+
 - `store_raw_updates` defaults to `false`: only minimal fields are
   stored, never the raw update with sender/chat profiles. Turning it on
   is a debugging trade-off with more personal data at rest.

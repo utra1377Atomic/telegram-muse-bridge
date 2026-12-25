@@ -1987,7 +1987,7 @@ class EncryptedStorageIntegrationTests(BridgeTestCase):
         self.assertIsNone(value)
 
     def test_interrupted_encrypted_queue_write_preserves_previous_record(self):
-        path = self.d.QUEUE / "requests" / "atomic.json"
+        path = self.d.QUEUE / "replies" / "atomic.json"
         self.d.atomic_write(path, {"text": "old"})
         before = path.read_bytes()
         with mock.patch.object(self.d, "_replace_with_retry",

@@ -543,7 +543,7 @@ def _queue_encryption_kind(path):
     if not CFG.get("storage_encryption_enabled", False):
         return None
     try:
-        rel = Path(path).absolute().relative_to(QUEUE.absolute())
+        rel = Path(path).resolve().relative_to(QUEUE.resolve())
     except ValueError:
         return None
     if len(rel.parts) < 2 or rel.suffix.lower() != ".json":
@@ -2202,11 +2202,50 @@ def _history_write_bytes(plain):
 
 
 def _history_tail_lines(n, chat_id, thread):
-    """History is capped at 1MiB plaintext; decrypt the complete blob."""
+    """Read the tail of plaintext history; encrypted history is a bounded
+    1MiB blob and is decrypted in full before filtering."""
+    if _history_storage_enabled():
+        try:
+            return _history_read_bytes().decode("utf-8", errors="replace").splitlines()
+        except FileNotFoundError:
+            return []
     try:
-        return _history_read_bytes().decode("utf-8", errors="replace").splitlines()
-    except FileNotFoundError:
+        size = HISTORY.stat().st_size
+    except OSError:
         return []
+    window = 65536
+    while True:
+        start = max(0, size - window)
+        for delay in _REPLACE_RETRY_DELAYS:
+            try:
+                with open(HISTORY, "rb") as f:
+                    f.seek(start)
+                    raw = f.read()
+                break
+            except PermissionError:
+                time.sleep(delay)
+        else:
+            with open(HISTORY, "rb") as f:
+                f.seek(start)
+                raw = f.read()
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        if start > 0 and lines:
+            lines = lines[1:]
+        if start == 0:
+            return lines
+        matches = 0
+        for x in lines:
+            try:
+                e = json.loads(x)
+            except Exception:
+                continue
+            if isinstance(e, dict) and e.get("chat_id") == chat_id \
+                    and e.get("thread") == thread:
+                matches += 1
+        if matches >= n:
+            return lines
+        window *= 4
 
 def history_tail(n=None, chat_id=None, thread=None):
     """Exact chat AND thread matching: thread=None returns only
@@ -2237,9 +2276,29 @@ def history_tail(n=None, chat_id=None, thread=None):
 
 
 def _rewrite_history(lines):
-    """Atomically replace history; encrypted mode seals before rename."""
+    """Atomically replace history. Plaintext retains the original Windows
+    sharing-violation retry path; encrypted mode seals before atomic rename."""
     payload = "\n".join(lines) + ("\n" if lines else "")
-    _history_write_bytes(payload.encode("utf-8"))
+    if _history_storage_enabled():
+        _history_write_bytes(payload.encode("utf-8"))
+        return
+    tmp = None
+    try:
+        candidate = HISTORY.with_name(f".history.{uuid.uuid4().hex[:8]}.tmp")
+        fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        tmp = candidate
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush(); os.fsync(f.fileno())
+        _replace_with_retry(tmp, HISTORY)
+        tmp = None
+        try:
+            _fsync_dir(HISTORY.parent)
+        except Exception:
+            pass
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 def history_add(role, text, chat_id=None, thread=None):
     try:
@@ -2264,14 +2323,26 @@ def _history_add_locked(role, text, chat_id=None, thread=None):
                            "text": scrub(text or "")[:cap],
                            "chat_id": chat_id, "thread": thread},
                           ensure_ascii=False) + "\n"
-        # Authenticated encryption cannot safely append in place.
-        combined = _history_read_bytes() + line.encode("utf-8")
-        if len(combined) > 1024 * 1024:
-            lines = combined.decode("utf-8", errors="replace").splitlines()
-            if len(lines) > _HISTORY_MAX_LINES:
-                combined = ("\n".join(
-                    lines[-(_HISTORY_MAX_LINES // 2):]) + "\n").encode("utf-8")
-        _history_write_bytes(combined)
+        if _history_storage_enabled():
+            # Authenticated encryption cannot safely append in place.
+            combined = _history_read_bytes() + line.encode("utf-8")
+            if len(combined) > 1024 * 1024:
+                lines = combined.decode("utf-8", errors="replace").splitlines()
+                if len(lines) > _HISTORY_MAX_LINES:
+                    combined = ("\n".join(
+                        lines[-(_HISTORY_MAX_LINES // 2):]) + "\n").encode("utf-8")
+            _history_write_bytes(combined)
+        else:
+            # Preserve the legacy append path and its bounded Windows read
+            # retry semantics when encryption is disabled.
+            fd = os.open(HISTORY, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(line)
+            os.chmod(HISTORY, 0o600)
+            if HISTORY.stat().st_size > 1024 * 1024:
+                lines = _read_text_with_retry(HISTORY, errors="replace").splitlines()
+                if len(lines) > _HISTORY_MAX_LINES:
+                    _rewrite_history(lines[-(_HISTORY_MAX_LINES // 2):])
     except Exception:
         raise
 
@@ -2288,7 +2359,7 @@ def _cleanup_history_locked():
             return 0
         cutoff = time.time() - int(CFG.get("history_retention_days", 30)) * 86400
         keep = []
-        for x in _history_read_bytes().decode("utf-8", errors="replace").splitlines():
+        history_text = (_history_read_bytes().decode("utf-8", errors="replace")\n                        if _history_storage_enabled()\n                        else _read_text_with_retry(HISTORY, errors="replace"))\n        for x in history_text.splitlines():
             try:
                 e = json.loads(x)
             except Exception:

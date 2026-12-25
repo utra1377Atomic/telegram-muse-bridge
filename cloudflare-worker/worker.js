@@ -540,6 +540,9 @@ export async function handleTgRequest(request, env, now = new Date(),
     } catch {
       return json(400, { ok: false, description: "invalid request body" });
     }
+    if (route.method === "getUpdates" && !fields) {
+      return json(400, { ok: false, description: "getUpdates body must be a JSON object" });
+    }
     if (route.method === "getUpdates" && fields && fields.offset !== undefined) {
       if (!Number.isSafeInteger(fields.offset) || fields.offset < 0) {
         return json(400, { ok: false, description: "invalid update offset" });

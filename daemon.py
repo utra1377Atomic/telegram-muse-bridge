@@ -2653,13 +2653,24 @@ def _download_media_unreserved(msg, rid):
                             raise ValueError("media exceeds download cap")
                         f.write(chunk)
                     f.flush(); os.fsync(f.fileno())
-            _replace_with_retry(tmp, dest)
-            tmp = None
+            encrypted = bool(CFG.get("storage_encryption_enabled", False))
+            if encrypted:
+                # The durable queue copy is ciphertext. The legacy Muse
+                # reader path is materialized only at the handoff boundary.
+                storage_crypto.seal_file(
+                    tmp, dest.with_name(dest.name + ".enc"),
+                    storage_crypto.load_key(), "queue-media")
+                tmp.unlink(missing_ok=True)
+                tmp = None
+            else:
+                _replace_with_retry(tmp, dest)
+                tmp = None
             try:
                 _fsync_dir(dest.parent)
             except Exception:
                 pass
-            return {"kind": kind, "file_id": fid, "path": str(dest)}
+            return {"kind": kind, "file_id": fid, "path": str(dest),
+                    "encrypted_sidecar": encrypted}
         except Exception as e:
             if tmp is not None:
                 tmp.unlink(missing_ok=True)  # never keep partials
@@ -2719,6 +2730,47 @@ def submit_media(rid):
             return False
         _media_queued.add(rid)
         return True
+
+
+def _purge_pending_plaintext_media(req):
+    """Remove a compatibility plaintext lease after a crash while request
+    is still media_pending. Encrypted sidecars remain the durable source.
+    """
+    if not CFG.get("storage_encryption_enabled") or not isinstance(req, dict):
+        return 0
+    candidates = []
+    media = req.get("media")
+    if isinstance(media, dict) and isinstance(media.get("path"), str):
+        candidates.append(Path(media["path"]))
+    for item in req.get("media_items") or []:
+        if isinstance(item, dict) and isinstance(item.get("path"), str):
+            candidates.append(Path(item["path"]))
+    removed = 0
+    for plain in candidates:
+        encrypted = plain.with_name(plain.name + ".enc")
+        if encrypted.is_file() and plain.is_file():
+            plain.unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
+def _materialize_media_for_muse(items):
+    """Create the exact legacy path Muse expects, from authenticated sidecar.
+
+    Plaintext exists only while Muse is actively consuming the request;
+    _delete_request_media removes it after delivery/cancel. A restart while
+    the request is still pending removes an interrupted compatibility copy.
+    """
+    if not CFG.get("storage_encryption_enabled"):
+        return
+    key = storage_crypto.load_key()
+    for item in items or []:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            continue
+        plain = Path(item["path"])
+        encrypted = plain.with_name(plain.name + ".enc")
+        if encrypted.is_file():
+            storage_crypto.open_file(encrypted, plain, key, "queue-media")
 
 
 def _process_media_pending(rid, now=None):
@@ -2936,6 +2988,10 @@ def _process_media_pending_claimed(rid, now=None):
                 str(errors[0].get("error")))[:200]
         else:
             latest.pop("media_error", None)
+        # media_pending=False is the handoff to Muse. Materialize the
+        # exact historical path only after the encrypted download is durable.
+        if not latest.get("media_pending"):
+            _materialize_media_for_muse(items)
         atomic_write(path, latest)
     log(f"media {status} {rid} attempt={attempts}")
     return status
@@ -2961,6 +3017,7 @@ def recover_media_pending(now=None, inline=False):
         req = load_json(path, None)
         if not isinstance(req, dict) or not req.get("media_pending"):
             continue
+        _purge_pending_plaintext_media(req)
         if is_cancelled(rid) or (QUEUE / "replies" / f"{rid}.json").exists():
             continue
         next_try = req.get("media_next_try")

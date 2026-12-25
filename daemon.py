@@ -437,7 +437,7 @@ def _telegram_proxy_headers(method, path):
     KV nonce replay protection is best-effort (KV is not linearizable)."""
     ts = str(int(time.time()))
     nonce = uuid.uuid4().hex
-    canonical = "\\n".join((ts, nonce, method, path))
+    canonical = "\n".join((ts, nonce, method, path))
     signature = hmac.new(TOKEN.encode(), canonical.encode(),
                          hashlib.sha256).hexdigest()
     return {
@@ -6919,5 +6919,6 @@ def main():
         _remove_own_pidfile()
 
 
+if __name__ == "__main__":
 if __name__ == "__main__":
     sys.exit(main())

@@ -124,7 +124,7 @@ untrusted data. Muse-deployment specifics:
 ## Encrypted storage and same-identity limitation
 
 The branch now contains opt-in version-1 AES-256-GCM encryption for queue
-JSON records (`requests`, `replies`, `outbound`, `failed`, `drafts`)
+JSON records (`replies`, `outbound`, `failed`, `drafts`)
 and the complete `history.jsonl` blob. Enable with
 `storage_encryption_enabled: true` and inject a separately stored
 base64-encoded 32-byte `BRIDGE_STORAGE_KEY` into the daemon. The first

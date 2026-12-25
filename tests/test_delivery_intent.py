@@ -281,6 +281,22 @@ class DeliveryIntentTests(unittest.TestCase):
         self.assertEqual(list(self.journal.parent.glob(
             ".delivery-intents.rotate.*.tmp")), [])
 
+    def test_encrypted_journal_accepts_legacy_windows_crlf(self):
+        key = base64.b64encode(bytes(range(32))).decode("ascii")
+        with mock.patch.dict(os.environ, {storage_crypto.KEY_ENV: key}):
+            delivery_intent.configure(self.journal, encrypt=True)
+            with delivery_intent.scope("reply:windows-crlf"):
+                delivery_intent.call("sendMessage", {"text": "x"}, None,
+                                     lambda: {"ok": True})
+            raw = self.journal.read_bytes()
+            self.journal.write_bytes(raw.replace(b"\n", b"\r\n"))
+            delivery_intent.configure(self.journal, encrypt=True)
+            with delivery_intent.scope("reply:windows-crlf"):
+                result = delivery_intent.call(
+                    "sendMessage", {"text": "x"}, None,
+                    lambda: self.fail("CRLF journal replayed confirmed send"))
+            self.assertTrue(result["ok"])
+
     def test_draft_prepared_intent_resumes_after_restart_with_stable_key(self):
         sent = []
 

@@ -407,8 +407,16 @@ def _scrub_payload(value):
     return value
 
 
+def _proxy_headers():
+    # Proxy mode: secret travels in a header, never in the URL
+    # (URLs land in logs); the Worker expects the literal
+    # placeholder "proxy" in the token position.
+    return {"X-Bridge-Secret": TOKEN} if PROXY_MODE else {}
+
+
 def api(method, payload=None, timeout=35, multipart=None):
-    url = f"{API_BASE}/bot{TOKEN}/{method}"
+    url = (f"{API_BASE}/botproxy/{method}" if PROXY_MODE
+           else f"{API_BASE}/bot{TOKEN}/{method}")
     if payload is not None:
         payload = _scrub_payload(payload)
     if multipart:
@@ -417,12 +425,14 @@ def api(method, payload=None, timeout=35, multipart=None):
             "Content-Type": ctype,
             # workers.dev 403s (error 1010) the default Python-urllib UA;
             # required when telegram_api_base is the proxy Worker.
-            "User-Agent": "telegram-muse-bridge/daemon"})
+            "User-Agent": "telegram-muse-bridge/daemon",
+            **_proxy_headers()})
     else:
         data = json.dumps(payload or {}).encode()
         req = urllib.request.Request(url, data=data, headers={
             "Content-Type": "application/json",
-            "User-Agent": "telegram-muse-bridge/daemon"})
+            "User-Agent": "telegram-muse-bridge/daemon",
+            **_proxy_headers()})
     try:
         with _OPENER.open(req, timeout=timeout) as r:
             body = r.read(_API_MAX_BYTES + 1)
@@ -2229,7 +2239,8 @@ def download_media(msg, rid):
         if ext not in _MEDIA_EXTS:
             ext = ".bin"
         dest = QUEUE / "media" / f"{rid}{ext}"
-        url = f"{API_BASE}/file/bot{TOKEN}/{fp}"
+        url = (f"{API_BASE}/file/botproxy/{fp}" if PROXY_MODE
+               else f"{API_BASE}/file/bot{TOKEN}/{fp}")
         total = 0
         # Stream to a tmp file in the SAME directory, fsync, then
         # os.replace: a crash mid-download never leaves a partial file
@@ -2241,7 +2252,8 @@ def download_media(msg, rid):
                 return {"kind": kind, "file_id": fid,
                         "error": "media download deadline exceeded"}
             dl_req = urllib.request.Request(
-                url, headers={"User-Agent": "telegram-muse-bridge/daemon"})
+                url, headers={"User-Agent": "telegram-muse-bridge/daemon",
+                              **_proxy_headers()})
             with _OPENER.open(dl_req, timeout=min(60, remaining)) as resp:
                 # Tighten the socket timeout as the deadline nears so
                 # a slow-drip sender cannot hold a download slot past
@@ -6196,6 +6208,28 @@ def _sleep_with_heartbeat(seconds, thread_name="poller"):
         time.sleep(min(5, left))
 
 
+def stale_config_backups_with_token(directory=None):
+    """Names of config.json.bak.* files still holding a bot_token.
+
+    Old backups can silently retain a revoked-or-live token long
+    after rotation; surface them (names only, never values) so the
+    operator can delete them. Read errors are ignored."""
+    base = Path(directory) if directory else CONFIG_PATH.parent
+    found = []
+    try:
+        candidates = sorted(base.glob("config.json.bak.*"))
+    except Exception:
+        return found
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and str(data.get("bot_token") or "").strip():
+            found.append(path.name)
+    return found
+
+
 def main():
     """Returns a process exit code: 0 clean, 78 config/token/state/
     another-instance (supervisor must not restart-loop), 75
@@ -6216,6 +6250,9 @@ def main():
             os.chmod(CONFIG_PATH, 0o600)  # may contain the bot token
     except Exception:
         pass
+    for _bak in stale_config_backups_with_token():
+        log(f"WARNING: stale config backup {_bak} still contains a "
+            "bot_token; delete it if the token was rotated")
     _lock_f = open(BRIDGE / "daemon.instance.lock", "a+b")
     if not acquire_instance_lock(_lock_f):
         # Another daemon owns this folder: exit nonzero with the

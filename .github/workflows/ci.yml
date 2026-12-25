@@ -144,7 +144,7 @@ jobs:
         run: |
           python - <<'PY'
           import json, os, sys
-          p = "gitleaks-report.json"
+          p = "gitleaks-report-redacted.json"
           if "${{ steps.scan.outputs.exit_code }}" != "0":
               sys.exit("Gitleaks scanner failed; history scan is not verified.")
           if not os.path.exists(p):

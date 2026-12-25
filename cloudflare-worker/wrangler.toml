@@ -1,8 +1,11 @@
-# telegram-bridge-ai — Workers AI proxy for the bridge fast path.
-# The shared secret is NOT here: set it with
-#   wrangler secret put SHARED_SECRET
-# and give the same value to the daemon as FAST_PATH_API_KEY.
-name = "telegram-bridge-ai"
+# telegram-bridge — ONE Worker: Workers AI fast path (/ai/...) +
+# Telegram Bot API proxy (/tg/...). Secrets are NOT here:
+#   wrangler secret put AI_SHARED_SECRET   (daemon: FAST_PATH_API_KEY)
+#   wrangler secret put TG_SHARED_SECRET   (daemon: TELEGRAM_PROXY_SECRET)
+#   wrangler secret put TELEGRAM_BOT_TOKEN (owner only, real bot token;
+#     or dashboard: Workers & Pages > telegram-bridge > Settings >
+#     Variables and Secrets)
+name = "telegram-bridge"
 main = "worker.js"
 compatibility_date = "2025-12-01"
 workers_dev = true
@@ -18,4 +21,5 @@ id = "<KV_NAMESPACE_ID>"
 [vars]
 MODEL = "@cf/qwen/qwen3.8-27b"
 DAILY_CAP = "400"
-RATE_PER_MIN = "20"
+AI_RATE_PER_MIN = "20"
+TG_RATE_PER_MIN = "600"

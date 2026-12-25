@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { handleRequest, secretMatches, validateMessages } from "./worker.js";
+import { handleRequest, parseRoute, secretMatches, validateMessages } from "./worker.js";
 
 const SECRET = "test-secret-not-real";
 
 function mockEnv(overrides = {}) {
   const store = new Map();
   return {
-    SHARED_SECRET: SECRET,
+    AI_SHARED_SECRET: SECRET,
     MODEL: "@cf/qwen/qwen3.8-27b",
     DAILY_CAP: "2",
-    RATE_PER_MIN: "10",
+    AI_RATE_PER_MIN: "10",
     LIMITS: {
       async get(k) { return store.get(k) ?? null; },
       async put(k, v) { store.set(k, v); },
@@ -27,7 +27,7 @@ function mockEnv(overrides = {}) {
   };
 }
 
-function req(body, secret = SECRET, path = "/v1/chat/completions") {
+function req(body, secret = SECRET, path = "/ai/v1/chat/completions") {
   return new Request(`https://example.workers.dev${path}`, {
     method: "POST",
     headers: {
@@ -89,7 +89,7 @@ test("daily cap returns 429 after cap", async () => {
 });
 
 test("per-minute rate limit returns 429", async () => {
-  const env = mockEnv({ RATE_PER_MIN: "1", DAILY_CAP: "100" });
+  const env = mockEnv({ AI_RATE_PER_MIN: "1", DAILY_CAP: "100" });
   const now = new Date("2026-12-25T12:00:00Z");
   assert.equal((await handleRequest(req(good), env, now)).status, 200);
   assert.equal((await handleRequest(req(good), env, now)).status, 429);
@@ -117,4 +117,122 @@ test("thinking on by default, off only when explicitly false", async () => {
   assert.equal(seen[0].chat_template_kwargs.enable_thinking, true);
   assert.equal(seen[1].chat_template_kwargs.enable_thinking, false);
   assert.equal(seen[0].max_tokens, 4096);
+});
+
+// ---- Telegram proxy surface (/tg/...) ----
+
+const tgKv = () => {
+  const m = new Map();
+  return {
+    async get(k) { return m.get(k) ?? null; },
+    async put(k, v) { m.set(k, v); },
+  };
+};
+const tgEnv = (over = {}) => ({
+  TG_SHARED_SECRET: "shared-secret-value",
+  TELEGRAM_BOT_TOKEN: "123456:REALTOKEN",
+  LIMITS: tgKv(),
+  TG_RATE_PER_MIN: "600",
+  ...over,
+});
+const tgReq = (path, init = {}) =>
+  new Request(`https://worker.example${path}`, init);
+
+test("tg: parseRoute method and file, rejects traversal", () => {
+  assert.deepEqual(parseRoute("/tg/botabc/getMe"),
+    { kind: "method", secret: "abc", method: "getMe" });
+  assert.equal(parseRoute("/tg/file/botabc/photos/x.jpg").kind, "file");
+  assert.equal(parseRoute("/tg/file/botabc/../x"), null);
+  assert.equal(parseRoute("/tg/botabc/bad-method!"), null);
+  assert.equal(parseRoute("/other"), null);
+});
+
+test("tg: wrong shared secret is 401 and never forwards", async () => {
+  let called = false;
+  const r = await handleRequest(
+    tgReq("/tg/botwrong/getMe", { method: "POST", body: "{}" }), tgEnv(),
+    new Date(), async () => { called = true; });
+  assert.equal(r.status, 401);
+  assert.equal(called, false);
+});
+
+test("tg: missing bot token secret is 503 after auth", async () => {
+  const r = await handleRequest(
+    tgReq("/tg/botshared-secret-value/getMe", { method: "POST", body: "{}" }),
+    tgEnv({ TELEGRAM_BOT_TOKEN: undefined }));
+  assert.equal(r.status, 503);
+});
+
+test("tg: forwards method with real token, body and content-type", async () => {
+  let seen;
+  const fetchFn = async (url, init) => {
+    seen = { url, init };
+    return new Response('{"ok":true,"result":{}}',
+      { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  const r = await handleRequest(
+    tgReq("/tg/botshared-secret-value/sendMessage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: '{"chat_id":1,"text":"سلام"}',
+    }), tgEnv(), new Date(), fetchFn);
+  assert.equal(r.status, 200);
+  assert.equal(seen.url,
+    "https://api.telegram.org/bot123456:REALTOKEN/sendMessage");
+  assert.equal(new TextDecoder().decode(seen.init.body),
+    '{"chat_id":1,"text":"سلام"}');
+});
+
+test("tg: forwards file download path", async () => {
+  let url;
+  const fetchFn = async (u) => {
+    url = u;
+    return new Response("bytes", { status: 200 });
+  };
+  const r = await handleRequest(
+    tgReq("/tg/file/botshared-secret-value/photos/x.jpg"),
+    tgEnv(), new Date(), fetchFn);
+  assert.equal(r.status, 200);
+  assert.equal(url,
+    "https://api.telegram.org/file/bot123456:REALTOKEN/photos/x.jpg");
+});
+
+test("tg: rate limit returns 429", async () => {
+  const e = tgEnv({ TG_RATE_PER_MIN: "1" });
+  const fetchFn = async () => new Response("{}", { status: 200 });
+  const now = new Date();
+  const mk = () => tgReq("/tg/botshared-secret-value/getMe",
+    { method: "POST", body: "{}" });
+  assert.equal((await handleRequest(mk(), e, now, fetchFn)).status, 200);
+  assert.equal((await handleRequest(mk(), e, now, fetchFn)).status, 429);
+});
+
+test("tg: upstream failure is a clean 502 without secrets", async () => {
+  const r = await handleRequest(
+    tgReq("/tg/botshared-secret-value/getMe", { method: "POST", body: "{}" }),
+    tgEnv(), new Date(), async () => { throw new Error("boom REALTOKEN"); });
+  assert.equal(r.status, 502);
+  assert.ok(!(await r.text()).includes("REALTOKEN"));
+});
+
+test("health reports both surfaces without secrets", async () => {
+  const env = { ...mockEnv(), ...tgEnv() };
+  const r = await handleRequest(
+    new Request("https://example.workers.dev/health"), env);
+  assert.equal(r.status, 200);
+  const body = await r.text();
+  assert.ok(body.includes('"telegram_configured":true'));
+  assert.ok(!body.includes("REALTOKEN") && !body.includes(SECRET));
+});
+
+test("secrets are not interchangeable across surfaces", async () => {
+  const env = { ...mockEnv(), ...tgEnv() };
+  // TG secret must not open the AI surface
+  assert.equal((await handleRequest(
+    req(good, "shared-secret-value"), env)).status, 401);
+  // AI secret must not open the Telegram surface
+  const r = await handleRequest(
+    tgReq(`/tg/bot${SECRET}/getMe`, { method: "POST", body: "{}" }),
+    env, new Date(), async () => new Response("{}", { status: 200 }));
+  assert.equal(r.status, 401);
 });

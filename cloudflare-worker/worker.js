@@ -1,22 +1,25 @@
-// telegram-bridge-ai — OpenAI-compatible proxy to Workers AI.
+// telegram-bridge — ONE Worker for both bridge proxies.
 //
-// Why this exists: the bridge daemon must never hold a Cloudflare API
-// token. This Worker calls the model through the internal AI binding
-// (env.AI), which needs no token in code or config. The only credential
-// the daemon holds is SHARED_SECRET: a random, single-purpose,
-// revocable secret whose compromise costs only this Worker's capped
-// free quota — never account access.
+// /ai/v1/chat/completions  OpenAI-compatible Workers AI fast path.
+//   The model is called through the internal AI binding (env.AI),
+//   which needs no Cloudflare API token anywhere. The daemon holds
+//   only AI_SHARED_SECRET: random, single-purpose, revocable; its
+//   compromise costs only this Worker's capped free AI quota.
 //
-// Bindings (see wrangler.toml / README.md):
-//   AI            Workers AI binding
-//   LIMITS        KV namespace for daily + per-minute counters
-//   SHARED_SECRET secret_text binding (never commit its value)
-//   MODEL         plain_text, forced server-side
-//   DAILY_CAP     plain_text, max model calls per UTC day
-//   RATE_PER_MIN  plain_text, max model calls per UTC minute
+// /tg/bot<secret>/<method> and /tg/file/bot<secret>/<file_path>
+//   Telegram Bot API proxy. The real bot token lives ONLY as the
+//   TELEGRAM_BOT_TOKEN Worker secret (set by the owner in the
+//   Cloudflare dashboard). The daemon sends TG_SHARED_SECRET in the
+//   token position; the Worker forwards to api.telegram.org with
+//   the real token. Compromise of TG_SHARED_SECRET costs only this
+//   bot's API access until rotated — not a Cloudflare credential.
 //
-// Message content is never logged. Errors return OpenAI-shaped JSON
-// without echoing request content or secrets.
+// The two shared secrets are deliberately distinct: leaking one
+// does not grant the other surface. Bindings: AI, LIMITS (KV rate
+// counters, ai:/tg: key prefixes), AI_SHARED_SECRET,
+// TG_SHARED_SECRET, TELEGRAM_BOT_TOKEN (secrets), MODEL, DAILY_CAP,
+// AI_RATE_PER_MIN, TG_RATE_PER_MIN (plain text).
+// Message content and tokens are never logged or echoed.
 
 const DEFAULT_MODEL = "@cf/qwen/qwen3.8-27b";
 const MAX_MESSAGES = 40;
@@ -102,23 +105,16 @@ export function extractText(result) {
   return "";
 }
 
-export async function handleRequest(request, env, now = new Date()) {
-  const url = new URL(request.url);
-  if (url.pathname === "/health" && request.method === "GET") {
-    return json(200, { ok: true });
-  }
-  if (url.pathname !== "/v1/chat/completions") {
-    return errorJson(404, "not found");
-  }
+export async function handleAiRequest(request, env, now = new Date()) {
   if (request.method !== "POST") {
     return errorJson(405, "method not allowed");
   }
-  if (!env.SHARED_SECRET || !env.AI || !env.LIMITS) {
+  if (!env.AI_SHARED_SECRET || !env.AI || !env.LIMITS) {
     return errorJson(500, "worker is not configured", "server_error");
   }
   const auth = request.headers.get("Authorization") || "";
   const presented = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  if (!(await secretMatches(presented, env.SHARED_SECRET))) {
+  if (!(await secretMatches(presented, env.AI_SHARED_SECRET))) {
     return errorJson(401, "unauthorized", "authentication_error");
   }
   const raw = await request.text();
@@ -134,12 +130,12 @@ export async function handleRequest(request, env, now = new Date()) {
   if (body.stream) return errorJson(400, "streaming is not supported");
 
   const dailyCap = clampInt(env.DAILY_CAP, 400, 1, 100000);
-  const ratePerMin = clampInt(env.RATE_PER_MIN, 20, 1, 10000);
+  const ratePerMin = clampInt(env.AI_RATE_PER_MIN, 20, 1, 10000);
   const day = now.toISOString().slice(0, 10);
   const minute = now.toISOString().slice(0, 16);
   const [minOk, dayOk] = await Promise.all([
-    bumpCounter(env.LIMITS, `min:${minute}`, ratePerMin, 180),
-    bumpCounter(env.LIMITS, `day:${day}`, dailyCap, 172800),
+    bumpCounter(env.LIMITS, `ai:min:${minute}`, ratePerMin, 180),
+    bumpCounter(env.LIMITS, `ai:day:${day}`, dailyCap, 172800),
   ]);
   if (!minOk) {
     return errorJson(429, "rate limit exceeded", "rate_limit_error", {
@@ -193,6 +189,106 @@ export async function handleRequest(request, env, now = new Date()) {
     ],
     usage: (result && result.usage) || null,
   });
+}
+
+// ---- Telegram Bot API proxy (/tg/...) ----
+
+const METHOD_RE = /^[A-Za-z][A-Za-z0-9_]{1,63}$/;
+const TG_MAX_BODY_BYTES = 64 * 1024 * 1024; // Bot API upload ceiling
+
+export function parseRoute(pathname) {
+  // Returns {kind:"method", secret, method} |
+  //         {kind:"file", secret, filePath} | null
+  let m = pathname.match(/^\/tg\/bot([^/]+)\/([^/]+)$/);
+  if (m && METHOD_RE.test(m[2])) {
+    return { kind: "method", secret: decodeURIComponent(m[1]), method: m[2] };
+  }
+  m = pathname.match(/^\/tg\/file\/bot([^/]+)\/(.+)$/);
+  if (m) {
+    const parts = m[2].split("/");
+    if (parts.some((p) => !p || p === "." || p === "..")) return null;
+    return {
+      kind: "file",
+      secret: decodeURIComponent(m[1]),
+      filePath: m[2],
+    };
+  }
+  return null;
+}
+
+export async function handleTgRequest(request, env, now = new Date(),
+                                    fetchFn = fetch) {
+  const url = new URL(request.url);
+  const route = parseRoute(url.pathname);
+  if (!route) return json(404, { ok: false, description: "not found" });
+  if (!env.TG_SHARED_SECRET || !env.LIMITS) {
+    return json(500, { ok: false, description: "worker is not configured" });
+  }
+  if (!(await secretMatches(route.secret, env.TG_SHARED_SECRET))) {
+    return json(401, { ok: false, description: "unauthorized" });
+  }
+  if (!env.TELEGRAM_BOT_TOKEN) {
+    return json(503, {
+      ok: false,
+      description: "TELEGRAM_BOT_TOKEN secret is not set on the worker",
+    });
+  }
+  const ratePerMin = clampInt(env.TG_RATE_PER_MIN, 600, 1, 100000);
+  const minute = now.toISOString().slice(0, 16);
+  if (!(await bumpCounter(env.LIMITS, `tg:min:${minute}`, ratePerMin, 180))) {
+    return json(429, { ok: false, description: "rate limit exceeded" },
+                { "Retry-After": "60" });
+  }
+
+  const upstream = route.kind === "method"
+    ? `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${route.method}`
+    : `https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${route.filePath}`;
+
+  const headers = {};
+  const ctype = request.headers.get("Content-Type");
+  if (ctype) headers["Content-Type"] = ctype;
+  let body;
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    body = await request.arrayBuffer();
+    if (body.byteLength > TG_MAX_BODY_BYTES) {
+      return json(413, { ok: false, description: "body too large" });
+    }
+  }
+  let resp;
+  try {
+    resp = await fetchFn(upstream, {
+      method: request.method,
+      headers,
+      body,
+    });
+  } catch {
+    return json(502, { ok: false, description: "upstream request failed" });
+  }
+  const outHeaders = {};
+  const rctype = resp.headers.get("Content-Type");
+  if (rctype) outHeaders["Content-Type"] = rctype;
+  const retryAfter = resp.headers.get("Retry-After");
+  if (retryAfter) outHeaders["Retry-After"] = retryAfter;
+  return new Response(resp.body, { status: resp.status, headers: outHeaders });
+}
+
+export async function handleRequest(request, env, now = new Date(),
+                                    fetchFn = fetch) {
+  const url = new URL(request.url);
+  if (url.pathname === "/health" && request.method === "GET") {
+    return json(200, {
+      ok: true,
+      ai: Boolean(env.AI),
+      telegram_configured: Boolean(env.TELEGRAM_BOT_TOKEN),
+    });
+  }
+  if (url.pathname === "/ai/v1/chat/completions") {
+    return handleAiRequest(request, env, now);
+  }
+  if (url.pathname.startsWith("/tg/")) {
+    return handleTgRequest(request, env, now, fetchFn);
+  }
+  return errorJson(404, "not found");
 }
 
 export default {

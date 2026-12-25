@@ -10,6 +10,7 @@ Run:  python3 -m unittest tests.test_bridge -v
   or: python3 tests/test_bridge.py
 """
 import importlib.util
+import base64
 import json
 import os
 import pathlib
@@ -1919,6 +1920,7 @@ class EncryptedStorageIntegrationTests(BridgeTestCase):
             os.environ, {"BRIDGE_STORAGE_KEY": self.storage_key})
         self.key_patch.start()
         self.addCleanup(self.key_patch.stop)
+        self.assertTrue(self.d.CFG.get("storage_encryption_enabled"))
 
     def test_worker_facing_request_file_remains_plaintext(self):
         path = self.d.QUEUE / "requests" / "worker-readable.json"

@@ -36,13 +36,20 @@ request text + recent history go to that provider.
 ## 2. Put the key ONLY in the daemon environment
 
 ```sh
-export FAST_PATH_API_KEY="<your key>"
+export FAST_PATH_API_KEY="<AI_SHARED_SECRET>"
+export TELEGRAM_PROXY_SECRET="<TG_SHARED_SECRET>"
 ```
+
+For the single Worker deployment, set `TELEGRAM_BOT_TOKEN` only as a
+Cloudflare Worker Secret. Never set it in the VM. Configure
+`TG_ALLOWED_USER_IDS` and `TG_ALLOWED_CHAT_IDS` as comma-separated numeric
+IDs matching `allowed_user_ids` and `allowed_chat_ids` in `config.json`.
+The Worker fails closed when both allowlists are empty.
 
 - Never in `config.json` (the validator rejects
   `fast_path_api_key` and friends), never in the hook script,
   never in git.
-- The variable must be present in the environment of the
+- Both variables must be present in the environment of the
   **daemon process**. On POSIX the daemon also accepts a `.fast-path.env`
   file next to the bridge, but only if it is a regular non-symlink file,
   owned by the daemon UID and mode `0600` or stricter. Use `umask 077`
@@ -51,16 +58,16 @@ export FAST_PATH_API_KEY="<your key>"
   into the daemon process through a protected launcher/task environment.
   A regular user environment variable is plaintext in the user profile.
 - In Muse Secure VM the daemon and worker run as the same root identity;
-  the worker can still read the file or environment. This is not a secret
-  isolation boundary. Use only a dedicated, revocable, low-quota Worker
-  secret. If the key is absent or unsafe, Fast Path stays off and Muse
+  the worker can still read both shared secrets from the daemon environment.
+  This is not a same-identity isolation boundary. The real Telegram bot
+  token remains only in the Cloudflare Worker Secret. If the key is absent or unsafe, Fast Path stays off and Muse
   remains available.
 
 ## 3. Configure (start in manual routing)
 
 Add to `config.json` (keep the file 0600; back it up first):
 
-Worker-proxy route:
+Single-Worker proxy route (AI and Telegram API; requires `AI_SHARED_SECRET`, `TG_SHARED_SECRET`, `TELEGRAM_BOT_TOKEN` Worker Secret, and the two Worker allowlist vars):
 
 ```json
 "fast_path_enabled": true,

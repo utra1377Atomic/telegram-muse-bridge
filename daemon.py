@@ -89,6 +89,43 @@ _TOKEN_RE = re.compile(r"\d+:[\w-]{30,}")
 PROTOCOL_VERSION = 1
 
 
+_REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5)
+
+
+def _read_text_with_retry(path, encoding="utf-8", errors=None):
+    """Path.read_text with bounded retry on PermissionError.
+
+    Same Windows sharing violation as _replace_with_retry, read side:
+    reading a queue/state file in the instant another process replaces
+    it (or an indexer/antivirus holds it) raises PermissionError even
+    though the file is fine milliseconds later (observed on Windows
+    CI reading request JSON). Genuine permission errors still raise
+    after the bounded delays (~1.2s total) -- never swallowed, so a
+    real ACL problem stays loud instead of masquerading as corrupt
+    or missing data."""
+    kwargs = {"encoding": encoding}
+    if errors is not None:
+        kwargs["errors"] = errors
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            return Path(path).read_text(**kwargs)
+        except PermissionError:
+            time.sleep(delay)
+    return Path(path).read_text(**kwargs)
+
+
+def _read_bytes_with_retry(path):
+    """Path.read_bytes with the same bounded sharing-violation retry."""
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            return Path(path).read_bytes()
+        except PermissionError:
+            time.sleep(delay)
+    return Path(path).read_bytes()
+
+
+
+
 def load_config(path=CONFIG_PATH):
     """Load config. A missing file yields defaults (validate_config() then
     fails loudly in main); a present-but-malformed file is FATAL -- never
@@ -97,7 +134,7 @@ def load_config(path=CONFIG_PATH):
     path = Path(path)
     if path.exists():
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(_read_text_with_retry(path))
         except Exception as e:
             raise SystemExit(f"FATAL: config {path} is not valid JSON: {e}. "
                              "Fix it (see config.example.json) and restart.")
@@ -465,8 +502,6 @@ def _fsync_dir(dir_path):
         os.close(fd)
 
 
-_REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5)
-
 
 def _replace_with_retry(src, dst):
     """os.replace with bounded retry on PermissionError.
@@ -532,24 +567,24 @@ def load_json_status(path, default=None):
     """Three-state JSON load: ("missing"|"ok"|"corrupt", value).
     Callers that must not confuse "no file yet" with "file is broken"
     (state, cancelled, thinking, drafts) use this instead of load_json,
-    whose silent default once turned corruption into data loss."""
+    whose silent default once turned corruption into data loss.
+
+    A PermissionError that survives the sharing-violation retry is
+    RAISED, not reported as "corrupt": the file may be perfectly
+    valid behind a real ACL problem, and quarantining/rebuilding it
+    as corrupt would destroy good state. Callers on critical paths
+    fail loudly; the error is logged here first so it is never
+    silently swallowed either way."""
     path = Path(path)
-    text = None
-    for delay in (0.01, 0.02, 0.05, 0.1, 0.2):
-        try:
-            text = path.read_text(encoding="utf-8")
-            break
-        except FileNotFoundError:
-            return "missing", default
-        except PermissionError:
-            # Transient Windows sharing violation (see
-            # _replace_with_retry): retry before calling it corrupt,
-            # or a momentarily-locked request file reads as "gone"
-            # and its terminal state is never written.
-            time.sleep(delay)
-        except Exception:
-            return "corrupt", default
-    if text is None:
+    try:
+        text = _read_text_with_retry(path)
+    except FileNotFoundError:
+        return "missing", default
+    except PermissionError:
+        log(f"ERROR: cannot read {path} (permission denied after "
+            "sharing-violation retries); not treating it as corrupt")
+        raise
+    except Exception:
         return "corrupt", default
     try:
         return "ok", json.loads(text)
@@ -1862,9 +1897,22 @@ def _history_tail_lines(n, chat_id, thread):
     window = 65536
     while True:
         start = max(0, size - window)
-        with open(HISTORY, "rb") as f:
-            f.seek(start)
-            raw = f.read()
+        # Bounded sharing-violation retry (Windows): history.jsonl is
+        # atomically replaced by cleanup/rotation, and a read landing
+        # in that instant must not raise into the request path. A
+        # permission error that survives the retry still raises.
+        for delay in _REPLACE_RETRY_DELAYS:
+            try:
+                with open(HISTORY, "rb") as f:
+                    f.seek(start)
+                    raw = f.read()
+                break
+            except PermissionError:
+                time.sleep(delay)
+        else:
+            with open(HISTORY, "rb") as f:
+                f.seek(start)
+                raw = f.read()
         text = raw.decode("utf-8", errors="replace")
         lines = text.splitlines()
         if start > 0 and lines:
@@ -1965,7 +2013,7 @@ def _history_add_locked(role, text, chat_id=None, thread=None):
         os.chmod(HISTORY, 0o600)
         # Cap/rotate: keep the newest lines once the file grows large.
         if HISTORY.stat().st_size > 1024 * 1024:
-            lines = HISTORY.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = _read_text_with_retry(HISTORY, errors="replace").splitlines()
             if len(lines) > _HISTORY_MAX_LINES:
                 _rewrite_history(lines[-(_HISTORY_MAX_LINES // 2):])
     except Exception:
@@ -1984,7 +2032,7 @@ def _cleanup_history_locked():
             return 0
         cutoff = time.time() - int(CFG.get("history_retention_days", 30)) * 86400
         keep = []
-        for x in HISTORY.read_text(encoding="utf-8", errors="replace").splitlines():
+        for x in _read_text_with_retry(HISTORY, errors="replace").splitlines():
             try:
                 e = json.loads(x)
             except Exception:
@@ -2765,7 +2813,7 @@ def status_text():
             f"lease: {CFG.get('lease_seconds', 300)}s, hook: {CFG.get('hook_interval_seconds', 5)}s"]
         return "\n".join(lines)
     hb = None
-    try: hb = int((BRIDGE / "heartbeat").read_text().strip())
+    try: hb = int(_read_text_with_retry(BRIDGE / "heartbeat").strip())
     except Exception: pass
     age = max(0, int(now) - hb) if hb else None
     claims = count("claims", "*.claim")
@@ -5069,8 +5117,8 @@ def _write_instance_info(fh):
 
 def _remove_own_pidfile():
     try:
-        first = (BRIDGE / "daemon.pid").read_text(
-            encoding="utf-8").splitlines()[0].strip()
+        first = _read_text_with_retry(
+            BRIDGE / "daemon.pid").splitlines()[0].strip()
         if int(first) == os.getpid():
             (BRIDGE / "daemon.pid").unlink(missing_ok=True)
     except Exception:

@@ -19,7 +19,7 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-MAGIC = b"TBENC\\x01"
+MAGIC = b"TBENC" + bytes((1,))
 VERSION = 1
 ALGORITHM = "AES-256-GCM"
 KEY_ENV = "BRIDGE_STORAGE_KEY"

@@ -551,7 +551,9 @@ def _queue_encryption_kind(path):
     area = rel.parts[0]
     if area not in {"replies", "outbound", "failed", "drafts"}:
         return None
-    # One domain across daemon-owned queue folders: records are moved\n    # between replies/outbound/failed during normal lifecycle transitions.\n    return "queue-json"
+    # One domain across daemon-owned queue folders: records move between
+    # replies/outbound/failed during normal lifecycle transitions.
+    return "queue-json"
 
 
 def _storage_key():
@@ -605,7 +607,13 @@ def load_json_status(path, default=None):
     path = Path(path)
     kind = _queue_encryption_kind(path)
     try:
-        raw = _read_bytes_with_retry(path)
+        if kind:
+            raw = _read_bytes_with_retry(path)
+        else:
+            # Preserve the established text-read retry contract for
+            # plaintext operational state and worker-facing request JSON.
+            text = _read_text_with_retry(path)
+            raw = text.encode("utf-8")
     except FileNotFoundError:
         return "missing", default
     except PermissionError:

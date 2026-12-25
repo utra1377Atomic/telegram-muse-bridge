@@ -1460,8 +1460,6 @@ def send_file(chat_id, kind, file_path, caption=None, thread=None,
                         if isinstance(file_path, dict) else None)
     if owned_descriptor is not None:
         try:
-            if not CFG.get("storage_encryption_enabled", False):
-                raise ValueError("daemon-owned Outbox encryption requires storage_encryption_enabled")
             fh, size, owned_name = outbox_store.open_stream(
                 owned_descriptor, QUEUE, _storage_key())
             p = Path(owned_name)
@@ -5202,8 +5200,40 @@ def _deliver_attachments_part(path, data, st, rid, chat_id, thread, req,
                               should_cancel=lambda: is_cancelled(rid),
                               business_connection_id=business_connection_id)
             else:
+                # Legacy descriptors (file_path/path only) are migrated
+                # idempotently: ciphertext is fsynced first, then the
+                # versioned descriptor is persisted before any Telegram send.
+                descriptor = att.get("_outbox")
+                if descriptor is None:
+                    source = att.get("file_path") or att.get("path", "")
+                    source_path, source_error = validate_attachment_path(source)
+                    if source_error:
+                        return {"ok": False,
+                                "description": f"Outbox source rejected: {source_error}"}
+                    try:
+                        descriptor = outbox_store.prepare(
+                            source_path, QUEUE, _storage_key(), rid, i)
+                    except Exception as e:
+                        return {"ok": False,
+                                "description": f"Outbox encryption failed: {scrub(str(e))[:120]}"}
+                    att["_outbox"] = descriptor
+                    # Outbound normalization copies attachment dictionaries;
+                    # keep descriptors by stable slot in the source JSON.
+                    if isinstance(data, dict):
+                        slots = data.setdefault("_outbox_descriptors", {})
+                        slots[str(i)] = descriptor
+                        st["content_hash"] = _delivery_content_hash(data)
+                    if not _persist_delivery(path, data, rid):
+                        return {"ok": False,
+                                "description": "Outbox descriptor could not be durably persisted"}
+                else:
+                    try:
+                        outbox_store.validate_descriptor(descriptor, QUEUE)
+                    except Exception as e:
+                        return {"ok": False,
+                                "description": f"Outbox descriptor invalid: {scrub(str(e))[:120]}"}
                 r = send_file(chat_id, att.get("type", "document"),
-                              att.get("file_path") or att.get("path", ""),
+                              {"_daemon_owned": descriptor},
                               att.get("caption"), thread,
                               att.get("caption_parse_mode"),
                               should_cancel=lambda: is_cancelled(rid),

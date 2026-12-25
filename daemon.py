@@ -5220,11 +5220,17 @@ def _deliver_attachments_part(path, data, st, rid, chat_id, thread, req,
                     # Outbound normalization copies attachment dictionaries;
                     # keep descriptors by stable slot in the source JSON.
                     if isinstance(data, dict):
-                        if isinstance(data.get("attachments"), list):
-                            slots = data.setdefault("_outbox_descriptors", {})
-                            slots[str(i)] = descriptor
-                        else:
+                        slot = att.get("_outbox_slot")
+                        if slot == "top":
                             data["_outbox_top_level"] = descriptor
+                        elif isinstance(slot, str) and slot.startswith("attachment:"):
+                            slots = data.setdefault("_outbox_descriptors", {})
+                            slots[slot.split(":", 1)[1]] = descriptor
+                        else:
+                            # Reply attachments are shared dicts inside data.
+                            # Persisting the descriptor on the attachment
+                            # itself preserves the legacy reply schema.
+                            pass
                         st["content_hash"] = _delivery_content_hash(data)
                     if not _persist_delivery(path, data, rid):
                         return {"ok": False,
@@ -5501,7 +5507,8 @@ def outbound_attachments(data):
                 "file_id": data.get("file_id"),
                 "caption": data.get("caption"),
                 "caption_parse_mode": data.get("caption_parse_mode"),
-                "caption_entities": data.get("caption_entities")}
+                "caption_entities": data.get("caption_entities"),
+                "_outbox_slot": "top"}
         if isinstance(data.get("_outbox_top_level"), dict):
             item["_outbox"] = data["_outbox_top_level"]
         out.append(item)
@@ -5513,6 +5520,7 @@ def outbound_attachments(data):
             continue
         item = dict(att)
         item["file_path"] = item.get("file_path") or item.get("path", "")
+        item["_outbox_slot"] = f"attachment:{i}"
         if isinstance(descriptors.get(str(i)), dict):
             item["_outbox"] = descriptors[str(i)]
         out.append(item)

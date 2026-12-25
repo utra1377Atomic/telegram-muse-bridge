@@ -498,6 +498,33 @@ class QueueCapacityAndTTLTests(RecoveryTestCase):
         self.assertEqual(sorted(results), ["accepted", "backpressure"])
         self.assertEqual(len(self.queue_files("requests")), 1)
 
+    def test_cleanup_media_removes_only_stale_partial_files(self):
+        media_dir = self.d.QUEUE / "media"
+        media_dir.mkdir(exist_ok=True)
+        stale_partial = media_dir / ".orphan-download.tmp"
+        fresh_partial = media_dir / ".active-download.tmp"
+        valid_media = media_dir / "valid-document.pdf"
+        for path in (stale_partial, fresh_partial, valid_media):
+            path.write_bytes(b"fixture")
+        now = time.time()
+        old_time = now - 2 * 3600
+        os.utime(stale_partial, (old_time, old_time))
+        os.utime(valid_media, (old_time, old_time))
+        self.assertEqual(self.d.cleanup_media(ttl_days=7), 1)
+        self.assertFalse(stale_partial.exists())
+        self.assertTrue(fresh_partial.exists())
+        self.assertTrue(valid_media.exists())
+
+    def test_zero_media_retention_disables_partial_cleanup_too(self):
+        media_dir = self.d.QUEUE / "media"
+        media_dir.mkdir(exist_ok=True)
+        stale_partial = media_dir / ".orphan-download.tmp"
+        stale_partial.write_bytes(b"fixture")
+        old_time = time.time() - 2 * 3600
+        os.utime(stale_partial, (old_time, old_time))
+        self.assertEqual(self.d.cleanup_media(ttl_days=0), 0)
+        self.assertTrue(stale_partial.exists())
+
     def test_media_cache_usage_is_reported_in_status(self):
         cache_file = self.d.QUEUE / "media" / "status-fixture.bin"
         cache_file.write_bytes(b"x" * (1024 * 1024))

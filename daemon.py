@@ -2889,22 +2889,34 @@ def _delete_request_media(rid):
 
 
 def cleanup_media(ttl_days=7):
-    """Prune downloaded media older than ttl_days. ttl_days <= 0 DISABLES
-    time-based pruning entirely (it must never mean "delete everything
-    older than now")."""
+    """Prune old downloaded media and orphaned partial files.
+
+    ttl_days <= 0 disables all time-based pruning. A partial downloader
+    temp file older than one hour is considered orphaned: active downloads
+    have a much shorter enforced deadline. lstat avoids following symlinks.
+    """
     if not isinstance(ttl_days, (int, float)) or ttl_days <= 0:
         return 0
-    cutoff = time.time() - ttl_days * 86400
+    now = time.time()
+    cutoff = now - ttl_days * 86400
+    partial_cutoff = now - max(3600, _MEDIA_DOWNLOAD_DEADLINE * 2)
     removed = 0
     try:
         for f in (QUEUE / "media").glob("*"):
             try:
-                if f.is_file() and f.stat().st_mtime < cutoff:
+                st = f.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                is_partial = f.name.startswith(".") and f.name.endswith(".tmp")
+                if (is_partial and st.st_mtime < partial_cutoff) \
+                        or st.st_mtime < cutoff:
                     f.unlink(missing_ok=True)
                     removed += 1
-            except Exception:
-                pass
-    except Exception:
+            except FileNotFoundError:
+                continue
+            except OSError:
+                continue
+    except OSError:
         pass
     return removed
 

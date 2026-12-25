@@ -85,7 +85,7 @@ class WorkerSourceInvariants(unittest.TestCase):
         self.assertNotIn("LIMITS", self.src)
 
     def test_local_proxy_secret_file_is_gitignored(self):
-        with open(os.path.join(REPO_ROOT, ".gitignore"), encoding="utf-8") as fh:
+        with open(os.path.join(ROOT, ".gitignore"), encoding="utf-8") as fh:
             self.assertIn(".telegram-proxy.env", fh.read())
 
 

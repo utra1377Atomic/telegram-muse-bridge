@@ -26,6 +26,8 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FAKE_TOKEN = "123456789:" + "A" * 35
+# Deterministic test-only storage key for daemon-owned Outbox ciphertext.
+os.environ.setdefault("BRIDGE_STORAGE_KEY", base64.b64encode(b"outbox-test-key-32-bytes-value!!").decode("ascii"))
 USER = 111
 GROUP = -1001
 STRANGER = 999
@@ -64,6 +66,7 @@ def load_daemon(tmp, overrides=None):
     shutil.copy(ROOT / "bridge_config.py", tmp / "bridge_config.py")
     shutil.copy(ROOT / "storage_crypto.py", tmp / "storage_crypto.py")
     shutil.copy(ROOT / "delivery_intent.py", tmp / "delivery_intent.py")
+    shutil.copy(ROOT / "outbox_store.py", tmp / "outbox_store.py")
     cfg = dict(_BASE_CONFIG)
     cfg.update(overrides or {})
     (tmp / "config.json").write_text(json.dumps(cfg), encoding="utf-8")

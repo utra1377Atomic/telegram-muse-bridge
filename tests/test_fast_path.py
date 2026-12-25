@@ -40,6 +40,30 @@ import bridge_config as bc
 import fast_path as fp
 
 
+class ComplexityRoutingTests(unittest.TestCase):
+    def setUp(self):
+        d.CFG["fast_path_enabled"] = True
+        d.CFG["fast_path_routing"] = "auto"
+
+    def tearDown(self):
+        d.CFG["fast_path_enabled"] = False
+
+    def test_complex_ask_stays_on_muse_path(self):
+        rid, req = make_req("چرا آسمان آبی است؟ با دلیل کامل توضیح بده")
+        ok, _, reason = d._fast_eligible(req)
+        self.assertFalse(ok); self.assertEqual(reason, "complex_muse_path")
+
+    def test_explicit_fast_overrides_complexity(self):
+        rid, req = make_req("/fast چرا آسمان آبی است؟ توضیح بده")
+        ok, text, _ = d._fast_eligible(req)
+        self.assertTrue(ok)
+
+    def test_simple_ask_stays_fast(self):
+        rid, req = make_req("سلام، چطوری؟")
+        ok, _, _ = d._fast_eligible(req)
+        self.assertTrue(ok)
+
+
 class MockProvider:
     requires_key = True
 
@@ -50,7 +74,7 @@ class MockProvider:
         self._active = 0
         self.max_active = 0
 
-    def complete(self, messages):
+    def complete(self, messages, thinking=None, max_output_tokens=None):
         with self._lock:
             self.calls.append(messages)
             self._active += 1

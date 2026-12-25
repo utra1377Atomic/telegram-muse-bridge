@@ -2,7 +2,7 @@
 Only operation metadata is persisted; message bodies, tokens and media are not.
 An IN_FLIGHT call found after restart becomes AMBIGUOUS and is never replayed.
 """
-import contextlib, hashlib, json, os, threading, time, uuid
+import contextlib, hashlib, json, os, tempfile, threading, time, uuid
 _local = threading.local()
 _lock = threading.RLock()
 _path = None
@@ -49,6 +49,46 @@ def _append(event):
         finally:
             os.close(dfd)
 
+
+
+def compact():
+    """Atomically collapse the append-only journal to its latest event per op.
+
+    No operation tombstones are expired: deleting CONFIRMED/AMBIGUOUS keys
+    without proof that their source delivery can never reappear risks a
+    duplicate send. Retention is therefore intentionally indefinite.
+    """
+    with _lock:
+        _load()
+        if not _path:
+            raise RuntimeError("delivery intent journal is not configured")
+        parent = os.path.dirname(_path) or "."
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".delivery-intents.", suffix=".tmp", dir=parent)
+        tmp = tmp_name
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                for op in sorted(_latest):
+                    event = _latest[op]
+                    raw = (json.dumps(event, sort_keys=True,
+                                      separators=(",", ":")) + "\\n").encode()
+                    stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, _path)
+            if os.name != "nt":
+                dfd = os.open(parent, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+        return len(_latest)
 
 def _load():
     global _loaded, _latest

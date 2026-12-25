@@ -1,4 +1,63 @@
+## [Unreleased]
+
+- Add opt-in versioned AES-256-GCM encryption for daemon-owned queue JSON
+  (replies, outbound, failed, drafts) and history.jsonl, with restart-safe
+  per-file atomic migration from legacy plaintext.
+- Preserve the plaintext queue/requests contract because Muse reads those
+  files directly; raw downloaded media and staged outbox attachments are
+  also not encrypted in this first subset.
+- Require BRIDGE_STORAGE_KEY (base64 32 random bytes) when encryption is
+  enabled; wrong-key startup fails closed, authenticated tampering is treated
+  as corrupt, and same-UID isolation is not claimed.
+
 # Changelog
+
+## Worker proxy hardening — PR branch only, not deployed
+
+Integrated the operator-supplied single Worker source (`d2f19ea`) selectively
+into `feat/production-hardening-1.2.0`; did not merge the divergent source
+branch wholesale and did not deploy to Cloudflare.
+
+- Unified the Worker deployment as `telegram-bridge`, with Workers AI at
+  `/ai/v1` and Telegram proxy at `/tg`.
+- Added daemon proxy mode using `TELEGRAM_PROXY_SECRET`, Authorization
+  headers, timestamp/HMAC signatures and per-request nonces; the real
+  `TELEGRAM_BOT_TOKEN` remains a Worker Secret and is not placed in the
+  daemon URL.
+- Restricted Telegram methods, HTTP verbs, user/chat destinations, inbound
+  `getUpdates`, file IDs/paths and inline/callback/join capabilities.
+- Added per-minute/daily caps and fail-closed SQLite Durable Object state. Nonce replay, counters, update cursor and file/query capabilities are atomic within the single bot state object.
+- Added Worker abuse/regression tests, daemon signature tests, migration
+  documentation and a full-history Gitleaks CI job.
+
+The old deployed Worker (`d2f19ea`) is not modified. The new daemon proxy
+protocol is not compatible with that old Worker revision; a coordinated,
+operator-approved deployment is required. CI is the only evidence for
+branch code; no live Telegram/Cloudflare test is claimed.
+
+
+## Production-hardening branch — 2026-12-25
+
+Current branch: `feat/production-hardening-1.2.0`.
+Verified code commit: `3bc2eb2d3ac2755787fb0b8251df0aeed3462e6e`.
+CI run [#70](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51819544830)
+passed all nine OS/Python jobs (383 tests per matrix job).
+
+This branch adds atomic queue backpressure, seven-day unclaimed-request TTL
+with claim-lock fencing and active-media protection, aggregate media-cache
+limits, orphan partial cleanup, album redelivery recovery and typing
+indicator retry/liveness hardening. See
+[PRODUCTION_HARDENING_REPORT.md](PRODUCTION_HARDENING_REPORT.md).
+
+This is not a stable release: live Muse/Telegram and desktop acceptance
+remain open, and the same-root/plaintext and ambiguous-delivery limitations
+remain explicit.
+
+## [1.2.0-rc.1] - 2026-12-25
+
+Release candidate combining the Muse Secure VM runtime and optional Fast Path.
+See [RELEASE_NOTES.md](RELEASE_NOTES.md) and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
+
 
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
@@ -8,6 +67,118 @@ All notable changes to this project are documented here. The format follows
 > at-least-once delivery is guaranteed. Entries below describe behaviour verified by the local
 > mocked suites and the CI evidence named in
 > [TEST_REPORT.md](TEST_REPORT.md) — not live verification.
+
+### Aggregate media cache quota
+
+- Added a default 512 MiB aggregate media-cache ceiling with concurrent
+  in-flight reservations, in addition to the per-file download limit.
+- Cache pressure leaves requests pending and retries later without
+  consuming the media-download failure-attempt budget.
+- `/status` reports cache usage and configured limit.
+
+### Queue backpressure and request lifetime
+
+- Added a configurable queue ceiling (default 1,000 pending requests).
+  When full, the poller does not advance the Telegram update offset; the
+  current update remains pending at Telegram and is retried after capacity
+  frees. Capacity pressure is not treated as a poison update and is not
+  dead-lettered.
+- Added a configurable 7-day TTL for unclaimed requests. Active leases are
+  respected; expired requests are cancellation-tombstoned before archival,
+  retained in `queue/failed/` under existing retention, and any late worker
+  reply is suppressed.
+- `/status` reports queue capacity, expired request count and active
+  backpressure.
+
+### Typing indicator reliability
+
+- Telegram `sendChatAction(typing)` responses are now checked; API rejections
+  and request failures are visible in sanitized daemon logs rather than
+  silently ignored.
+- The renewal loop advances its last-success timestamp only after Telegram
+  confirms success, honors `retry_after`, uses bounded backoff, and recovers
+  from transient loop errors.
+- The renewal thread is checked for liveness on each new request and can be
+  restarted if it has stopped.
+- Added regression tests for API rejection, rate-limit backoff, renew timing,
+  reply-queued shutdown and renewal-loop survival.
+
+### Fast Path implementation (integrated into 1.2.0-rc.1)
+
+Opt-in zero-cost fast path (default OFF; old configs unchanged and
+still valid). In-daemon worker races the 5 s hook using the same
+claim protocol and reply chain; OpenAI-compatible providers
+(Cloudflare Workers AI / Groq / OpenRouter / local llama-server /
+custom), key only from `FAST_PATH_API_KEY` env, conservative
+eligibility, `/fast`//`/muse` manual routing, daily cap with UTC
+reset, 429/error/timeout fallback to Muse. Tests: **339**
+unittest (306 + 33 new) + 38 offline, PASS locally; CI not run
+(not pushed). Fast-path latency **NOT MEASURED** (no key) — see
+PERFORMANCE_REPORT.md; provider figures UNVERIFIED — see
+PROVIDER_COMPARISON.md. New docs: PROVIDER_COMPARISON.md,
+MIGRATION_GUIDE.md, PERFORMANCE_REPORT.md.
+
+### Muse Secure VM runtime integration (integrated into 1.2.0-rc.1)
+
+Muse Secure VM deployment. Tests on this branch: **305** unittest
+(120 + 49 + 65 + 44 + 16 new `tests/test_muse_runtime.py`) + 38 offline
+checks. Final branch [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115) (head `aab82e7`) passed
+all 9 jobs (history: run #29 failed the 3 Windows jobs on the WSL
+`bash` stub; CI #22/#23 cover the pre-branch tree, main CI #24 passed
+all 9 jobs). Runtime probe in a Secure VM
+(2026-12-25): harmless test hook registered disabled, dry run OK with
+workspace visible, adapter dry run `silent` with `pending=1` and no claim
+created (temporary queue, fake token; hook and test data removed),
+`api.telegram.org` egress verified (404 on invalid token), detached
+`setsid` process survived shell exit (PPID 1), guest systemd `running`
+with minimal `default.target` but user manager/bus not working and no
+system cron. Real worker wake, live Telegram end-to-end, PC-off
+operation, logout/sleep behaviour, 24/7 guarantee and VM-restart
+recovery remain **UNVERIFIED**; delivery remains neither exactly-once
+nor at-least-once (transient retry, ambiguous park for operator).
+
+### Added
+
+- Muse hook adapter `hooks/muse-hook.sh` (inline Bash contract:
+  `source "$HATCH_HOOK_RUNTIME"`, exactly one `silent`/`wake`,
+  `poll_interval_secs=5`, `script_timeout_secs=60`, read-only dry-run
+  branch because Muse dry runs do not isolate state, error wakes
+  rate-limited to 1/30 min). The hook owns the daemon — every poll
+  revives it, so no keepalive/cron — and claims one request per wake
+  (`MAX_WORKERS=1`, `LEASE=900`).
+- Fixed worker prompt `hooks/muse-worker-prompt.md` with explicit trust
+  boundary (`actor_trust`, forwarded/history/media as data, never reveal
+  token/config/secrets).
+- Idempotent installer `scripts/muse/install-muse.sh`
+  (`--check` read-only, `--uninstall` deletes nothing, never prints the
+  token, backs up existing `config.json`, locks it 0600, queue/outbox
+  0700).
+- Documentation set: `MUSE_SETUP.md`, `MUSE_TROUBLESHOOTING.md`,
+  `MUSE_SECURITY.md`, `MUSE_RECOVERY.md`,
+  `MUSE_RUNTIME_COMPATIBILITY.md`, `MUSE_TEST_MATRIX.md`,
+  `MUSE_LIMITATIONS.md`, with VERIFIED_OFFICIAL / VERIFIED_RUNTIME /
+  UNVERIFIED / BLOCKED / NOT_SUPPORTED evidence labels.
+- `tests/test_muse_runtime.py` (16 tests, MUSE-REG-001…008): check/dry-run
+  side-effect freedom, token-free config info, adapter silent/wake
+  mapping, outgoing scrubbing, attachment denylist variants,
+  conservative defaults, installer idempotence, static contract.
+- `actor_trust` marking for non-operator actors; central outgoing
+  payload scrubbing; attachment denylist extended to
+  backup/rotation/quarantine variants and key/credential files;
+  `status.json` carries no message content.
+
+### Changed
+
+- `inline_mode` default is now `"disabled"` (was `"echo"`); `"echo"` and
+  `"queue"` are explicit opt-ins. `config.example.json` updated to match.
+- Token storage for Muse: `config.json` (0600, folder 0700) as an
+  explicitly accepted limitation — hooks run without secrets and no
+  official secret injection into a long-lived daemon is verified. No
+  `WAKE_CMD` and no vault claim apply to the Muse deployment.
+- `hook_interval_seconds` is display-only in the Muse deployment; the
+  hook's `poll_interval_secs` is authoritative.
+- README/README.fa/INSTALL/SECURITY/RECOVERY_GUIDE/ARCHITECTURE/
+  TEST_REPORT/BUG_LEDGER updated for the Muse path and 305 tests.
 
 ## [1.1.0] - 2026-12-25
 

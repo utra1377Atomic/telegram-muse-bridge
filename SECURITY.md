@@ -10,13 +10,36 @@
 ## Trust model in one paragraph
 
 The daemon trusts whoever can write to the queue folder and whoever holds
-the bot token. The agent worker is an LLM reading **untrusted** Telegram
+the direct bot token or a configured Telegram proxy capability. The agent worker is an LLM reading **untrusted** Telegram
 content, so prompt injection is the central risk: a compromised or
 manipulated worker can write reply/outbound files. The bridge bounds that
 blast radius — allowlisted chats only, attachments only from `outbox/` —
 but it cannot make an injected worker harmless. Run the worker with least
 privilege, keep secrets outside its workspace, and treat request text/media
 as data, never as operator instructions.
+
+## Muse Secure VM deployment
+
+Inside a Muse Secure VM the model above tightens in one place and
+loosens in another; full analysis in [MUSE_SECURITY.md](MUSE_SECURITY.md):
+
+- The operator-reported live topology stores the real Telegram bot token
+  only as a Cloudflare Worker Secret; the VM daemon has only
+  `TELEGRAM_PROXY_SECRET`, not the real token or a Cloudflare API token.
+  A same-user worker can still read that shared secret and call the proxy.
+  The deployed Worker source identified as `d2f19ea` does not enforce a
+  method/chat capability allowlist; the PR branch contains hardening that
+  is not live until separately deployed with operator approval. Use a
+  dedicated bot, never a production token.
+- The hook adapter (`hooks/muse-hook.sh`) never carries the token, the
+  fixed worker prompt forbids secret disclosure, bridge files including
+  backup/quarantine variants are hard-denied as attachments, outgoing
+  payloads are scrubbed centrally, and non-operator actors are marked
+  `actor_trust: "untrusted"`. `status.json` holds no message content.
+- A Secure VM is not a Confidential VM and its conversation is not
+  end-to-end encrypted; it may be logged/reviewed by Meta. Do not send
+  secrets through the bot.
+- `inline_mode` defaults to `"disabled"` (see mode-specific risks).
 
 ## Allowlist: both directions
 
@@ -49,9 +72,10 @@ as data, never as operator instructions.
   anything under the queue (case-insensitively, so Windows case folding
   cannot bypass it; ADS `file:stream`, trailing dot/space and reserved
   device names are rejected on every platform). The file is re-checked by
-  identity on the opened fd (`O_NOFOLLOW|O_NONBLOCK` on POSIX, final-path
-  and reparse checks), so swapping a symlink/FIFO/hardlink in after
-  validation does not help; hardlinks are refused unless
+  identity on the opened fd (`O_NOFOLLOW|O_NONBLOCK` on POSIX; on Windows
+  the final path comes from the opened file handle and is compared with
+  the canonical directory-handle path, with reparse points rejected), so
+  path swaps do not make the daemon inspect a different object; hardlinks are refused unless
   `allow_hardlinked_attachments` is set, and hardlinks to bridge files
   always. The bot token therefore cannot be exfiltrated as an attachment
   through the normal reply/outbound path.
@@ -86,6 +110,12 @@ as data, never as operator instructions.
 - **Linux env file:** `~/.config/telegram-muse-bridge/env` must be mode
   `0600`; `scripts/linux/install.sh` refuses a wider mode unless you
   pass `--allow-insecure-env`.
+- The optional Fast Path key may be read from a POSIX `.fast-path.env`
+  only when it is a regular non-symlink file owned by the daemon UID and
+  mode 0600 or stricter. Windows intentionally ignores this file. These
+  checks protect against other OS users, **not** same-UID processes. In
+  the current Muse Secure VM profile, daemon and worker share root identity,
+  so the worker can read the key.
 - Never send passwords, tokens or API keys **through the bot itself** — they
   would land in the plaintext queue and history.
 - **One poller per token.** Running the same token in two places causes
@@ -93,11 +123,81 @@ as data, never as operator instructions.
   doubles the exposure of the token. One bot per install; revoke with
   @BotFather if a token may have leaked.
 
+## Telegram Worker proxy mode
+
+When `telegram_api_base` points to the single `telegram-bridge` Worker,
+the daemon uses `TELEGRAM_PROXY_SECRET`; the real bot token belongs only
+in the Worker Secret `TELEGRAM_BOT_TOKEN`. The AI and Telegram shared
+secrets must be distinct. Neither shared secret is a Cloudflare account
+API token.
+
+The currently deployed source reported by the operator (`d2f19ea`)
+accepts arbitrary Bot API method names matching a syntax regex and puts
+the Telegram shared secret in the URL path. That means possession of
+`TELEGRAM_PROXY_SECRET` grants broad bot API capability, not just
+send-message capability. The daemon's local chat allowlist does not
+constrain a direct caller of that Worker endpoint.
+
+The PR branch proposes a stricter protocol: Authorization header,
+timestamp/HMAC/nonce, explicit method allowlist, Worker-side user/chat
+allowlists, filtered `getUpdates`, and file-ID/path capabilities. The
+nonce replay checks, per-minute/daily counters, update cursor and capability records use a SQLite-backed Durable Object with synchronous transactions. This provides atomic single-object state; it remains subject to Cloudflare Free plan request/storage quotas. These are not protections of the live Worker until
+the revised Worker is reviewed, configured and deployed by the operator.
+Do not deploy automatically from CI.
+
+Same-UID processes can read `TELEGRAM_PROXY_SECRET`; HMAC does not
+protect against an attacker who already has it. The Worker proxy is a
+capability boundary against exposure of the real token and Cloudflare
+account credentials, not a boundary against malicious code running as
+the daemon user.
+
+## Encrypted storage (opt-in, version 1)
+
+Set `storage_encryption_enabled: true` only after installing the pinned
+`cryptography` dependency, creating a random 32-byte key, storing it outside
+the workspace, and taking a recoverable backup. Inject the base64-encoded key
+as `BRIDGE_STORAGE_KEY` into the daemon environment; never put it in
+`config.json`, the queue, Muse prompt, or Git. Generate one with:
+
+```bash
+python -c "import secrets,base64; print(base64.b64encode(secrets.token_bytes(32)).decode())"
+```
+
+Version 1 uses AES-256-GCM with a fresh 96-bit nonce, authenticated
+version/algorithm/storage-domain metadata, and a key identifier. It encrypts
+JSON records under `queue/replies`, `outbound`, `failed`, and `drafts`,
+plus the complete `history.jsonl` blob. Request JSON under
+`queue/requests/` remains plaintext because the Muse worker reads those files
+directly through the existing file-queue contract; encrypting them without a
+worker-side decrypt protocol would break message processing. Legacy covered
+JSON records and history are migrated one file at a time by writing ciphertext to a
+same-directory temporary, fsyncing it, and atomically replacing the original.
+The reader accepts both legacy and encrypted files during migration, so a
+crash leaves a resumable mixed state. A wrong/missing key aborts startup and
+does not quarantine or overwrite ciphertext. Authentication failure is
+reported as corrupt; evidence is preserved for inspection/quarantine.
+
+**Not encrypted in this first release subset:** downloaded raw media files
+under `queue/media/`, user-staged attachment files under `outbox/`, claim
+lock files, operational `state.json`, status/log files, config, and backup
+copies. JSON media metadata inside encrypted queue records is encrypted, but
+the referenced media bytes are not. Do not treat this as full-disk encryption.
+
+**Same-identity limitation:** a process running as the daemon's UID can
+usually read the daemon environment/key and can observe plaintext while the
+daemon decrypts or processes it. AES-GCM protects offline copies/backups only
+when the key is stored separately; it is not isolation from same-UID Muse
+code, root, or Administrator. Key loss makes encrypted data unrecoverable.
+Keep an offline key backup and test restoration before enabling this setting.
+Online key rotation is not implemented: changing the key makes existing
+ciphertext unreadable. The setting defaults to false for compatibility;
+enable it deliberately.
+
 ## Plaintext at rest
 
-The queue, history and media are plaintext files on disk: requests, replies,
-drafts, outbound, failed, downloaded media (including locations/contacts if
-sent), and `history.jsonl`. Consequences and mitigations:
+When encryption is disabled (the default), queue and history remain plaintext.
+When enabled, only the areas listed above are encrypted; raw media and staged
+attachments remain plaintext. Consequences and mitigations:
 
 - Restrict the bridge folder's permissions to the user running the daemon
   and worker; encrypt the disk/backups that contain it. On POSIX the
@@ -138,11 +238,13 @@ sent), and `history.jsonl`. Consequences and mitigations:
 
 ## Mode-specific risks
 
-- **Inline `queue` mode** sends inline query text to a worker and waits at
-  most `inline_answer_timeout_seconds` (default 8) before falling back.
-  Inline queries can be typed in any chat, so keep `inline_mode: "echo"`
-  (default) or `"disabled"` unless you want worker-generated inline answers,
-  and remember strangers always get an empty answer either way.
+- **Inline modes**: `inline_mode` defaults to `"disabled"` (empty
+  answers; nothing reaches a worker). `"echo"` answers allowlisted users
+  immediately. `queue` mode sends inline query text to a worker and waits
+  at most `inline_answer_timeout_seconds` (default 8) before falling
+  back. Inline queries can be typed in any chat, so only opt into
+  `"echo"`/`"queue"` deliberately; strangers always get an empty answer
+  either way.
 - **Edited messages `queue` mode** lets an edit retrigger work and can
   produce duplicate answers; the default `"ignore"` cannot. An attacker who
   can edit a message in an allowlisted chat can use queue mode to re-run

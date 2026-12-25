@@ -1,0 +1,27 @@
+# telegram-bridge — one Worker for Workers AI and Telegram Bot API proxy.
+# Secret values are configured only in Cloudflare; never commit them.
+name = "telegram-bridge"
+main = "worker.js"
+compatibility_date = "2025-12-01"
+workers_dev = true
+
+[ai]
+binding = "AI"
+
+[[durable_objects.bindings]]
+name = "STATE"
+class_name = "BridgeState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BridgeState"]
+
+[vars]
+MODEL = "@cf/qwen/qwen3.8-27b"
+DAILY_CAP = "400"
+AI_RATE_PER_MIN = "20"
+TG_RATE_PER_MIN = "600"
+TG_DAILY_CAP = "10000"
+# Required, comma-separated numeric IDs copied from daemon allowed_user_ids / allowed_chat_ids.
+TG_ALLOWED_USER_IDS = ""
+TG_ALLOWED_CHAT_IDS = ""

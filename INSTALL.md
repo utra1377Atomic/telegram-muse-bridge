@@ -11,8 +11,10 @@
 
 ## Prerequisites
 
-- Python **3.11 or newer**. No third-party packages: the daemon uses only
-  the standard library.
+- Python **3.11 or newer**.
+- Install the pinned dependency with `python -m pip install -r requirements.txt`.
+  It is required by the versioned storage-encryption module even when
+  encryption is disabled.
 - Linux supervisor path: **systemd 240+** (user manager) for
   `scripts/linux/install.sh`, or cron for the keepalive-only variant.
   macOS: daemon + hook run as plain Python (POSIX locking); there is no
@@ -24,11 +26,49 @@
   numeric Telegram user id (a number, not your username).
 - An agent runtime that can run a hook every 5 seconds, parse one JSON
   object from its stdout, and wake a worker only when `"wake": true`
-  (Muse hooks, or an equivalent scheduler + `WAKE_CMD`, see below).
+  (or an equivalent scheduler, see below). **Muse Secure VM
+  is a separate path** with its own contract (`silent`/`wake`, no
+  `WAKE_CMD`, no vault — see "Muse Secure VM" below and
+  [MUSE_SETUP.md](MUSE_SETUP.md)).
 - **One poller per bot token.** Never run the same token in two checkouts,
   two runtimes, or a laptop plus a server at the same time: Telegram returns
   `409 Conflict`, offsets fight, and messages are lost or duplicated. Create
   a separate bot per install.
+
+## Muse Secure VM (separate path)
+
+If you are installing inside a Muse Secure VM, do **not** follow the
+generic hook/keepalive steps below. The Muse deployment is:
+
+1. `bash scripts/muse/install-muse.sh --allowed-user-id <NUMERIC_ID>`
+   (idempotent; creates/backups `config.json`, locks it 0600, creates
+   queue/outbox 0700, validates read-only).
+2. Put a **dedicated** bot's token in `config.json` yourself (never a
+   production token, never pasted into chat). Hooks run without secrets
+   and no vault/secret injection for the daemon is verified — this is an
+   accepted limitation, see [MUSE_SECURITY.md](MUSE_SECURITY.md).
+   `inline_mode` stays `"disabled"` by default.
+   `hook_interval_seconds` in config is **display-only** here; the hook's
+   `poll_interval_secs` (5) is authoritative.
+3. Register the hook through chat (UI registration is not documented):
+   id `telegram-queue-wake`, script = contents of `hooks/muse-hook.sh`
+   (inline Bash), prompt = `hooks/muse-worker-prompt.md` verbatim,
+   `poll_interval_secs=5`, `script_timeout_secs=60`. It starts disabled.
+   There is **no `WAKE_CMD`** and no keepalive/cron in this deployment:
+   every 5 s poll revives the daemon and claims at most one request
+   (`MAX_WORKERS=1`, `LEASE=900`); idle polls end `silent`.
+4. Dry-run before enabling (must report the read-only check, claim
+   nothing; Muse dry runs do not isolate script state, hence the
+   adapter's read-only dry-run branch), then enable and first-test with
+   the dedicated test bot only.
+
+Full walkthrough with expected output: [MUSE_SETUP.md](MUSE_SETUP.md).
+Verified so far in a Secure VM (2026-12-25): hook registration disabled,
+dry run `silent` with no claim, workspace visible from the hook,
+Telegram egress, detached-process survival. Not verified: real worker
+wake, live Telegram end-to-end, PC-off operation, VM restart recovery
+([MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md),
+[MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md)).
 
 ## 1. Configure
 
@@ -44,6 +84,15 @@ chmod 600 config.json        # Linux/macOS; on Windows install-task.ps1
 
 Then edit `config.json`:
 
+For encrypted queue/history storage, generate a random key and inject it
+through the daemon's protected environment as `BRIDGE_STORAGE_KEY` (base64
+of 32 random bytes). Only then set `storage_encryption_enabled` to `true`.
+Do not store the key in `config.json` or the Muse workspace. Migration starts
+after the daemon obtains its single-instance lock and proceeds atomically
+per file; keep a backup and do not disable encryption after migration without
+an explicit decrypt/export procedure. See [SECURITY.md](SECURITY.md#encrypted-storage-opt-in-version-1)
+for exact coverage and limitations.
+
 - `allowed_user_ids`: your numeric id as a **JSON number**, e.g.
   `[111222333]`. A string (`"111222333"`) is rejected, and the example value
   `123456789` must be replaced with your own id.
@@ -52,7 +101,11 @@ Then edit `config.json`:
 - Token: prefer keeping it out of the file entirely — store it in your
   runtime's secure vault / secret store and inject it as the
   `TELEGRAM_BOT_TOKEN` environment variable for both the daemon and the
-  hook/keepalive. If you do put it in `config.json` (`bot_token`), replace
+  hook/keepalive. **Exception — Muse Secure VM:** hooks run without
+  secrets and there is no verified vault/secret-injection path for the
+  daemon, so the token lives in `config.json` (0600, folder 0700) as an
+  explicitly accepted limitation (a same-user worker can read it; use a
+  dedicated bot — see [MUSE_SECURITY.md](MUSE_SECURITY.md)). If you do put it in `config.json` (`bot_token`), replace
   the placeholder completely and keep the file private (`chmod 600` /
   restricted ACL); it is plaintext on disk and must never be committed.
 - `attachment_root` (default `outbox`): copy files you want the worker to
@@ -62,7 +115,8 @@ Then edit `config.json`:
   `max_workers` (2), `lease_seconds` (300), `hook_interval_seconds` (5),
   `history_limit`/`history_char_cap` (4/600), the retention days,
   `album_debounce_ms`/`album_max_items` (1200/10),
-  `edited_message_mode` (`"ignore"`), `inline_mode` (`"echo"`),
+  `edited_message_mode` (`"ignore"`), `inline_mode` (`"disabled"` by
+  default; `"echo"`/`"queue"` are opt-in),
   `inline_answer_timeout_seconds` (8), `streaming_enabled` /
   `draft_can_stop` (both `true`), `store_raw_updates` (`false`).
 
@@ -107,8 +161,9 @@ The hook implementation is `hooks/queue_wake.py` — portable Python
 
 ### Linux
 
-Register a hook in your agent runtime (on Muse: the hooks tools/UI) that
-runs every 5 seconds:
+Register a hook in your agent runtime that runs every 5 seconds
+(Muse Secure VM does not use this generic path — see the Muse section
+above):
 
 ```bash
 BRIDGE_DIR=/path/to/telegram-muse-bridge \
@@ -121,10 +176,10 @@ not in `config.json`. `hooks/hook-definition.example.json` is a template
 describing these semantics — it is not itself a registration; transcribe it
 into your runtime's format.
 
-For a runtime without JSON-stdout hooks, set `WAKE_CMD` instead (e.g.
-`WAKE_CMD='my-wake --flag'`): the same JSON is piped to that command on
-stdin, and if the command fails the claims are released. Never enable both
-wake paths at once — that wakes two workers for one claim.
+There is no `WAKE_CMD` mode: a runtime must consume the single JSON
+object on stdout (or, on Muse, use `hooks/muse-hook.sh`, whose wake
+path is the hook `silent`/`wake` contract). Register exactly one wake
+path — two paths wake two workers for one claim.
 
 ### Windows
 

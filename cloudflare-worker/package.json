@@ -1,0 +1,8 @@
+{
+  "name": "telegram-bridge",
+  "private": true,
+  "scripts": {
+    "test": "node --test worker.test.mjs"
+  },
+  "type": "module"
+}

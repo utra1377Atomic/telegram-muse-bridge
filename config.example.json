@@ -1,9 +1,12 @@
 {
+  "storage_encryption_enabled": false,
+  "delivery_intent_retention_days": 90,
   "allowed_user_ids": [
     123456789
   ],
   "allowed_chat_ids": [],
   "bot_token": "PUT_YOUR_BOT_TOKEN_HERE_OR_USE_TELEGRAM_BOT_TOKEN_ENV",
+  "telegram_api_base": "https://api.telegram.org",
   "queue_dir": "./queue",
   "attachment_root": "outbox",
   "history_limit": 4,
@@ -13,20 +16,24 @@
   "media_retention_days": 7,
   "failed_retention_days": 7,
   "max_workers": 2,
+  "max_pending_requests": 1000,
+  "request_ttl_seconds": 604800,
   "lease_seconds": 300,
   "hook_interval_seconds": 5,
   "album_debounce_ms": 1200,
   "album_max_items": 10,
   "edited_message_mode": "ignore",
-  "inline_mode": "echo",
+  "inline_mode": "disabled",
   "inline_answer_timeout_seconds": 8,
   "streaming_enabled": true,
   "draft_can_stop": true,
   "store_raw_updates": false,
   "thinking_text": "thinking...",
+  "thinking_indicator": "typing",
   "rich_rtl": false,
   "max_download_mb": 20,
   "max_upload_mb": 50,
+  "max_media_cache_mb": 512,
   "bot_commands": [
     {
       "command": "start",
@@ -52,5 +59,14 @@
   "delivery_transient_max_attempts": 60,
   "delivery_transient_max_seconds": 86400,
   "allow_hardlinked_attachments": false,
-  "game_url": ""
+  "game_url": "",
+  "fast_path_enabled": false,
+  "fast_path_provider": "cloudflare",
+  "fast_path_model": "",
+  "fast_path_base_url": "",
+  "fast_path_timeout_seconds": 20,
+  "fast_path_max_concurrency": 2,
+  "fast_path_max_output_tokens": 4096,
+  "fast_path_routing": "auto",
+  "fast_path_daily_request_cap": 150
 }

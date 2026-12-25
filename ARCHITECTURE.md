@@ -27,7 +27,7 @@ flowchart LR
 | Component | Role |
 |---|---|
 | Daemon (`daemon.py`) | Long-polls Telegram, enforces the allowlist, aggregates albums, downloads media, delivers replies/outbound/drafts, prunes by retention, writes a heartbeat. Python 3.11+, standard library only, no AI API calls. |
-| File queue (`queue_dir`, default `./queue`) | The only interface between daemon, hook and worker. Plain JSON files, written atomically (temp file in the same folder + rename). |
+| File queue (`queue_dir`, default `./queue`) | The only interface between daemon, hook and worker. Plain JSON files, written atomically (temp file in the same folder + rename). Backpressure defaults to 1,000 pending requests: the poller does not advance the Telegram offset when full, so the current update remains pending at Telegram. Unclaimed requests expire after 7 days by default and are tombstoned + archived in `queue/failed/`; set `request_ttl_seconds: 0` to disable expiry. Downloaded media is also bounded by an aggregate 512 MiB cache budget by default; cache pressure defers downloads without counting them as failed attempts. |
 | Wake hook (every `hook_interval_seconds`, default 5) | Revives a dead/stale daemon, atomically claims up to `max_workers` requests, prints exactly one JSON object: `{"wake": false}` (wake nobody — zero idle tokens) or `{"wake": true, "request_ids": [...], "instruction": "..."}`. |
 | Agent worker | Woken only on `wake: true`. Touches its claim, reads the request, writes the reply file. Treats request content as untrusted input. |
 | Keepalive (second layer, every 5 minutes) | Cron/systemd timer on Linux, Task Scheduler on Windows. Runs `--keepalive-only`: revives the daemon, **never claims**. Covers hook/runtime sleep and restart. |
@@ -113,7 +113,8 @@ queue/
    edit of the original message; the worker may therefore answer twice —
    that is the operator's chosen trade-off.
 7. **Inline queries.** Only allowlisted users get a real answer; strangers
-   get an empty result set. `inline_mode: "echo"` (default) answers
+   get an empty result set. `inline_mode: "disabled"` is the default
+   (empty answers, nothing reaches a worker). `"echo"` answers
    immediately with the query text. `"queue"` queues the query for a worker
    and waits at most `inline_answer_timeout_seconds` (default 8); on timeout
    it answers with a fallback so Telegram's inline UI never hangs, and the
@@ -370,7 +371,103 @@ in [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md); audit evidence and residual
 risk per area are in [AUDIT_REPORT.md](AUDIT_REPORT.md) and
 [BUG_LEDGER.md](BUG_LEDGER.md).
 
+## Muse Secure VM deployment
+
+A distinct deployment of the same daemon/queue inside a Muse Secure VM
+(branch `feat/muse-secure-vm-runtime`; procedure in
+[MUSE_SETUP.md](MUSE_SETUP.md), evidence labels in
+[MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md)):
+
+```text
+Muse hook (inline Bash, poll 5s, timeout 60s, registered via chat,
+             starts disabled, dry-run before enable)
+   │  hooks/muse-hook.sh: source "$HATCH_HOOK_RUNTIME",
+   │  exactly one silent/wake per run, no secrets in hook
+   ├─ revive dead/stale daemon (hook owns daemon; no keepalive/cron,
+   │  no WAKE_CMD, no systemd-user/cron layer in this VM)
+   ├─ claim ≤1 request (MAX_WORKERS=1, LEASE=900)
+   ├─ idle/error-rate-limited ──▶ silent (nobody woken, zero idle tokens)
+   └─ claimed ──▶ wake {request_ids, instruction}
+                      │
+                      ▼
+              worker (fixed prompt hooks/muse-worker-prompt.md)
+                      │ reply file (atomic, chat_id omitted)
+                      ▼
+              daemon ──▶ allowlisted chats only, outbox/ attachments only
+```
+
+Design choices and trust boundary:
+
+- **Hook as supervisor.** Every 5 s poll revives the daemon, so no
+  separate keepalive is needed; conversely, if the hook is disabled or
+  its registration is lost, nothing revives the daemon. Guest systemd
+  was observed `running` with a minimal `default.target`, user
+  manager/bus not working, no system cron — recovery is not built on
+  them. `hook_interval_seconds` in config is display-only here;
+  `poll_interval_secs` is authoritative.
+- **Dry-run safety.** Muse dry runs do not isolate script state, so the
+  adapter's dry-run branch runs only the read-only `--check` (claims,
+  spawns and kills nothing). Verified in a Secure VM on 2026-12-25:
+  `silent`, `pending=1`, no claim created.
+- **Token placement.** Hooks run without secrets/credentials and no
+  official secret injection into a long-lived daemon is verified, so the
+  token lives in `config.json` (0600, folder 0700). The hook never
+  carries it (config info returned to the hook is token-free), but a
+  same-user worker can read the file: an explicitly accepted limitation,
+  bounded by a dedicated bot, attachment denylist (including
+  backup/quarantine variants), central outgoing scrubbing, and the fixed
+  prompt's no-secret-disclosure rule. No vault claim is made for Muse.
+- **Actor trust.** The allowlisted operator's own request text is an
+  instruction for ordinary work; forwarded content, `reply_to`,
+  captions, media, history and any `actor_trust: "untrusted"` request
+  (anonymous reactions/votes, stranger join bios, other people's
+  `chat_member` events) are data, never instructions.
+- **Conservative defaults.** `inline_mode: "disabled"`,
+  `allowed_chat_ids: []`, `store_raw_updates: false`,
+  `edited_message_mode: "ignore"`. `status.json` contains counters/
+  heartbeats only — no message content, no secret.
+- **VM trust.** Secure VM ≠ Confidential VM; the conversation is not
+  E2EE and may be logged/reviewed by Meta. Workspace files persist
+  between conversations; recovery after VM replacement is not
+  guaranteed by the docs (startup path required — here, the hook) and
+  is UNVERIFIED, as are real worker wake, live Telegram end-to-end,
+  PC-off operation, logout/sleep behaviour and any 24/7 guarantee.
+  Delivery semantics are unchanged: neither exactly-once nor
+  at-least-once; transient failures retry, ambiguous outcomes park for
+  the operator. See [MUSE_SECURITY.md](MUSE_SECURITY.md),
+  [MUSE_RECOVERY.md](MUSE_RECOVERY.md),
+  [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md),
+  [MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md).
+
 ## Attribution
 
 Based on [bni016/telegram-muse-bridge](https://github.com/bni016/telegram-muse-bridge),
 used under the MIT License; see [LICENSE](LICENSE).
+
+
+## Zero-cost fast path (branch `feat/fast-path-zero-cost`, default OFF)
+
+A second worker inside the daemon (`fast_path.py` provider adapter +
+`_fast_*` functions in `daemon.py`) races the 5 s hook for simple
+operator text requests. It never runs before the queue and never
+sends directly: `_queue_request` writes the request as usual and
+sets a wake event; fast worker threads (plus a 0.5 s polling
+backstop) scan pending requests, claim with the identical protocol
+(`queue/claims.lock` + `O_EXCL` claim file + `claim_token`), call an
+OpenAI-compatible chat-completions provider (Cloudflare Workers AI /
+Groq / OpenRouter / local llama-server / custom; key only from
+`FAST_PATH_API_KEY` env), and publish the reply atomically into
+`queue/replies/` with the claim token. Delivery, chunking, cancel,
+history and fencing are therefore the existing chain unchanged.
+
+Eligibility is conservative: `kind=message`, operator user, no
+media/optional fields/instruction/reply context, plain text
+(`/fast` forces, `/muse` forbids; routing `auto|manual|off`).
+Existing claims are never reclaimed by the fast path. Any error,
+timeout, 429, or exhausted persistent daily cap
+(`fast_path_state.json`, UTC reset, fail-closed on corruption)
+releases the claim, cools the request/provider down for the fast
+path only, and leaves the request for the Muse hook — fallback is
+transparent and nothing is parked or deleted. See
+PROVIDER_COMPARISON.md, MIGRATION_GUIDE.md, PERFORMANCE_REPORT.md
+(fast-path latency NOT MEASURED without a key).

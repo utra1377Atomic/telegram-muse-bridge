@@ -1,7 +1,12 @@
 # Secrets and local config (never commit a bot token)
 config.json
 config.json.bak
+config.json.bak.*
 *.bak
+# Fast-path daily counter state (runtime only)
+fast_path_state.json
+.fast-path.env
+.telegram-proxy.env
 .env
 .env.*
 !.env.example
@@ -22,6 +27,9 @@ outbox/*
 !outbox/.gitkeep
 
 # Runtime state, history and logs (including rotations and atomic-write temps)
+status.json
+*.corrupt-*
+*.corrupt_marker
 state.json
 thinking.json
 history.jsonl

@@ -10,6 +10,7 @@ Run:  python3 -m unittest tests.test_bridge -v
   or: python3 tests/test_bridge.py
 """
 import importlib.util
+import base64
 import json
 import os
 import pathlib
@@ -25,6 +26,8 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FAKE_TOKEN = "123456789:" + "A" * 35
+# Deterministic test-only storage key for daemon-owned Outbox ciphertext.
+os.environ.setdefault("BRIDGE_STORAGE_KEY", base64.b64encode(b"outbox-test-key-32-bytes-value!!").decode("ascii"))
 USER = 111
 GROUP = -1001
 STRANGER = 999
@@ -60,6 +63,10 @@ def load_daemon(tmp, overrides=None):
     """Copy daemon.py into *tmp*, write config, import it isolated."""
     tmp = pathlib.Path(tmp)
     shutil.copy(ROOT / "daemon.py", tmp / "daemon.py")
+    shutil.copy(ROOT / "bridge_config.py", tmp / "bridge_config.py")
+    shutil.copy(ROOT / "storage_crypto.py", tmp / "storage_crypto.py")
+    shutil.copy(ROOT / "delivery_intent.py", tmp / "delivery_intent.py")
+    shutil.copy(ROOT / "outbox_store.py", tmp / "outbox_store.py")
     cfg = dict(_BASE_CONFIG)
     cfg.update(overrides or {})
     (tmp / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
@@ -314,6 +321,8 @@ class ConfigTests(BridgeTestCase):
         bad = [
             {"history_limit": -1}, {"history_char_cap": -1},
             {"max_download_mb": 0}, {"max_upload_mb": 0},
+            {"max_media_cache_mb": 32, "max_download_mb": 64},
+            {"max_media_cache_mb": 32}, {"max_media_cache_mb": 32769},
             {"max_workers": 0}, {"max_workers": 33},
             {"lease_seconds": 59}, {"lease_seconds": 86401},
             {"hook_interval_seconds": 0},
@@ -1093,6 +1102,8 @@ class InlineEditedTests(BridgeTestCase):
                                  "query": query}}
 
     def test_inline_echo_mode_answers_with_query_text(self):
+        # Default is now "disabled" (conservative); echo is opt-in.
+        self.reload({"inline_mode": "echo"})
         self.d.handle_update(self.inline("echo me"))
         (payload,) = self.api_payloads("answerInlineQuery")
         self.assertEqual(payload["inline_query_id"], "q1")
@@ -1290,6 +1301,8 @@ class ClaimHookTests(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="bridge-hook-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         shutil.copy(ROOT / "daemon.py", self.tmp / "daemon.py")
+        shutil.copy(ROOT / "bridge_config.py", self.tmp / "bridge_config.py")
+        shutil.copy(ROOT / "delivery_intent.py", self.tmp / "delivery_intent.py")
         (self.tmp / "config.json").write_text(json.dumps({
             "allowed_user_ids": [USER], "allowed_chat_ids": [GROUP],
             "bot_token": FAKE_TOKEN, "attachment_root": "outbox",
@@ -1355,10 +1368,23 @@ class ClaimHookTests(unittest.TestCase):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env=self.env) for _ in range(4)]
         payloads = []
-        for p in procs:
-            out, _err = p.communicate(timeout=30)
-            self.assertEqual(p.returncode, 0)
-            payloads.append(json.loads(out.strip()))
+        try:
+            # Keep all four contenders alive concurrently. Windows runners
+            # can be slow to start Python processes under load; the lock
+            # wait is bounded in production, but this test allows enough
+            # time for every contender to observe the same queue state.
+            for p in procs:
+                out, err = p.communicate(timeout=60)
+                self.assertEqual(
+                    p.returncode, 0,
+                    f"claim worker exited {p.returncode}; stdout={out!r}; "
+                    f"stderr={err!r}")
+                payloads.append(json.loads(out.strip()))
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.communicate(timeout=10)
         winners = [p for p in payloads if p.get("wake")]
         self.assertEqual(len(winners), 1, payloads)   # exactly one claimer
         self.assertEqual(winners[0]["request_ids"], [rid])
@@ -1792,5 +1818,255 @@ class Win32SignatureTests(unittest.TestCase):
         self.assertEqual(fake.CloseHandle.argtypes, [ctypes.c_void_p])
 
 
+class TypingIndicatorTests(BridgeTestCase):
+    def setUp(self):
+        super().setUp()
+        with self.d.thinking_lock:
+            self.d._typing_active.clear()
+        self.logs = []
+        self.d.log = lambda message: self.logs.append(str(message))
+
+    def _activate(self, rid="typing-test", chat_id=USER, thread=None):
+        now = time.monotonic()
+        with self.d.thinking_lock:
+            self.d._typing_active[rid] = {
+                "chat_id": chat_id, "thread": thread, "bcid": None,
+                "since": now - self.d._TYPING_GRACE_SECONDS - 1,
+                "last_sent": None, "next_try": 0.0,
+                "failures": 0, "in_flight": False}
+        return rid, now
+
+    def test_send_typing_reports_and_logs_telegram_rejection(self):
+        self.d.api = mock.MagicMock(return_value={
+            "ok": False, "error_code": 403,
+            "description": "Forbidden: bot was blocked by the user"})
+        ok, result = self.d._send_typing(USER, thread=12)
+        self.assertFalse(ok)
+        self.assertEqual(result["error_code"], 403)
+        self.assertEqual(self.d.api.call_args.args[0], "sendChatAction")
+        payload = self.d.api.call_args.args[1]
+        self.assertEqual(payload, {
+            "chat_id": USER, "action": "typing", "message_thread_id": 12})
+        self.assertTrue(any("typing action failed" in line for line in self.logs))
+
+    def test_typing_retries_after_failed_api_call_without_marking_it_sent(self):
+        rid, now = self._activate()
+        self.d.api = mock.MagicMock(return_value={
+            "ok": False, "error_code": 429,
+            "description": "Too Many Requests",
+            "parameters": {"retry_after": 6}})
+        self.assertEqual(self.d._typing_renew_once(now=now), 1)
+        state = self.d._typing_active[rid]
+        self.assertIsNone(state["last_sent"])
+        self.assertFalse(state["in_flight"])
+        self.assertGreaterEqual(state["next_try"], time.monotonic() + 5.5)
+        self.assertEqual(state["failures"], 1)
+        calls = self.d.api.call_count
+        self.assertEqual(
+            self.d._typing_renew_once(now=state["next_try"] - 0.1), 0)
+        self.assertEqual(self.d.api.call_count, calls)
+
+    def test_successful_typing_renews_only_after_the_previous_action_expires(self):
+        rid, now = self._activate()
+        self.d.api = mock.MagicMock(return_value={"ok": True, "result": True})
+        self.assertEqual(self.d._typing_renew_once(now=now), 1)
+        state = self.d._typing_active[rid]
+        self.assertIsNotNone(state["last_sent"])
+        self.assertEqual(state["failures"], 0)
+        self.assertEqual(state["next_try"], 0.0)
+        self.assertEqual(
+            self.d._typing_due_targets(
+                now=state["last_sent"] + self.d._TYPING_RENEW_SECONDS - 0.1), {})
+        self.assertIn(
+            (USER, None, None),
+            self.d._typing_due_targets(
+                now=state["last_sent"] + self.d._TYPING_RENEW_SECONDS + 0.1))
+
+    def test_typing_stops_when_a_reply_is_already_queued(self):
+        rid, now = self._activate()
+        self.write_queue("replies", {"text": "finished"}, rid)
+        self.assertEqual(self.d._typing_renew_once(now=now), 0)
+        self.assertNotIn(rid, self.d._typing_active)
+        self.d.api.assert_not_called()
+
+    def test_send_thinking_stores_target_and_ensures_live_renewal_thread(self):
+        with mock.patch.object(self.d, "_ensure_typing_thread") as ensure:
+            self.d.CFG["thinking_indicator"] = "typing"
+            self.d.send_thinking("request-1", USER, thread=7)
+        state = self.d._typing_active["request-1"]
+        self.assertEqual(state["chat_id"], USER)
+        self.assertEqual(state["thread"], 7)
+        self.assertFalse(state["in_flight"])
+        ensure.assert_called_once_with()
+
+    def test_thread_loop_survives_a_failed_renewal_pass(self):
+        sleep_calls = []
+        renew_calls = []
+
+        def fake_sleep(_seconds):
+            sleep_calls.append(1)
+
+        def fake_renew():
+            renew_calls.append(1)
+            if len(renew_calls) == 1:
+                raise RuntimeError("simulated transient failure")
+            raise SystemExit()
+
+        with mock.patch.object(self.d.time, "sleep", side_effect=fake_sleep), \
+             mock.patch.object(self.d, "_typing_renew_once",
+                                side_effect=fake_renew):
+            with self.assertRaises(SystemExit):
+                self.d._typing_renewal_loop()
+        self.assertEqual(len(sleep_calls), 2)
+        self.assertEqual(len(renew_calls), 2)
+        self.assertTrue(any("typing renewal loop recovered" in x
+                            for x in self.logs))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class EncryptedStorageIntegrationTests(BridgeTestCase):
+    config_overrides = {"storage_encryption_enabled": True}
+
+    def setUp(self):
+        super().setUp()
+        import base64
+        self.storage_key = base64.b64encode(bytes(range(32))).decode("ascii")
+        self.key_patch = mock.patch.dict(
+            os.environ, {"BRIDGE_STORAGE_KEY": self.storage_key})
+        self.key_patch.start()
+        self.addCleanup(self.key_patch.stop)
+        self.assertTrue(self.d.CFG.get("storage_encryption_enabled"))
+
+    def test_worker_facing_request_file_remains_plaintext(self):
+        path = self.d.QUEUE / "requests" / "worker-readable.json"
+        value = {"text": "Muse worker reads this directly", "chat_id": USER}
+        self.d.atomic_write(path, value)
+        raw = path.read_bytes()
+        self.assertFalse(self.d.storage_crypto.is_envelope(raw))
+        self.assertEqual(json.loads(raw.decode("utf-8")), value)
+
+    def test_missing_key_aborts_migration_before_touching_files(self):
+        path = self.d.QUEUE / "outbound" / "legacy-before-key.json"
+        path.write_text('{"text":"preserve"}', encoding="utf-8")
+        before = path.read_bytes()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BRIDGE_STORAGE_KEY", None)
+            with self.assertRaises(self.d.storage_crypto.StorageKeyMissing):
+                self.d.migrate_encrypted_storage()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_queue_json_is_encrypted_and_round_trips(self):
+        path = self.d.QUEUE / "replies" / "encrypted.json"
+        self.assertEqual(self.d._queue_encryption_kind(path), "queue-json",
+                         f"CFG={self.d.CFG!r} QUEUE={self.d.QUEUE} PATH={path}")
+        value = {"text": "private queue content", "chat_id": USER}
+        self.d.atomic_write(path, value)
+        raw = path.read_bytes()
+        self.assertTrue(self.d.storage_crypto.is_envelope(raw))
+        self.assertNotIn(b"private queue content", raw)
+        status, loaded = self.d.load_json_status(path, None)
+        self.assertEqual(status, "ok")
+        self.assertEqual(loaded, value)
+
+    def test_legacy_queue_record_migrates_atomically_on_read(self):
+        path = self.d.QUEUE / "outbound" / "legacy.json"
+        value = {"text": "legacy private reply"}
+        path.write_text(json.dumps(value), encoding="utf-8")
+        status, loaded = self.d.load_json_status(path, None)
+        self.assertEqual((status, loaded), ("ok", value))
+        self.assertTrue(self.d.storage_crypto.is_envelope(path.read_bytes()))
+
+    def test_encrypted_record_survives_normal_replies_to_failed_move(self):
+        source = self.d.QUEUE / "replies" / "move.json"
+        target = self.d.QUEUE / "failed" / "move.json"
+        value = {"text": "move without re-encryption"}
+        self.d.atomic_write(source, value)
+        source.replace(target)
+        status, loaded = self.d.load_json_status(target, None)
+        self.assertEqual((status, loaded), ("ok", value))
+
+    def test_wrong_key_preserves_ciphertext_and_fails_closed(self):
+        path = self.d.QUEUE / "outbound" / "wrong-key.json"
+        self.d.atomic_write(path, {"text": "never overwrite"})
+        before = path.read_bytes()
+        other = base64.b64encode(b"Z" * 32).decode("ascii")
+        with mock.patch.dict(os.environ, {"BRIDGE_STORAGE_KEY": other}):
+            with self.assertRaises(self.d.storage_crypto.StorageKeyMismatch):
+                self.d.load_json_status(path, None)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_tampered_queue_record_is_corrupt_not_plaintext(self):
+        path = self.d.QUEUE / "failed" / "tampered.json"
+        self.d.atomic_write(path, {"text": "tamper me"})
+        raw = bytearray(path.read_bytes())
+        raw[-1] ^= 1
+        path.write_bytes(raw)
+        status, value = self.d.load_json_status(path, None)
+        self.assertEqual(status, "corrupt")
+        self.assertIsNone(value)
+
+    def test_interrupted_encrypted_queue_write_preserves_previous_record(self):
+        path = self.d.QUEUE / "replies" / "atomic.json"
+        self.d.atomic_write(path, {"text": "old"})
+        before = path.read_bytes()
+        with mock.patch.object(self.d, "_replace_with_retry",
+                               side_effect=OSError("simulated write interruption")):
+            with self.assertRaises(OSError):
+                self.d.atomic_write(path, {"text": "new"})
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(path.parent.glob("*.tmp")), [])
+
+    def test_history_migrates_and_remains_encrypted(self):
+        legacy = b'{"role":"user","text":"old history","chat_id":111,"thread":null}' + bytes((10,))
+        self.d.HISTORY.write_bytes(legacy)
+        self.assertEqual(self.d._history_read_bytes(), legacy)
+        self.assertTrue(self.d.storage_crypto.is_envelope(
+            self.d.HISTORY.read_bytes()))
+        self.d.history_add("assistant", "new private history", USER, None)
+        encrypted = self.d.HISTORY.read_bytes()
+        self.assertTrue(self.d.storage_crypto.is_envelope(encrypted))
+        self.assertNotIn(b"new private history", encrypted)
+        self.assertIn(b"new private history", self.d._history_read_bytes())
+
+    def test_interrupted_legacy_migration_keeps_original_and_can_resume(self):
+        path = self.d.QUEUE / "outbound" / "interrupted-migration.json"
+        original = b'{"text":"still readable legacy"}'
+        path.write_bytes(original)
+        with mock.patch.object(self.d, "_replace_with_retry",
+                               side_effect=OSError("simulated crash before rename")):
+            with self.assertRaises(OSError):
+                self.d.load_json_status(path, None)
+        self.assertEqual(path.read_bytes(), original)
+        status, value = self.d.load_json_status(path, None)
+        self.assertEqual(status, "ok")
+        self.assertEqual(value, {"text": "still readable legacy"})
+        self.assertTrue(self.d.storage_crypto.is_envelope(path.read_bytes()))
+
+    def test_interrupted_history_replace_preserves_previous_ciphertext(self):
+        old = b'{"role":"user","text":"old"}' + bytes((10,))
+        self.d._history_write_bytes(old)
+        before = self.d.HISTORY.read_bytes()
+        with mock.patch.object(self.d.storage_crypto.os, "replace",
+                               side_effect=OSError("simulated crash before rename")):
+            with self.assertRaises(OSError):
+                self.d._history_write_bytes(b'{"role":"assistant","text":"new"}')
+        self.assertEqual(self.d.HISTORY.read_bytes(), before)
+        self.assertEqual(self.d._history_read_bytes(), old)
+
+    def test_staged_migration_resumes_after_partial_progress(self):
+        request = self.d.QUEUE / "outbound" / "migrate.json"
+        reply = self.d.QUEUE / "failed" / "already.json"
+        request.write_text('{"text":"old"}', encoding="utf-8")
+        self.d.atomic_write(reply, {"text": "already encrypted"})
+        self.d.HISTORY.write_text(
+            '{"role":"user","text":"history"}' + chr(10), encoding="utf-8")
+        result = self.d.migrate_encrypted_storage()
+        self.assertEqual(result["queue_files"], 1)
+        self.assertTrue(result["history"])
+        self.assertTrue(self.d.storage_crypto.is_envelope(request.read_bytes()))
+        self.assertTrue(self.d.storage_crypto.is_envelope(reply.read_bytes()))
+        second = self.d.migrate_encrypted_storage()
+        self.assertEqual(second, {"queue_files": 0, "history": False})

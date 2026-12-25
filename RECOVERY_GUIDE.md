@@ -26,9 +26,49 @@ what was fixed and what is still NOT TESTED: [AUDIT_REPORT.md](AUDIT_REPORT.md),
 >    resent automatically and may remain undelivered. Every manual replay
 >    or resend below can duplicate a message; check the chat first.
 
+## Media cache full
+
+The default `max_media_cache_mb` is 512 MiB. Check `/status` for current
+media-cache usage. If the cache is full, the daemon leaves affected requests
+in `media_pending` and retries after a short delay; it does not consume the
+media-download failure budget. Allow normal `media_retention_days` cleanup
+to run, or inspect old request/media files before manual removal. Do not
+delete files referenced by live requests. Increase the cache limit only when
+the host has sufficient free disk space.
+
+## Queue full / stale requests
+
+The default `max_pending_requests` is 1,000. When the request queue is
+full, the daemon applies backpressure: it does **not** advance the Telegram
+offset for the update that could not be queued, and it retries the same
+update after a short delay. Do not manually acknowledge or delete that
+update. Use `/status` to check `queue capacity`, let workers finish existing
+work, and verify pending count drops below the configured maximum.
+
+Unclaimed requests older than `request_ttl_seconds` (default 7 days) are
+cancelled and archived as `queue/failed/expired-request-<id>.json`.
+A live claim is not expired. The archive is retained under the normal
+failed-file retention policy. A late reply from an expired worker is
+suppressed by the cancellation tombstone. Set TTL to `0` only when
+indefinite queue retention is explicitly required and disk/age monitoring
+is in place.
+
 Exit codes: **78** = config/token/state/another-instance problem a
 supervisor must not restart-loop (fix the cause, start manually);
 **75** = transient startup failure worth a bounded retry; **0** = clean.
+
+> **Muse Secure VM:** the hook (5 s poll, `MAX_WORKERS=1`, lease 900 s)
+> owns the daemon — there is no keepalive/cron, and a fatal config will
+> be retried every poll until you disable the hook. Disable hook
+> `telegram-queue-wake` before hand-editing any state/queue file, then
+> `--check`, dry-run (read-only, claims nothing), re-enable. Muse
+> specifics (crash, VM restart/replacement, network, corrupt state,
+> stuck claim/lock, token compromise) are in
+> [MUSE_RECOVERY.md](MUSE_RECOVERY.md); symptoms in
+> [MUSE_TROUBLESHOOTING.md](MUSE_TROUBLESHOOTING.md). VM-restart, logout,
+> sleep and PC-off behaviour are UNVERIFIED — do not assume recovery
+> happened; verify hook state, `status.json` freshness and a test
+> message to the dedicated bot.
 
 ---
 
@@ -250,8 +290,8 @@ both with the same token.
 ## 9. Preventing duplicates
 
 - One poller per token; one daemon per folder (instance lock); register
-  exactly one wake hook and one keepalive path — never both wake paths
-  (JSON-stdout hook **and** `WAKE_CMD`) at once.
+  exactly one wake hook and one keepalive path — never two wake paths
+  at once (there is no `WAKE_CMD` mode).
 - Workers: touch `queue/claims/<id>.claim` immediately and at least every
   60 s; write replies atomically; write nothing if the request file has
   vanished (cancelled). An expired lease + a late reply is the classic
@@ -365,7 +405,8 @@ it yourself, never use the production bot/token for experiments:
 API entirely and need no network or real token:
 
 ```bash
-python3 -m unittest discover -s tests   # 278 tests
+python3 -m unittest discover -s tests   # 305 tests on this branch
+                                        # (278 pre-branch + 16 Muse runtime)
 python3 tests/test_offline.py           # 38 checks, ALL PASS expected
 ```
 

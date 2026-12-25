@@ -57,11 +57,39 @@ Full root-cause / reproduction / impact analysis per item:
 | D-7 | Real systemd user-manager verification | Deferred (NOT TESTED) | Units rendered + `systemd-analyze verify` locally and in CI only. | `Type=notify` watchdog restart / `StartLimitBurst` behaviour unverified live |
 | D-8 | macOS verification | Deferred (NOT TESTED) | CI matrix includes `macos-latest`, but no macOS run was executed from the audit environment; daemon identity verification there is weaker (no `/proc`). | macOS-specific behaviour unverified |
 
+## Muse Secure VM register (branch `feat/muse-secure-vm-runtime`)
+
+Regression items MUSE-REG-001…008, covered by
+`tests/test_muse_runtime.py` (16 tests; branch total **305** unittest +
+38 offline). Branch CI run #31 attempt 2 and run #32 green (9 jobs each); remediation pass added MUSE-REG-009…021 (305 tests). Runtime-probe evidence (Secure VM, 2026-12-25) and the
+four-level matrix: [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md). Real
+worker wake, live Telegram end-to-end, PC-off operation, logout/sleep,
+24/7 and VM-restart recovery remain NOT TESTED/UNVERIFIED; secret
+injection into the daemon is BLOCKED (token in `config.json` 0600/0700,
+same-user worker can read it — accepted limitation,
+[MUSE_SECURITY.md](MUSE_SECURITY.md)).
+
+| Bug ID | Title | File(s) | Description / fix | Status | Test | Residual risk |
+|---|---|---|---|---|---|---|
+| MUSE-REG-001 | Dry run / `--check` must have zero side effects | `hooks/muse-hook.sh`, `hooks/queue_wake.py` | Muse dry runs do not isolate script state, so a claiming adapter would really claim during dry run. Fix: adapter dry-run branch runs read-only `--check` only (counts pending, claims/spawns/kills nothing); placeholder token rejected. | Verified (mocked + runtime probe: dry run `silent`, `pending=1`, no claim) | `CheckModeTests`, `AdapterScriptTests::test_dry_run_claims_nothing` | Enabled-hook live polling/wake NOT TESTED |
+| MUSE-REG-002 | Hook/config info must not carry the token | `hooks/queue_wake.py` | Hooks run without secrets; returning `bot_token` in config info would leak it into hook output/logs. Fix: returned info asserted token-free. | Verified (mocked) | `CheckModeTests::test_load_bridge_config_has_no_token` | Token still readable by same-user worker from `config.json` (accepted) |
+| MUSE-REG-003 | Adapter must map queue JSON to Muse `silent`/`wake` contract | `hooks/muse-hook.sh` | Generic JSON-stdout/`WAKE_CMD` path does not fit Muse. Fix: adapter sources `$HATCH_HOOK_RUNTIME`, ends with exactly one `silent`/`wake`, `MAX_WORKERS=1`, `LEASE=900`, error wakes rate-limited 1/30 min, token never in output. | Verified (mocked, fake runtime; runtime probe dry-run silent) | `AdapterScriptTests` (idle silent, pending wake with ids, dry-run no claim) | Real worker wake NOT TESTED |
+| MUSE-REG-004 | Outgoing payloads must be scrubbed centrally | `daemon.py` | Token-shaped strings in text/caption/inline results could be sent to Telegram. Fix: central `_scrub_payload` over nested payloads before send. | Verified (mocked) | `OutgoingScrubTests` | Novel encodings by an injected worker may evade scrubbing |
+| MUSE-REG-005 | Attachment denylist missed backup/quarantine variants | `daemon.py` | `config.json.bak`, `daemon.log.1`, `*.corrupt-*`, `id_rsa`, `credentials.json`, `.env.local`, corrupt marker could be attached from outbox. Fix: denylist extended to those variants; normal files still allowed. | Verified (mocked) | `AttachmentDenylistTests` | Anything deliberately staged in `outbox/` remains sendable to allowlisted chats |
+| MUSE-REG-006 | Defaults too permissive for Muse deployment | `daemon.py`, `config.example.json` | `inline_mode: "echo"` let inline text reach answers by default. Fix: default `inline_mode: "disabled"`, `allowed_chat_ids: []`, `store_raw_updates: false`, `edited_message_mode: "ignore"`; example config matches. | Verified (mocked) | `DefaultConfigTests` | Opting into echo/queue reintroduces inline risk (documented) |
+| MUSE-REG-007 | Installer must be idempotent and never print token | `scripts/muse/install-muse.sh` | Re-running setup must not clobber config or leak the token; uninstall must not delete data. Fix: backup-before-touch, never overwrite existing `config.json`, 0600 lock, `--check` read-only, `--uninstall` prints steps and deletes nothing. | Verified (mocked/subprocess) | `InstallScriptTests` | Manual hook disable/daemon stop still operator steps |
+| MUSE-REG-008 | Adapter/prompt/installer contract drift | `hooks/muse-hook.sh`, `hooks/muse-worker-prompt.md`, `.gitignore` | Contract pieces (runtime source, dry-run branch, `actor_trust` trust boundary, runtime artifacts gitignored) could silently rot. Fix: static contract tests pin them. | Verified (static) | `StaticContractTests` | Static tests cannot prove live Muse behaviour |
+
 ## Counts
 
 - A–U: 21 items — 20 Verified/Fixed in code+docs, 1 Deferred by design (N).
 - Deferred register: D-1…D-8 above (D-5…D-8 are verification gaps, not
   code gaps; they must not be reported as PASS).
-- Tests: **278** (120 baseline + 49 input/recovery + 65
-  output/security + 44 supervisor/update/status) and `test_offline.py`
-  **ALL PASS** (38 checks), all with a mocked Telegram API.
+- Tests: **305** on branch `feat/muse-secure-vm-runtime` (120 baseline +
+  49 input/recovery + 65 output/security + 44 supervisor/update/status +
+  16 Muse runtime, MUSE-REG-001…008) and `test_offline.py` **ALL PASS**
+  (38 checks), all with a mocked Telegram API. Final branch [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115)
+  (head `aab82e7`) passed all 9 jobs; CI #22/#23 green are pre-branch
+  evidence and main CI #24 passed all 9 jobs.
+
+- Remediation pass (2026-12-25): Findings A–E fixed and regression-tested; see SECURITY_AUDIT.md / REMEDIATION_REPORT.md / FINAL_ENGINEERING_ASSESSMENT.md. Same-root worker token access remains an accepted, score-capping limitation.

@@ -12,14 +12,25 @@
 ممیزی: [AUDIT_REPORT.md](AUDIT_REPORT.md) ·
 باگ‌ها: [BUG_LEDGER.md](BUG_LEDGER.md) ·
 بازیابی: [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md) ·
-تست‌ها: [TEST_REPORT.md](TEST_REPORT.md)
+تست‌ها: [TEST_REPORT.md](TEST_REPORT.md) ·
+Muse Secure VM: ‏[MUSE_SETUP.md](MUSE_SETUP.md) ·
+[MUSE_SECURITY.md](MUSE_SECURITY.md) ·
+[MUSE_TROUBLESHOOTING.md](MUSE_TROUBLESHOOTING.md) ·
+[MUSE_RECOVERY.md](MUSE_RECOVERY.md) ·
+[MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md) ·
+[MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md) ·
+[MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md) · [PRODUCTION_HARDENING_REPORT.md](PRODUCTION_HARDENING_REPORT.md) · [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) · [RELEASE_NOTES.md](RELEASE_NOTES.md)
 
-> **وضعیت — اول این را بخوان**
+> **وضعیت — شاخه سخت‌سازی تولید (پیش‌انتشار، نه پایدار)**
 >
-> - رفتار روی Windows واقعی و جریان زنده سرتاسری تلگرام در محیط توسعه این پروژه تست نشده‌اند. مسیر Windows (keepalive با Task Scheduler و قفل نمونه با `msvcrt`) و جریان زنده بات را باید روی سیستم و حساب خودت بررسی کنی و بعد به آن‌ها تکیه کنی.
-> - **نه تحویل Exactly Once (دقیقاً یک بار) و نه تحویل At-least-once (دست‌کم یک بار) تضمین نمی‌شود.** خطاهای موقت و قابل‌تشخیص retry پایدار دارند و جلوگیری از ارسال تکراری در حد امکان انجام می‌شود، اما نتیجه‌های مبهم برای بررسی اپراتور متوقف و پارک می‌شوند و خودکار دوباره ارسال نمی‌شوند؛ در نتیجه بعضی پاسخ‌ها ممکن است از دست بروند یا تکراری شوند. جزئیات در [ARCHITECTURE.md](ARCHITECTURE.md) است.
-- موارد آگاهانه به تعویق افتاده: ذخیره توکن با DPAPI در ویندوز پیاده نشده (env var و کانفیگ متن ساده‌اند — [SECURITY.md](SECURITY.md))، TTL صف وجود ندارد (به‌جای آن مدیا هنگام تحویل/کنسل حذف و ورودی‌های بدون تاریخ منقضی می‌شوند)، تحویل سریالی است (آپلود طولانی پاسخ‌های بعدی را عقب می‌اندازد) و Widget آگاهانه پشتیبانی نمی‌شود.
-
+> - **شاخه فعلی:** `feat/production-hardening-1.2.0` با commit `3bc2eb2d3ac2755787fb0b8251df0aeed3462e6e`؛ بر پایه Muse runtime و Fast Path اختیاری.
+> - **CI شماره [۷۰](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51819544830) با موفقیت ۹ از ۹ Job را گذراند**: Ubuntu، Windows و macOS با Pythonهای 3.11، 3.12 و 3.13. در هر Job تعداد ۳۸۳ تست اجرا شد؛ skipهای مختص پلتفرم در `TEST_REPORT.md` ثبت شده‌اند.
+> - سخت‌سازی‌های جدید: backpressure اتمیک صف (پیش‌فرض ۱۰۰۰)، TTL هفت‌روزه‌ی درخواست‌های بدون claim با قفل مشترک claim و محافظت از دانلود مدیای فعال، سقف تجمیعی ۵۱۲ MiB برای cache مدیا، پاک‌سازی فایل موقت یتیم، بازیابی آلبوم هنگام پر بودن صف، اصلاح retry/liveness تایپینگ و اصلاحات قبلی لغو/پیوست/Worker.
+> - CI از API شبیه‌سازی‌شده تلگرام استفاده می‌کند. تست زنده با Test Bot، wake واقعی Muse، بازیابی restart VM، پذیرش Windows Desktop/Task Scheduler و تطبیق Worker دیپلوی‌شده با سورس هنوز تأیید نشده‌اند.
+> - **نه Exactly-once و نه At-least-once تضمین نمی‌شود.** نتیجه مبهم ممکن است برای بررسی اپراتور park شود؛ crash اطراف پذیرش پیام توسط تلگرام همچنان می‌تواند باعث گم‌شدن یا تکرار شود.
+> - در VM مستندشده Muse، daemon و worker هر دو هویت root دارند؛ مجوز فایل توکن را از worker جدا نمی‌کند. صف، تاریخچه و مدیا روی دیسک متن‌واضح‌اند.
+> - Fast Path پیش‌فرض خاموش است. مسیر remote متن و تاریخچه را از VM خارج می‌کند. محدودیت تعداد درخواست تضمین‌کننده صورتحساب نیست.
+> - این شاخه کاندید سخت‌سازی است؛ ادعای نمره ۹٫۵ یا آمادگی Production ندارد. `PRODUCTION_HARDENING_REPORT.md` و `RELEASE_CHECKLIST.md` را ببین.
 ## چطور کار می‌کند؟
 
 </div>
@@ -45,7 +56,7 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 - **یکی کردن آلبوم:** عکس/ویدیوهای یک آلبوم (`media_group_id`) با debounce ‏(`album_debounce_ms`، پیش‌فرض ۱۲۰۰ میلی‌ثانیه بعد از آخرین آیتم) جمع می‌شوند و به‌صورت **یک** درخواست با همه آیتم‌ها به ورکر می‌رسند، حداکثر `album_max_items` آیتم (پیش‌فرض ۱۰)؛ آیتم اضافه دور ریخته نمی‌شود و درخواست تجمیعی بعدی را شروع می‌کند.
 - **پیام Rich رسمی (Bot API 10.5):** پاسخ با `"rich": true` با `sendRichMessage` فرستاده می‌شود (`rich_message` به‌صورت markdown/html/blocks و `is_rtl` از `rich_rtl`). اگر تلگرام یک بخش Rich را رد کند، همان بخش به متن ساده fallback می‌کند تا پاسخ حتماً برسد.
 - **استریم draft، فقط چت خصوصی:** با `streaming_enabled` ورکر می‌تواند پیشرفت کار را با `sendRichMessageDraft` استریم کند. draft پیش‌نمایش موقت است و فقط به چت **خصوصی** کاربر مجاز می‌رود، هرگز به گروه. با `draft_can_stop`، ‏draft شامل `can_stop` می‌شود تا تلگرام دکمه Stop بومی خودش را نشان دهد؛ آپدیت `stopped_message_generation` حاصل از آن، درخواست را tombstone می‌کند و هر draft/پاسخ دیررس را سرکوب می‌کند. پاسخ نهایی همچنان به‌صورت پیام عادی (Rich یا ساده) فرستاده می‌شود.
-- **Inline query:** حالت `inline_mode: "echo"` (پیش‌فرض) به کاربر مجاز فوری با echo همان متن جواب می‌دهد و غریبه‌ها پاسخ خالی می‌گیرند. حالت `"queue"` پرسش را برای ورکر در صف می‌گذارد اما حداکثر `inline_answer_timeout_seconds` (پیش‌فرض ۸ ثانیه) منتظر می‌ماند و بعد با پاسخ fallback جواب می‌دهد تا رابط inline هنگ نکند؛ پاسخ دیررس ورکر دور ریخته می‌شود و به چت خصوصی پست نمی‌شود. حالت `"disabled"` پاسخ خالی می‌دهد.
+- **Inline query:** پیش‌فرض `inline_mode: "disabled"` است (پاسخ خالی؛ متن inline که در هر چتی تایپ شود به ورکر نمی‌رسد مگر خودت فعالش کنی). حالت `"echo"` به کاربر مجاز فوری با echo همان متن جواب می‌دهد و غریبه‌ها در همه حالت‌ها پاسخ خالی می‌گیرند. حالت `"queue"` پرسش را برای ورکر در صف می‌گذارد اما حداکثر `inline_answer_timeout_seconds` (پیش‌فرض ۸ ثانیه) منتظر می‌ماند و بعد با پاسخ fallback جواب می‌دهد تا رابط inline هنگ نکند؛ پاسخ دیررس ورکر دور ریخته می‌شود و به چت خصوصی پست نمی‌شود. حالت `"disabled"` پاسخ خالی می‌دهد.
 - **پیام ویرایش‌شده:** حالت `edited_message_mode: "ignore"` (پیش‌فرض) یعنی ویرایش هرگز کار تازه‌ای شروع نمی‌کند. حالت `"queue"` ویرایش را به‌صورت یک درخواست تازه و مشخصاً علامت‌خورده در صف می‌گذارد؛ در این حالت پاسخ تکراری ممکن است.
 - **تاریخچه کوتاه:** هر درخواست تاریخچه اخیر همان چت/تاپیک را همراهش دارد: `history_limit` پیام (پیش‌فرض **۴**)، هر پیام حداکثر `history_char_cap` کاراکتر (پیش‌فرض **۶۰۰**)، با سقف کلی `history_max_total_chars` و پاک‌سازی بر اساس `history_retention_days`.
 - **محدودیت outbox:** پیوست خروجی باید بعد از حل شدن symlink هم داخل `attachment_root` باشد (پیش‌فرض `outbox/`). فایل‌های خود بریج — کانفیگ، لاگ، تاریخچه، state و صف — همیشه ممنوع‌اند، حتی اگر `attachment_root` اشتباهاً روی پوشه بریج تنظیم شده باشد.
@@ -58,12 +69,38 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 
 ۱. با [@BotFather](https://t.me/BotFather) یک بات بساز و شناسه عددی کاربری تلگرامت را پیدا کن (عدد است، نه یوزرنیم).
 
-۲. فایل `config.example.json` را به `config.json` کپی کن، `allowed_user_ids` را شناسه خودت به‌صورت عدد JSON بگذار و توکن را با متغیر محیطی `TELEGRAM_BOT_TOKEN` (روش ترجیحی) یا `bot_token` بده.
+۲. فایل `config.example.json` را به `config.json` کپی کن و `allowed_user_ids` را به‌صورت عدد JSON تنظیم کن. سپس یا حالت مستقیم را با `TELEGRAM_BOT_TOKEN` فعال کن، یا پروکسی تک‌Worker را طبق [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md) پیکربندی کن.
 
 ۳. هوک بیدارباش ۵ ثانیه‌ای و keepalive ‏۵ دقیقه‌ای پلتفرمت را ثبت کن؛ لینوکس: `scripts/linux/install.sh` (یونیت‌های systemd) یا cron؛ ویندوز: `scripts/windows/install-task.ps1` (Task Scheduler). گام‌های کامل و پیش‌نیازها (پایتون 3.11+، systemd 240+، ویندوز 10 22H2/11) در [INSTALL.md](INSTALL.md) است.
 
 ۴. بدون باز کردن اپ ایجنت به بات پیام بده؛ درخواست باید در `queue/requests/` ظاهر شود، ورکر بیدار شود و پاسخ در تلگرام برسد. (همین جریان زنده دقیقاً بخشی است که در محیط توسعه هنوز بررسی نشده — بخش «وضعیت» بالا را ببین.)
 
+## Muse Secure VM
+
+اجرا داخل Muse Secure VM یک استقرار جداست: هوک Muse (اسکریپت Bash inline، ‏`poll_interval_secs=5`، ‏`script_timeout_secs=60`، ثبت از مسیر چت — ثبت دستی از UI مستند نیست) فایل `hooks/muse-hook.sh` را اجرا می‌کند که دیمن را احیا و در هر بیدارباش یک درخواست claim می‌کند (`MAX_WORKERS=1`، ‏`LEASE=900`)؛ pollهای بیکار با `silent` تمام می‌شوند و کسی را بیدار نمی‌کنند، پس لایه keepalive/cron استفاده نمی‌شود. ورکر از پرامپت ثابت `hooks/muse-worker-prompt.md` پیروی می‌کند؛ نصب با `scripts/muse/install-muse.sh` است. طبق معماری عملیاتی گزارش‌شده، توکن واقعی بات فقط در Secret مربوط به Cloudflare Worker است؛ VM فقط `TELEGRAM_PROXY_SECRET` و Secret مسیر AI را دارد، نه توکن بات یا Cloudflare API Token. بااین‌حال Worker هم‌هویت می‌تواند shared secretها را بخواند و از قابلیت‌های آن‌ها استفاده کند. نسخه عملیاتی گزارش‌شده `d2f19ea` هنوز دسترسی گسترده به Bot API دارد؛ Worker سخت‌سازی‌شده این PR تا زمان Deploy و پیکربندی صریح، روی محیط زنده فعال نیست. نسخه PR برای state امنیتی از Durable Object با SQLite و تراکنش اتمیک استفاده می‌کند، نه KV برای هر درخواست؛ سهمیه‌های پلن Free در صورت عبور باعث خطا می‌شوند، نه هزینه اضافه. جزئیات در [MUSE_SECURITY.md](MUSE_SECURITY.md) است. پیش‌فرض `inline_mode` برابر `"disabled"` است. روش کامل، برچسب‌های شواهد و فهرست صادقانه NOT TESTED در [MUSE_SETUP.md](MUSE_SETUP.md)، [MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md)، [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md) و [MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md) است. تست‌های این شاخه: 305 unittest + ‏38 چک offline؛ CI نهایی شاخه [run #31، تلاش دوم](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115) هر ۹ Job سبز شد.
+
+## مسیر سریع اختیاری (پیش‌فرض خاموش)
+
+مسیر صف و ورکر Muse بدون تغییر، مسیر اصلی و fallback باقی می‌ماند. مسیر
+اختیاری Fast Path برای متن واجد شرایط از API سازگار OpenAI استفاده می‌کند
+(Cloudflare Workers AI، Groq، OpenRouter یا سرور محلی llama.cpp). این قابلیت
+تا فعال‌کردن `fast_path_enabled` خاموش است؛ هدایت دستی با `/fast` و `/muse` انجام می‌شود.
+
+- **حریم خصوصی:** در Provider راه‌دور، متن پیام و تاریخچه اخیر از VM خارج
+  می‌شوند؛ سیاست داده و نگهداری Provider را پیش از استفاده بررسی کن.
+- **کلید:** `FAST_PATH_API_KEY` را در config، hook، Git یا تلگرام نگذار.
+  در POSIX فایل `.fast-path.env` فقط با مالک daemon و مجوز 0600 پذیرفته
+  می‌شود؛ در Windows این فایل نادیده گرفته می‌شود. در Muse Secure VM
+  چون daemon و worker هر دو root هستند، worker همچنان به کلید دسترسی دارد.
+- **هزینه:** سقف پیش‌فرض ۱۵۰ درخواست روزانه، سقف Neuron یا تضمین صورتحساب
+  صفر نیست. سهمیه رایگان Workers AI برابر ۱۰٬۰۰۰ Neuron روزانه است؛ مصرف
+  به متن ورودی و خروجی بستگی دارد. روی پلن Paid مصرف بیشتر قابل پرداخت است.
+- **بازگشت:** خطا، timeout، 429/503 یا تمام‌شدن سهمیه محلی مسیر را به Muse
+  برمی‌گرداند؛ در حالت بیکار هیچ API هوش مصنوعی فراخوانی نمی‌شود.
+
+راهنما: [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md)،
+[PROVIDER_COMPARISON.md](PROVIDER_COMPARISON.md)،
+[PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md).
 ## پیکربندی
 
 همه کلیدها در `config.json` هستند (نمونه در `config.example.json`)؛ اعتبارسنجی شروع سخت‌گیر است و با توکن placeholder، allowlist خالی/غیرعددی یا مقدار بیرون از بازه، با پیام واضح می‌ایستد.
@@ -72,7 +109,8 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 |---|---|---|
 | `allowed_user_ids` | — (اجباری) | شناسه عددی کاربران مجاز تلگرام |
 | `allowed_chat_ids` | `[]` | چت گروهی/فرومی مجاز اضافه؛ خالی یعنی فقط خصوصی |
-| `bot_token` | `""` | ترجیحاً از `TELEGRAM_BOT_TOKEN`؛ placeholder رد می‌شود |
+| `bot_token` | `""` | فقط حالت مستقیم؛ در حالت Proxy خالی می‌ماند و `TELEGRAM_PROXY_SECRET` در محیط دیمن است |
+| `telegram_api_base` | `https://api.telegram.org` | برای پروکسی تک‌Worker برابر `https://<worker>/tg` قرار می‌گیرد |
 | `queue_dir` | `./queue` | پوشه صف (requests/replies/claims/drafts/outbound/failed/media) |
 | `attachment_root` | `outbox` | تنها ریشه مجاز پیوست خروجی |
 | `history_limit` / `history_char_cap` | `4` / `600` | تعداد پیام تاریخچه / سقف کاراکتر هر پیام |
@@ -80,26 +118,30 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 | `history_retention_days` | `30` | پاک کردن تاریخچه قدیمی‌تر از این (`0` یعنی نگه دار) |
 | `media_retention_days` / `failed_retention_days` | `7` / `7` | پاک کردن مدیا / فایل failed (`0` یعنی نگه دار) |
 | `max_workers` | `2` | حداکثر درخواست claimشده هم‌زمان |
+| `max_pending_requests` | `1000` | سقف صف؛ هنگام پرشدن، update تلگرام ACK نمی‌شود و پس از آزادشدن ظرفیت دوباره دریافت می‌شود |
+| `request_ttl_seconds` | `604800` | عمر درخواست‌های بدون claim (۷ روز)؛ موارد منقضی tombstone و در `queue/failed/` آرشیو می‌شوند؛ مقدار ۰ انقضا را غیرفعال می‌کند |
 | `lease_seconds` | `300` | lease ‏claim بر اساس mtime فایل claim |
-| `hook_interval_seconds` | `5` | فاصله poll هوک بیدارباش |
+| `hook_interval_seconds` | `5` | فاصله poll هوک بیدارباش (در استقرار Muse فقط نمایشی است؛ `poll_interval_secs` هوک ملاک است) |
 | `album_debounce_ms` / `album_max_items` | `1200` / `10` | انتظار تجمیع آلبوم / آیتم در هر درخواست |
 | `edited_message_mode` | `"ignore"` | ‏`"ignore"` یا `"queue"` |
-| `inline_mode` | `"echo"` | ‏`"echo"` یا `"queue"` یا `"disabled"` |
+| `inline_mode` | `"disabled"` | ‏`"disabled"` (پیش‌فرض) یا `"echo"` یا `"queue"` |
 | `inline_answer_timeout_seconds` | `8` | حداکثر انتظار برای پاسخ inline صف‌شده |
 | `streaming_enabled` | `true` | اجازه استریم `sendRichMessageDraft` (فقط خصوصی) |
 | `draft_can_stop` | `true` | فرستادن `can_stop` تا کاربر بتواند تولید را متوقف کند |
 | `store_raw_updates` | `false` | نگه داشتن آپدیت خام تلگرام در فایل صف |
 | `delivery_transient_max_attempts` / `delivery_transient_max_seconds` | `60` / `86400` | بودجهٔ retry خطاهای گذرای تحویل (5xx / شبکهٔ پیش از ارسال) |
 | `allow_hardlinked_attachments` | `false` | اجازهٔ فایل hardlink در outbox (hardlink به فایل‌های بریج همیشه رد است) |
-| `thinking_text` | `"thinking..."` | متن نشانگر فکر کردن |
+| `thinking_indicator` | `"typing"` | `"typing"` (وضعیت نوشتن تلگرام و تمدید حین پردازش)، `"message"` (پیام قدیمی thinking)، یا `"off"` |
+| `thinking_text` | `"thinking..."` | فقط وقتی `thinking_indicator: "message"` باشد |
 | `rich_rtl` | `false` | مقدار `is_rtl` پیام و draft ریچ |
-| `max_download_mb` / `max_upload_mb` | `20` / `50` | سقف اندازه مدیا |
+| `max_download_mb` / `max_upload_mb` | `20` / `50` | سقف اندازه هر فایل مدیا |
+| `max_media_cache_mb` | `512` | سقف کلی cache مدیای دانلودشده؛ با پرشدن فضا دانلودها pending می‌مانند و بدون مصرف تلاش خطای دانلود، بعداً retry می‌شوند |
 | `game_url` | `""` | آدرس https پاسخ به callback بازی؛ خالی یعنی بازی با «پیکربندی نشده» جواب داده می‌شود |
 | `bot_commands` | start/help/status/cancel/rich | منوی دستورات (ثبت منو کل منو را بازنویسی می‌کند) |
 
 ## قالب پاسخ ورکر
 
-ورکر بیدارشده اول `queue/claims/<id>.claim` را touch می‌کند (و دست‌کم هر ۶۰ ثانیه)، بعد `queue/requests/<id>.json` را می‌خواند و در پایان `queue/replies/<id>.json` را اتمیک می‌نویسد (فایل موقت در همان پوشه + rename). اگر فایل درخواست دیگر وجود ندارد یعنی کنسل شده؛ چیزی ننویس. `chat_id` را ننویس تا پاسخ به همان چت درخواست برود.
+ورکر بیدارشده اول `queue/claims/<id>.claim` را touch می‌کند (و دست‌کم هر ۶۰ ثانیه)، بعد `queue/requests/<id>.json` را می‌خواند و در پایان `queue/replies/<id>.json` را اتمیک می‌نویسد (فایل موقت در همان پوشه + rename). اگر فایل درخواست دیگر وجود ندارد یعنی کنسل شده؛ چیزی ننویس. `chat_id` را ننویس تا پاسخ به همان چت درخواست برود. `claim_token` دقیقِ داخل instruction را در پاسخ کپی کن؛ الزامی است و بدون آن daemon پاسخ را کهنه تشخیص می‌دهد، park می‌کند و هرگز تحویل نمی‌دهد.
 
 </div>
 
@@ -107,6 +149,7 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 {
   "text": "hello",
   "rich": false,
+  "claim_token": "<exact claim_token from the instruction>",
   "reply_to_message_id": 42,
   "buttons": [[{"text": "OK", "callback_data": "ok"}]],
   "attachments": [{"type": "photo", "file_path": "/path/to/bridge/outbox/img.jpg"}]

@@ -434,6 +434,334 @@ class AlbumRecoveryTests(RecoveryTestCase):
         self.assertEqual([c[0] for c in ok_calls], ["good", "bad"])
 
 
+# ---------------------------------------------------------------- Queue capacity / TTL
+class QueueCapacityAndTTLTests(RecoveryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.reload({"max_pending_requests": 1,
+                     "request_ttl_seconds": 3600})
+
+    def upd(self, uid, text="hello", message_id=1):
+        return {"update_id": uid, "message": self.msg(
+            text, message_id=message_id)}
+
+    def test_full_queue_does_not_ack_or_dead_letter_the_current_update(self):
+        self.d.handle_update(self.upd(1, "already queued"))
+        batch = {"ok": True, "result": [self.upd(2, "must remain pending", 2)]}
+        self.d.api = mock.MagicMock(
+            side_effect=lambda method, *args, **kwargs:
+                batch if method == "getUpdates"
+                else {"ok": True, "result": {"message_id": 10}})
+
+        offset, failures, sleep_s = self.d.poll_once(2, {})
+        self.assertEqual(offset, 2)
+        self.assertEqual(failures, {})
+        self.assertGreaterEqual(sleep_s, 1)
+        self.assertTrue(self.d._STATUS["queue_backpressure"])
+        self.assertEqual(len(self.requests()), 1)
+        self.assertEqual(self.queue_files("failed"), [])
+
+        self.queue_files("requests")[0].unlink()
+        offset, failures, sleep_s = self.d.poll_once(offset, failures)
+        self.assertEqual(offset, 3)
+        self.assertEqual(len(self.requests()), 1)
+        req_path = self.queue_files("requests")[0]
+        req = json.loads(read_text_retry(req_path))
+        self.assertEqual(req["update_id"], 2)
+
+    def test_capacity_check_and_file_publish_are_atomic_under_concurrency(self):
+        barrier = threading.Barrier(2)
+        results = []
+        result_lock = threading.Lock()
+
+        def contender(rid):
+            barrier.wait(timeout=3)
+            try:
+                self.d._write_request_with_capacity(
+                    self.d.QUEUE / "requests" / f"{rid}.json",
+                    {"id": rid, "chat_id": USER, "text": rid})
+                outcome = "accepted"
+            except self.d._QueueCapacityError:
+                outcome = "backpressure"
+            with result_lock:
+                results.append(outcome)
+
+        threads = [
+            threading.Thread(target=contender, args=("race-a",)),
+            threading.Thread(target=contender, args=("race-b",)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(sorted(results), ["accepted", "backpressure"])
+        self.assertEqual(len(self.queue_files("requests")), 1)
+
+    def test_cleanup_media_removes_only_stale_partial_files(self):
+        media_dir = self.d.QUEUE / "media"
+        media_dir.mkdir(exist_ok=True)
+        stale_partial = media_dir / ".orphan-download.tmp"
+        fresh_partial = media_dir / ".active-download.tmp"
+        valid_media = media_dir / "valid-document.pdf"
+        for path in (stale_partial, fresh_partial, valid_media):
+            path.write_bytes(b"fixture")
+        now = time.time()
+        old_time = now - 2 * 3600
+        os.utime(stale_partial, (old_time, old_time))
+        os.utime(valid_media, (old_time, old_time))
+        self.assertEqual(self.d.cleanup_media(ttl_days=7), 1)
+        self.assertFalse(stale_partial.exists())
+        self.assertTrue(fresh_partial.exists())
+        self.assertTrue(valid_media.exists())
+
+    def test_zero_media_retention_disables_partial_cleanup_too(self):
+        media_dir = self.d.QUEUE / "media"
+        media_dir.mkdir(exist_ok=True)
+        stale_partial = media_dir / ".orphan-download.tmp"
+        stale_partial.write_bytes(b"fixture")
+        old_time = time.time() - 2 * 3600
+        os.utime(stale_partial, (old_time, old_time))
+        self.assertEqual(self.d.cleanup_media(ttl_days=0), 0)
+        self.assertTrue(stale_partial.exists())
+
+    def test_media_cache_usage_is_reported_in_status(self):
+        cache_file = self.d.QUEUE / "media" / "status-fixture.bin"
+        cache_file.write_bytes(b"x" * (1024 * 1024))
+        counts = self.d._queue_counts()
+        self.assertEqual(counts["media_cache_bytes"], 1024 * 1024)
+        self.assertEqual(counts["max_media_cache_bytes"], 512 * 1024 * 1024)
+        self.assertTrue(self.d._write_status())
+        self.assertIn("media cache: 1/512 MiB", self.d.status_text())
+
+    def test_media_cache_reservations_bound_concurrent_downloads(self):
+        self.d.CFG["max_media_cache_mb"] = 32
+        self.d.CFG["max_download_mb"] = 20
+        results = []
+        guard = threading.Lock()
+        barrier = threading.Barrier(2)
+
+        def reserve():
+            barrier.wait(timeout=3)
+            result = self.d._reserve_media_cache_bytes(20 * 1024 * 1024)
+            with guard:
+                results.append(result)
+
+        threads = [threading.Thread(target=reserve) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(sorted(results), [False, True])
+        self.assertEqual(
+            self.d._MEDIA_CACHE_RESERVED_BYTES, 20 * 1024 * 1024)
+        self.d._release_media_cache_bytes(20 * 1024 * 1024)
+        self.assertEqual(self.d._MEDIA_CACHE_RESERVED_BYTES, 0)
+
+    def test_media_cache_quota_rejects_download_before_network_call(self):
+        self.d.CFG["max_media_cache_mb"] = 32
+        self.d.CFG["max_download_mb"] = 20
+        fill = self.d.QUEUE / "media" / "existing.bin"
+        with open(fill, "wb") as stream:
+            stream.truncate(13 * 1024 * 1024)
+        result = self.d.download_media({
+            "document": {"file_id": "test-file", "file_size": 1024}
+        }, "cache-full-test")
+        self.assertTrue(result["media_cache_full"])
+        self.assertIn("cache quota", result["error"])
+        self.assertNotIn("getFile", [call[0] for call in self.api_calls])
+        self.assertEqual(self.d._MEDIA_CACHE_RESERVED_BYTES, 0)
+
+    def test_media_cache_pressure_does_not_consume_download_attempts(self):
+        self.d.CFG["max_media_cache_mb"] = 32
+        self.d.CFG["max_download_mb"] = 20
+        fill = self.d.QUEUE / "media" / "existing.bin"
+        with open(fill, "wb") as stream:
+            stream.truncate(13 * 1024 * 1024)
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "media",
+            "media_pending": True,
+            "media_source": {"kind": "document", "file_id": "test-file",
+                             "file_size": 1024},
+            "media_attempts": 2, "media_next_try": 0,
+            "created_ts": now})
+        result = self.d._process_media_pending_claimed(rid, now=now)
+        self.assertEqual(result, "cache_backpressure")
+        req = self.read_request(rid)
+        self.assertTrue(req["media_pending"])
+        self.assertEqual(req["media_attempts"], 2)
+        self.assertGreaterEqual(
+            req["media_next_try"], now + self.d._MEDIA_CACHE_RETRY_SECONDS)
+        self.assertTrue(req["media"]["media_cache_full"])
+        self.assertNotIn("getFile", [call[0] for call in self.api_calls])
+
+
+    def test_full_queue_album_redelivery_retries_without_ghost_manifest(self):
+        self.d.handle_update(self.upd(1, "fills the only slot"))
+        album_msg = self.msg(
+            None, message_id=77, media_group_id="album-capacity-test",
+            document={"file_id": "test-album-file", "file_size": 1024})
+        update = {"update_id": 2, "message": album_msg}
+        batch = {"ok": True, "result": [update]}
+        self.d.api = mock.MagicMock(
+            side_effect=lambda method, *args, **kwargs:
+                batch if method == "getUpdates"
+                else {"ok": True, "result": {"message_id": 10}})
+
+        with mock.patch.object(self.d, "_arm_album_timer") as arm, \
+             mock.patch.object(self.d, "send_thinking"):
+            offset, failures, _ = self.d.poll_once(2, {})
+            self.assertEqual(offset, 2)
+            self.assertEqual(failures, {})
+            self.assertEqual(len(self.requests()), 1)
+            self.assertEqual(self.queue_files("failed"), [])
+            self.assertFalse(any(
+                key[2] == "album-capacity-test" for key in self.d._albums))
+
+            # Once space is freed, Telegram redelivers the same update. It
+            # must create the durable album placeholder rather than hit an
+            # in-memory duplicate-member shortcut.
+            self.queue_files("requests")[0].unlink()
+            offset, failures, _ = self.d.poll_once(offset, failures)
+
+        self.assertEqual(offset, 3)
+        requests = self.requests()
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["kind"], "album")
+        self.assertEqual(requests[0]["update_id"], 2)
+        self.assertEqual(len(requests[0]["album_items"]), 1)
+
+
+    def test_generic_update_uses_the_same_capacity_guard(self):
+        self.d.handle_update(self.upd(1))
+        with self.assertRaises(self.d._QueueCapacityError):
+            self.d.queue_generic(
+                "chat_member", USER, USER, None, "joined",
+                {"new_chat_member": {"status": "member"}},
+                update_id=2)
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_expired_unclaimed_request_is_tombstoned_and_archived(self):
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "old private text",
+            "created_ts": now - 7200, "media": {"path": "unused"}})
+        media = self.d.QUEUE / "media" / f"{rid}.jpg"
+        media.write_bytes(b"private media fixture")
+        self.assertEqual(self.d._expire_stale_requests(now=now), 1)
+        self.assertFalse((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+        self.assertFalse(media.exists())
+        self.assertTrue(self.d.is_cancelled(rid))
+        archived = self.d.QUEUE / "failed" / f"expired-request-{rid}.json"
+        data = json.loads(read_text_retry(archived))
+        self.assertEqual(data["_bridge_expired"]["reason"], "request_ttl")
+        self.assertEqual(data["text"], "old private text")
+        self.assertEqual(self.d._queue_counts(now)["expired"], 1)
+
+    def test_live_claim_is_not_expired_but_stale_claim_is(self):
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "long task",
+            "created_ts": now - 7200})
+        claim = self.d.QUEUE / "claims" / f"{rid}.claim"
+        claim.write_text("active", encoding="utf-8")
+        os.utime(claim, (now, now))
+        self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+        self.assertTrue((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+        stale = now - self.d.CFG["lease_seconds"] - 10
+        os.utime(claim, (stale, stale))
+        self.assertEqual(self.d._expire_stale_requests(now=now), 1)
+        self.assertTrue(self.d.is_cancelled(rid))
+
+    def test_ttl_does_not_expire_queued_or_inflight_media_download(self):
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "old media",
+            "media_pending": True, "created_ts": now - 7200})
+        with self.d._media_queue_lock:
+            self.d._media_queued.add(rid)
+        self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+        self.assertTrue((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+
+        with self.d._media_queue_lock:
+            self.d._media_queued.discard(rid)
+        with self.d._media_inflight_lock:
+            self.d._media_inflight.add(rid)
+        self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+        self.assertTrue((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+        with self.d._media_inflight_lock:
+            self.d._media_inflight.discard(rid)
+
+        self.assertEqual(self.d._expire_stale_requests(now=now), 1)
+        self.assertTrue(self.d.is_cancelled(rid))
+
+    def test_ttl_does_not_expire_a_claim_created_after_initial_scan(self):
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "just claimed",
+            "created_ts": now - 7200})
+        claim = self.d.QUEUE / "claims" / f"{rid}.claim"
+
+        class ClaimCreatedUnderLock:
+            def acquire(self, timeout=10.0):
+                claim.write_text("worker 1 new-token", encoding="utf-8")
+                os.utime(claim, (now, now))
+                return True
+            def release(self):
+                return None
+
+        # The request is a TTL candidate during the initial scan, but a
+        # hook creates its claim before the final locked check. Expiry must
+        # observe the new generation and leave the request untouched.
+        with mock.patch.object(
+                self.d, "_ClaimsFileLock",
+                return_value=ClaimCreatedUnderLock()):
+            self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+        self.assertTrue((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+        self.assertFalse(self.d.is_cancelled(rid))
+        self.assertTrue(claim.exists())
+
+
+    def test_ttl_respects_muse_environment_lease_longer_than_config(self):
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "long Muse job",
+            "created_ts": now - 7200})
+        claim = self.d.QUEUE / "claims" / f"{rid}.claim"
+        claim.write_text("active", encoding="utf-8")
+        # Config says 300s, Muse hook lease is 900s. A 500s-old claim
+        # is still live according to the supervisor and must not expire.
+        claim_time = now - 500
+        os.utime(claim, (claim_time, claim_time))
+        with mock.patch.dict(os.environ, {"LEASE": "900"}):
+            self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+            claim_time = now - 901
+            os.utime(claim, (claim_time, claim_time))
+            self.assertEqual(self.d._expire_stale_requests(now=now), 1)
+        self.assertTrue(self.d.is_cancelled(rid))
+
+    def test_request_with_reply_is_never_expired(self):
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "completed",
+            "created_ts": now - 7200})
+        self.d.atomic_write(self.d.QUEUE / "replies" / f"{rid}.json",
+                            {"text": "answer"})
+        self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+        self.assertTrue((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+
+    def test_zero_ttl_disables_expiration(self):
+        self.d.CFG["request_ttl_seconds"] = 0
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "keep",
+            "created_ts": now - 999999})
+        self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+        self.assertTrue((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+
+
 # ---------------------------------------------------------------- C
 class DedupTests(RecoveryTestCase):
     def upd(self, uid, text="hi", message_id=1):

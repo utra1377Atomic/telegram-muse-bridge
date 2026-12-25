@@ -14,11 +14,11 @@ Token is injected via TELEGRAM_BOT_TOKEN (preferred, from a secret store)
 or config.json. It is never logged.
 Idle cost is zero agent tokens: no AI API is called by this daemon.
 """
-import hashlib, html, json, os, queue as _queue_mod, random, re, stat, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+import hashlib, hmac, html, json, os, queue as _queue_mod, random, re, stat, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.2.0rc1"
 MIN_PYTHON = (3, 11)
 if sys.version_info < MIN_PYTHON:
     raise SystemExit(
@@ -44,45 +44,15 @@ class _FatalExit(SystemExit):
 
 BRIDGE = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("BRIDGE_CONFIG", BRIDGE / "config.json"))
-DEFAULTS = {
-    "allowed_user_ids": [], "allowed_chat_ids": [],
-    "bot_token": "", "queue_dir": "./queue",
-    "history_limit": 4, "history_char_cap": 600,
-    "thinking_text": "thinking...", "rich_rtl": False,
-    "attachment_root": "outbox",
-    "max_download_mb": 20, "max_upload_mb": 50,
-    "max_workers": 2, "lease_seconds": 300, "hook_interval_seconds": 5,
-    "history_max_total_chars": 20000, "history_retention_days": 30,
-    "media_retention_days": 7, "failed_retention_days": 7,
-    "album_debounce_ms": 1200, "album_max_items": 10,
-    "edited_message_mode": "ignore", "inline_mode": "echo",
-    "inline_answer_timeout_seconds": 8,
-    "streaming_enabled": True, "draft_can_stop": True,
-    "store_raw_updates": False,
-    # Transient delivery failures (Telegram 5xx, DNS/refused/unreachable
-    # before the request could be sent) retry with backoff+jitter up to
-    # this many attempts / this long, instead of dying at the generic
-    # 8-attempt cap during an internet outage.
-    "delivery_transient_max_attempts": 60,
-    "delivery_transient_max_seconds": 86400,
-    # Hardlinked attachments are refused by default (a hardlink can
-    # alias config/state into the outbox); opt in only if you really
-    # share files into the outbox via hardlinks. Hardlinks to bridge
-    # state/config are refused regardless.
-    "allow_hardlinked_attachments": False,
-    # Optional https URL of your Telegram game; callback queries with
-    # game_short_name are answered with this URL (answerCallbackQuery
-    # url). Empty = games are answered "not configured", never queued.
-    "game_url": "",
-    "bot_commands": [
-        {"command": "start", "description": "Start"},
-        {"command": "help", "description": "Help"},
-        {"command": "status", "description": "Bridge status"},
-        {"command": "cancel", "description": "Cancel queue"},
-        {"command": "rich", "description": "Render text as Rich"}],
-}
-KNOWN_CONFIG_KEYS = set(DEFAULTS)
-_TOKEN_RE = re.compile(r"\d+:[\w-]{30,}")
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bridge_config import DEFAULTS, KNOWN_CONFIG_KEYS, TOKEN_RE as _TOKEN_RE, config_errors, merged_config
+import storage_crypto
+import outbox_store
+try:
+    import fast_path as _fast_path_mod
+except Exception:  # fast path is optional; Muse path must never break
+    _fast_path_mod = None
 # File-queue protocol version, stamped into every request and wake
 # payload. Replies/outbound may carry it; a higher version is parked
 # (this daemon cannot know its semantics), a missing one is legacy v1.
@@ -144,82 +114,81 @@ def load_config(path=CONFIG_PATH):
         if unknown:
             print(f"WARNING: unknown config keys ignored: {unknown}",
                   file=sys.stderr, flush=True)
-        cfg.update({k: v for k, v in data.items() if k in KNOWN_CONFIG_KEYS})
+        cfg = merged_config(data)
     cfg["bot_token"] = os.environ.get("TELEGRAM_BOT_TOKEN") or cfg.get("bot_token") or ""
     return cfg
 
 
 def validate_config(cfg):
-    """Loud startup validation; exits with every problem listed."""
-    errs = []
-    tok = cfg.get("bot_token")
-    if not isinstance(tok, str) or not _TOKEN_RE.fullmatch(tok or ""):
-        errs.append("bot_token missing/placeholder/malformed: set a real token "
-                    "via TELEGRAM_BOT_TOKEN env (preferred) or config bot_token, "
-                    "format '<digits>:<30+ chars>'")
-    for key in ("allowed_user_ids", "allowed_chat_ids"):
-        v = cfg.get(key)
-        if not isinstance(v, list) or any(
-                not isinstance(x, int) or isinstance(x, bool) for x in v):
-            errs.append(f"{key} must be a list of integer ids "
-                        f"(numeric strings like \"123\" are rejected; use 123)")
-    if isinstance(cfg.get("allowed_user_ids"), list) and not cfg["allowed_user_ids"]:
-        errs.append("allowed_user_ids must be non-empty (your numeric Telegram user id)")
-    for key in ("queue_dir", "thinking_text", "attachment_root"):
-        if not isinstance(cfg.get(key), str) or not cfg[key].strip():
-            errs.append(f"{key} must be a non-empty string")
-    for key, lo in (("history_limit", 0), ("history_char_cap", 0),
-                    ("max_download_mb", 1), ("max_upload_mb", 1)):
-        v = cfg.get(key)
-        if not isinstance(v, int) or isinstance(v, bool) or v < lo:
-            errs.append(f"{key} must be an integer >= {lo}")
-    for key in ("rich_rtl",):
-        if not isinstance(cfg.get(key), bool):
-            errs.append(f"{key} must be true or false")
-    for key, lo, hi in (("max_workers",1,32),("lease_seconds",60,86400),
-                        ("hook_interval_seconds",1,3600),
-                        ("history_max_total_chars",0,10_000_000),
-                        ("history_retention_days",0,3650),
-                        ("media_retention_days",0,3650),
-                        ("failed_retention_days",0,3650),
-                        ("album_debounce_ms",0,60000),
-                        ("album_max_items",1,50),
-                        ("delivery_transient_max_attempts",1,1000),
-                        ("delivery_transient_max_seconds",60,604800),
-                        ("inline_answer_timeout_seconds",1,60)):
-        v=cfg.get(key)
-        if not isinstance(v,int) or isinstance(v,bool) or not (lo<=v<=hi):
-            errs.append(f"{key} must be an integer {lo}-{hi}")
-    if cfg.get("edited_message_mode") not in ("ignore","queue"):
-        errs.append("edited_message_mode must be 'ignore' or 'queue'")
-    if cfg.get("inline_mode") not in ("echo","queue","disabled"):
-        errs.append("inline_mode must be 'echo', 'queue' or 'disabled'")
-    for key in ("streaming_enabled","draft_can_stop","store_raw_updates",
-                "allow_hardlinked_attachments"):
-        if not isinstance(cfg.get(key), bool):
-            errs.append(f"{key} must be true or false")
-    gu = cfg.get("game_url")
-    if not isinstance(gu, str) or (gu and not (
-            gu.startswith("https://") and len(gu) <= 2048
-            and not any(c.isspace() or ord(c) < 0x20 for c in gu))):
-        errs.append("game_url must be empty or an https:// URL")
-    bc = cfg.get("bot_commands")
-    if not isinstance(bc, list) or any(
-            not isinstance(c, dict)
-            or not re.fullmatch(r"[a-z0-9_]{1,32}", str(c.get("command", "")))
-            or not isinstance(c.get("description"), str)
-            or not (1 <= len(c["description"]) <= 256) for c in bc):
-        errs.append("bot_commands must be a list of {command: [a-z0-9_]{1,32}, "
-                    "description: 1-256 chars}")
+    """Loud startup validation; exits with every problem listed.
+    Rules live in bridge_config.config_errors, shared with the hook
+    load/check paths and the installer (Finding B)."""
+    errs = config_errors(cfg)
     if errs:
         raise SystemExit("FATAL: invalid bridge config:\n- " + "\n- ".join(errs))
     return cfg
+def _load_fast_path_env():
+    """Load FAST_PATH_* from a private, regular, owner-controlled file.
+
+    Windows deployments must inject secrets through a protected process
+    environment; this file is accepted only on POSIX where ownership and
+    mode can be checked. The file is opened with O_NOFOLLOW and validated
+    on the opened descriptor before any value is read. Unsafe files are
+    ignored (the Muse queue path remains available).
+    """
+    env_path = BRIDGE / ".fast-path.env"
+    if os.name == "nt":
+        if env_path.exists():
+            sys.stderr.write(
+                "WARNING: ignoring .fast-path.env on Windows; inject "
+                "FAST_PATH_* through the protected daemon environment.\n")
+        return
+    fd = None
+    try:
+        fd = os.open(env_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(".fast-path.env is not a regular file")
+        if st.st_uid != os.geteuid():
+            raise PermissionError(".fast-path.env is not owned by daemon user")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise PermissionError(".fast-path.env must not grant group/other access")
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = None
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        sys.stderr.write(
+            "WARNING: ignoring unsafe .fast-path.env: "
+            f"{type(e).__name__}: {e}\n")
+        return
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key.startswith("FAST_PATH_") and key not in os.environ:
+            os.environ[key] = value.strip().strip('"').strip("'")
+
+_load_fast_path_env()
 CFG = load_config()
 QUEUE = Path(CFG["queue_dir"]) if isinstance(CFG.get("queue_dir"), str) else Path("./queue")
 if not QUEUE.is_absolute():
     QUEUE = BRIDGE / QUEUE
 for d in ("requests", "replies", "claims", "outbound", "failed", "media", "drafts"):
     (QUEUE / d).mkdir(parents=True, exist_ok=True)
+import delivery_intent as _delivery_intent
+_delivery_intent.configure(
+    QUEUE / "delivery-intents.jsonl",
+    encrypt=bool(CFG.get("storage_encryption_enabled", False)))
 if os.name != "nt":
     # Queue contents are private conversation data: 0700 however the
     # daemon was started (umask of a scheduler must not widen it).
@@ -236,6 +205,7 @@ THINKING = BRIDGE / "thinking.json"
 ALLOW_USERS = set(CFG["allowed_user_ids"]) if isinstance(CFG.get("allowed_user_ids"), list) else set()
 ALLOW_CHATS = set(CFG["allowed_chat_ids"]) if isinstance(CFG.get("allowed_chat_ids"), list) else set()
 lock = threading.RLock()
+_fast_wake = threading.Event()  # set by _queue_request when fast path on
 thinking_lock = threading.RLock()
 _log_lock = threading.Lock()
 _history_lock = threading.RLock()
@@ -251,7 +221,10 @@ try:
         os.chmod(ATTACHMENT_ROOT, 0o700)
 except Exception:
     pass
-TOKEN = CFG["bot_token"] if isinstance(CFG.get("bot_token"), str) else ""
+API_BASE = (CFG.get("telegram_api_base") or "https://api.telegram.org").rstrip("/")
+PROXY_MODE = API_BASE != "https://api.telegram.org"
+TOKEN = ((os.environ.get("TELEGRAM_PROXY_SECRET") or "") if PROXY_MODE
+         else (CFG["bot_token"] if isinstance(CFG.get("bot_token"), str) else ""))
 LOG_PATH = BRIDGE / "daemon.log"
 STATUS_PATH = BRIDGE / "status.json"
 CANCELLED_PATH = BRIDGE / "cancelled.json"
@@ -287,6 +260,11 @@ def scrub(text):
     t = str(text)
     if TOKEN:
         t = t.replace(TOKEN, "<redacted>").replace(f"bot{TOKEN}", "bot<redacted>")
+    for _secret_name in ("FAST_PATH_API_KEY", "TELEGRAM_PROXY_SECRET",
+                         "BRIDGE_STORAGE_KEY"):
+        _secret = os.environ.get(_secret_name) or ""
+        if _secret:
+            t = t.replace(_secret, "<redacted>")
     t = re.sub(r"bot\d{5,}:[\w-]{20,}", "bot<redacted>", t)
     # A bare bot token of ANY bot (not only ours, not only bot-prefixed).
     t = re.sub(r"\b\d{5,}:[\w-]{30,}\b", "<redacted>", t)
@@ -446,15 +424,55 @@ def _is_pre_send_failure(exc):
     return type(reason).__name__ == "gaierror"
 
 
-def api(method, payload=None, timeout=35, multipart=None):
-    url = f"https://api.telegram.org/bot{TOKEN}/{method}"
+def _scrub_payload(value):
+    """Recursively scrub secret-shaped strings from an outgoing JSON
+    payload. A worker reply/caption/draft/inline result must never be
+    able to exfiltrate the bot token (or any token-shaped secret) to a
+    chat, even an allowlisted group. Multipart file bytes are not
+    touched (attachment confinement governs those)."""
+    if isinstance(value, str):
+        return scrub(value)
+    if isinstance(value, dict):
+        return {scrub(str(k)): _scrub_payload(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_payload(v) for v in value]
+    return value
+
+
+def _telegram_proxy_headers(method, path):
+    """Short-lived signed proxy request. Secret never appears in URL.
+    KV nonce replay protection is best-effort (KV is not linearizable)."""
+    ts = str(int(time.time()))
+    nonce = uuid.uuid4().hex
+    canonical = "\n".join((ts, nonce, method, path))
+    signature = hmac.new(TOKEN.encode(), canonical.encode(),
+                         hashlib.sha256).hexdigest()
+    return {
+        "Authorization": f"Bearer {TOKEN}",
+        "X-Bridge-Timestamp": ts,
+        "X-Bridge-Nonce": nonce,
+        "X-Bridge-Signature": signature,
+        "User-Agent": "telegram-muse-bridge/daemon",
+    }
+
+
+def _api_transport(method, payload=None, timeout=35, multipart=None):
+    if PROXY_MODE:
+        url = f"{API_BASE}/api/{method}"
+        headers = _telegram_proxy_headers("POST", urllib.parse.urlsplit(url).path)
+    else:
+        url = f"{API_BASE}/bot{TOKEN}/{method}"
+        headers = {"User-Agent": "telegram-muse-bridge/daemon"}
+    if payload is not None:
+        payload = _scrub_payload(payload)
     if multipart:
         data, ctype = multipart
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": ctype})
+        headers["Content-Type"] = ctype
+        req = urllib.request.Request(url, data=data, headers=headers)
     else:
         data = json.dumps(payload or {}).encode()
-        req = urllib.request.Request(url, data=data,
-                                     headers={"Content-Type": "application/json"})
+        headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers)
     try:
         with _OPENER.open(req, timeout=timeout) as r:
             body = r.read(_API_MAX_BYTES + 1)
@@ -492,6 +510,14 @@ def api(method, payload=None, timeout=35, multipart=None):
                 "description": scrub(str(e))[:200]}
 
 
+def api(method, payload=None, timeout=35, multipart=None):
+    """Telegram API transport, journaled inside delivery scopes."""
+    sender = lambda: _api_transport(method, payload, timeout, multipart)
+    if _delivery_intent.active() and not method.startswith("get"):
+        return _delivery_intent.call(method, payload, multipart, sender)
+    return sender()
+
+
 def _fsync_dir(dir_path):
     """fsync a directory so a rename inside it survives a crash (POSIX).
     Windows has no directory fsync; silently skip there."""
@@ -525,14 +551,36 @@ def _replace_with_retry(src, dst):
     os.replace(src, dst)
 
 
+def _queue_encryption_kind(path):
+    """Return a versioned encryption domain for sensitive queue JSON."""
+    if not CFG.get("storage_encryption_enabled", False):
+        return None
+    try:
+        rel = Path(path).resolve().relative_to(QUEUE.resolve())
+    except ValueError:
+        return None
+    if len(rel.parts) < 2 or rel.suffix.lower() != ".json":
+        return None
+    area = rel.parts[0]
+    if area not in {"replies", "outbound", "failed", "drafts"}:
+        return None
+    # One domain across daemon-owned queue folders: records move between
+    # replies/outbound/failed during normal lifecycle transitions.
+    return "queue-json"
+
+
+def _storage_key():
+    return storage_crypto.load_key()
+
+
 def atomic_write(path, obj):
-    """Atomic JSON write, 0600 (queue/state may hold private content).
-    The tmp file lives in the same directory, is fsynced before the
-    rename, and the directory is fsynced after it, so neither the file
-    nor the rename is lost to a crash. A tmp-name collision retries
-    with a fresh name; a failed write never leaks its tmp file (and
-    never deletes a pre-existing file it did not create)."""
+    """Atomic JSON write; selected queue JSON is AES-256-GCM encrypted."""
     path = Path(path)
+    kind = _queue_encryption_kind(path)
+    payload = json.dumps(obj, ensure_ascii=False,
+                         separators=(",", ":")).encode("utf-8")
+    if kind:
+        payload = storage_crypto.seal(payload, _storage_key(), kind)
     tmp = None
     try:
         for _ in range(10):
@@ -542,20 +590,21 @@ def atomic_write(path, obj):
                 fd = os.open(candidate,
                              os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             except FileExistsError:
-                continue  # name collision: retry, touch nothing
+                continue
             tmp = candidate
             break
         if tmp is None:
             raise FileExistsError(f"cannot allocate tmp name for {path}")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False)
-            f.flush(); os.fsync(f.fileno())
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
         _replace_with_retry(tmp, path)
-        tmp = None  # rename consumed it; nothing left to clean up
+        tmp = None
         try:
             _fsync_dir(path.parent)
         except Exception:
-            pass  # durability best-effort on exotic filesystems
+            pass
         try:
             os.chmod(path, 0o600)
         except Exception:
@@ -564,22 +613,20 @@ def atomic_write(path, obj):
         if tmp is not None:
             tmp.unlink(missing_ok=True)
 
-
 def load_json_status(path, default=None):
-    """Three-state JSON load: ("missing"|"ok"|"corrupt", value).
-    Callers that must not confuse "no file yet" with "file is broken"
-    (state, cancelled, thinking, drafts) use this instead of load_json,
-    whose silent default once turned corruption into data loss.
-
-    A PermissionError that survives the sharing-violation retry is
-    RAISED, not reported as "corrupt": the file may be perfectly
-    valid behind a real ACL problem, and quarantining/rebuilding it
-    as corrupt would destroy good state. Callers on critical paths
-    fail loudly; the error is logged here first so it is never
-    silently swallowed either way."""
+    """Three-state JSON load. Encrypted records are authenticated before
+    parsing. Wrong/missing keys raise without modifying bytes; corrupt
+    envelopes are reported corrupt. Legacy plaintext migrates atomically."""
     path = Path(path)
+    kind = _queue_encryption_kind(path)
     try:
-        text = _read_text_with_retry(path)
+        if kind:
+            raw = _read_bytes_with_retry(path)
+        else:
+            # Preserve the established text-read retry contract for
+            # plaintext operational state and worker-facing request JSON.
+            text = _read_text_with_retry(path)
+            raw = text.encode("utf-8")
     except FileNotFoundError:
         return "missing", default
     except PermissionError:
@@ -589,10 +636,20 @@ def load_json_status(path, default=None):
     except Exception:
         return "corrupt", default
     try:
-        return "ok", json.loads(text)
-    except Exception:
+        if kind:
+            plain = storage_crypto.open_sealed(raw, _storage_key(), kind)
+            if plain is None:
+                value = json.loads(raw.decode("utf-8"))
+                atomic_write(path, value)
+                return "ok", value
+            raw = plain
+        return "ok", json.loads(raw.decode("utf-8"))
+    except (storage_crypto.StorageKeyMissing,
+            storage_crypto.StorageKeyMismatch):
+        raise
+    except (storage_crypto.StorageIntegrityError, UnicodeDecodeError,
+            json.JSONDecodeError, TypeError, ValueError):
         return "corrupt", default
-
 
 def load_json(path, default):
     return load_json_status(path, default)[1]
@@ -1018,7 +1075,8 @@ def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=Non
                                      {"markdown": chunk, "is_rtl": bool(CFG.get("rich_rtl"))})}
             if reply_to and idx == 0:
                 rich_payload["reply_parameters"] = {"message_id": reply_to}
-            r = api("sendRichMessage", rich_payload)
+            with _delivery_intent.operation(f"text:chunk:{idx}:rich"):
+                r = api("sendRichMessage", rich_payload)
             if r.get("ok"):
                 last = r
                 if isinstance(progress, dict):
@@ -1069,14 +1127,16 @@ def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=Non
                 if thread: p["message_thread_id"] = thread
                 if reply_to and idx == 0 and piece_idx == 0:
                     p["reply_parameters"] = {"message_id": reply_to}
-                last = api("sendMessage", p)
+                with _delivery_intent.operation(f"text:chunk:{idx}:fallback:{piece_idx}"):
+                    last = api("sendMessage", p)
                 if not last.get("ok"):
                     if reply_to and idx == 0 and piece_idx == 0 \
                             and _is_definite_format_error(last):
                         if _cancelled():
                             return _cancelled_result()
                         p.pop("reply_parameters", None)
-                        last = api("sendMessage", p)
+                        with _delivery_intent.operation(f"text:chunk:{idx}:fallback:{piece_idx}:without-reply"):
+                            last = api("sendMessage", p)
                     if not last.get("ok"):
                         return last
                 if isinstance(progress, dict):
@@ -1101,7 +1161,8 @@ def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=Non
             safe = _safe_inline_keyboard(buttons)
             if safe:
                 payload["reply_markup"] = {"inline_keyboard": safe}
-        last = api("sendMessage", payload)
+        with _delivery_intent.operation(f"text:chunk:{idx}:plain"):
+            last = api("sendMessage", payload)
         if not last.get("ok") and reply_to and idx == 0 \
                 and _is_definite_format_error(last):
             # Only a definite rejection (e.g. reply target deleted)
@@ -1110,7 +1171,8 @@ def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=Non
             if _cancelled():
                 return _cancelled_result()
             payload.pop("reply_parameters", None)
-            last = api("sendMessage", payload)
+            with _delivery_intent.operation(f"text:chunk:{idx}:plain:without-reply"):
+                last = api("sendMessage", payload)
         if not last.get("ok"):
             return last
         if isinstance(progress, dict):
@@ -1161,6 +1223,17 @@ def _attachment_denied(path):
     if name in _DENIED_BASENAMES or name.startswith(".env") \
             or name.startswith("cancelled.json.corrupt") \
             or Path(name).suffix in _DENIED_SUFFIXES:
+        return True
+    # Backup / rotation / quarantine variants of protected files, and
+    # well-known credential filenames, wherever they were copied.
+    if name.endswith((".bak", ".orig", ".save", "~")) \
+            or ".corrupt" in name \
+            or re.fullmatch(r".*\.log\.\d+", name) \
+            or name in ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+                        "credentials.json", "credentials", ".netrc",
+                        "authorized_keys") \
+            or name.startswith(("config.json.", "history.jsonl.",
+                                "state.json.", "daemon.log.")):
         return True
     return any(part.casefold() in ("queue", ".git") for part in path.parts)
 
@@ -1235,17 +1308,105 @@ def validate_attachment_path(file_path):
     return p, None
 
 
-def _open_attachment(p):
-    """Open a validated attachment path SAFELY and return (fh, size).
+def _windows_final_path_from_handle(handle):
+    """Return a normalized DOS/UNC path for a native Windows HANDLE."""
+    import ctypes
+    from ctypes import wintypes
 
-    Closes the validate->open TOCTOU window: POSIX opens with
-    O_NOFOLLOW (a symlink swapped in after validation fails) and
-    O_NONBLOCK (a FIFO swapped in cannot block the daemon), then
-    identity is re-checked from the fd itself -- regular file, size,
-    hardlink/protected-inode -- and on Linux the fd's final path
-    (/proc/self/fd) must still live under attachment_root and off
-    the denylist. On Windows the reparse-point attribute is checked
-    and the final path compared case-insensitively."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_final = kernel32.GetFinalPathNameByHandleW
+    get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR,
+                          wintypes.DWORD, wintypes.DWORD]
+    get_final.restype = wintypes.DWORD
+    buf = ctypes.create_unicode_buffer(32768)
+    length = get_final(handle, buf, len(buf), 0)
+    if not length:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if length >= len(buf):
+        raise OSError("opened path exceeds Windows path buffer limit")
+    final = buf.value
+    if final.startswith("\\\\?\\UNC\\"):
+        final = "\\\\" + final[8:]
+    elif final.startswith("\\\\?\\"):
+        final = final[4:]
+    return final
+
+
+def _windows_final_path_for_fd(fd):
+    """Resolve the final path from the opened Windows file descriptor."""
+    if os.name != "nt":
+        raise OSError("Windows handle-path lookup is available only on Windows")
+    import msvcrt
+    import ntpath
+    from ctypes import wintypes
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+    return ntpath.normpath(_windows_final_path_from_handle(handle))
+
+
+def _windows_final_path_for_path(path):
+    """Resolve a directory path through a handle so 8.3/long-name aliases
+    are compared in the same canonical namespace as the opened file handle.
+    Junctions are followed by CreateFileW; the returned directory target,
+    not the textual input, becomes the attachment-root trust anchor.
+    """
+    if os.name != "nt":
+        raise OSError("Windows path-handle lookup is available only on Windows")
+    import ctypes
+    import ntpath
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.HANDLE]
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    handle = create_file(str(path), 0, 0x1 | 0x2 | 0x4, None, 3,
+                         0x02000000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ntpath.normpath(_windows_final_path_from_handle(handle))
+    finally:
+        close_handle(handle)
+
+def _windows_path_is_within_root(final_path, root_path):
+    """Windows case-insensitive, separator-aware path containment."""
+    import ntpath
+    try:
+        final = ntpath.normcase(ntpath.normpath(str(final_path)))
+        root = ntpath.normcase(ntpath.normpath(str(root_path)))
+        return ntpath.commonpath([root, final]) == root
+    except (OSError, ValueError):
+        return False
+
+
+def _validate_windows_attachment_handle(fd, st):
+    """Validate path confinement and denylist against the opened handle."""
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+        raise ValueError("attachment is a reparse point; blocked")
+    final_text = _windows_final_path_for_fd(fd)
+    root_text = _windows_final_path_for_path(ATTACHMENT_ROOT)
+    if not _windows_path_is_within_root(final_text, root_text):
+        raise ValueError("attachment outside attachment_root blocked")
+    final = Path(final_text)
+    if _attachment_denied(final):
+        raise ValueError("attachment is a protected bridge file; blocked")
+    return final
+
+
+def _open_attachment(p):
+    """Open and validate the exact file object that will be uploaded.
+
+    POSIX uses O_NOFOLLOW/O_NONBLOCK, then checks the opened descriptor's
+    identity and (where available) /proc/self/fd final path. Windows uses
+    GetFinalPathNameByHandleW on the opened descriptor, not realpath(path),
+    so a path/junction swap cannot make the check inspect a different object.
+    """
     flags = os.O_RDONLY
     if os.name != "nt":
         flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -1256,18 +1417,7 @@ def _open_attachment(p):
         if err:
             raise ValueError(err)
         if os.name == "nt":
-            attrs = getattr(st, "st_file_attributes", 0)
-            if attrs & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
-                raise ValueError("attachment is a reparse point; blocked")
-            final = Path(os.path.realpath(p))
-            root = ATTACHMENT_ROOT.resolve()
-            if not str(final).casefold().startswith(
-                    str(root).casefold() + os.sep) \
-                    and str(final).casefold() != str(root).casefold():
-                raise ValueError("attachment outside attachment_root blocked")
-            if _attachment_denied(final):
-                raise ValueError(
-                    "attachment is a protected bridge file; blocked")
+            _validate_windows_attachment_handle(fd, st)
         elif os.path.isdir("/proc/self/fd"):
             final_raw = os.readlink(f"/proc/self/fd/{fd}")
             if final_raw.endswith(" (deleted)"):
@@ -1306,18 +1456,32 @@ def send_file(chat_id, kind, file_path, caption=None, thread=None,
         return {"ok": False,
                 "description": f"invalid caption_parse_mode "
                                f"{caption_parse_mode!r}"}
-    p, err = validate_attachment_path(file_path)
-    if err:
-        return {"ok": False, "description": err}
+    owned_descriptor = (file_path.get("_daemon_owned")
+                        if isinstance(file_path, dict) else None)
+    if owned_descriptor is not None:
+        try:
+            fh, size, owned_name = outbox_store.open_stream(
+                owned_descriptor, QUEUE, _storage_key())
+            p = Path(owned_name)
+        except Exception as e:
+            return {"ok": False, "description": scrub(str(e))[:150]}
+    else:
+        p, err = validate_attachment_path(file_path)
+        if err:
+            return {"ok": False, "description": err}
+        # Safe-open (fd identity re-checked), then size from the fd;
+        # stream at most that many bytes so a growing/swapped file cannot
+        # break Content-Length or the cap.
+        try:
+            fh, size = _open_attachment(p)
+        except Exception as e:
+            return {"ok": False, "description": scrub(str(e))[:150]}
     if should_cancel and should_cancel():
+        fh.close()
         return _cancelled_result()
-    # Safe-open (fd identity re-checked), then size from the fd;
-    # stream at most that many bytes so a growing/swapped file cannot
-    # break Content-Length or the cap.
-    try:
-        fh, size = _open_attachment(p)
-    except Exception as e:
-        return {"ok": False, "description": scrub(str(e))[:150]}
+    if size > CFG["max_upload_mb"] * 1024 * 1024:
+        fh.close()
+        return {"ok": False, "description": "file over upload limit"}
     if should_cancel and should_cancel():
         fh.close()
         return _cancelled_result()
@@ -1328,9 +1492,13 @@ def send_file(chat_id, kind, file_path, caption=None, thread=None,
              "audio": "audio", "animation": "animation",
              "sticker": "sticker", "video_note": "video_note"}.get(kind, "document")
     boundary = uuid.uuid4().hex
-    safe_name = re.sub(r'[^\w.\- ]', "_", p.name).strip() or "file"
+    safe_name = re.sub(r'[^\w.\- ]', "_", scrub(p.name)).strip() or "file"
     parts = []
     def add(name, value):
+        # Central outbound scrubbing covers multipart text fields too
+        # (caption, ids, parse_mode, ...), not only JSON payloads:
+        # a caption must not exfiltrate the bot token (Finding A).
+        value = scrub(str(value))
         parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
                      f'name="{name}"\r\n\r\n{value}\r\n'.encode())
     add("chat_id", str(chat_id))
@@ -1788,13 +1956,14 @@ def handle_stopped_generation(obj):
     return True
 
 
+@_delivery_intent.decorate("draft")
 def deliver_draft(path):
     rid = path.stem
     status, data = _load_delivery_file(path)
     if status == "fresh":
-        return False  # half-written draft; grace by mtime, then drop
-    path.unlink(missing_ok=True)  # drafts are ephemeral; never retry-loop
+        return False  # half-written draft; grace by mtime
     if status != "ok" or is_cancelled(rid) or not isinstance(data, dict):
+        path.unlink(missing_ok=True)
         if status in ("corrupt", "too_large"):
             log(f"draft dropped {rid}: {status}")
         return False
@@ -1802,6 +1971,7 @@ def deliver_draft(path):
     if pv is not None and (not isinstance(pv, int)
                            or isinstance(pv, bool)
                            or pv > PROTOCOL_VERSION):
+        path.unlink(missing_ok=True)
         log(f"draft dropped {rid}: unsupported protocol_version {pv!r}")
         return False
     req = load_json(QUEUE / "requests" / f"{rid}.json", {})
@@ -1809,26 +1979,36 @@ def deliver_draft(path):
         req = {}
     if req.get("chat_id") is not None and data.get("chat_id") is not None \
             and data["chat_id"] != req["chat_id"]:
+        path.unlink(missing_ok=True)
         log(f"draft dropped {rid}: chat_id differs from request chat")
         return False
     chat_id = data.get("chat_id") or req.get("chat_id")
     thread = data.get("message_thread_id", req.get("message_thread_id"))
     text = data.get("text", "")
     if not isinstance(text, str) or len(text) > 30000:
+        path.unlink(missing_ok=True)
         log(f"draft dropped {rid}: invalid/oversized text")
         return False
     try:
         _validate_rich_payload(data, "draft")
     except ValueError as e:
+        path.unlink(missing_ok=True)
         log(f"draft dropped {rid}: {e}")
         return False
+    # Keep the draft file until the journal has CONFIRMED the send. This
+    # lets PREPARED resume after a crash, while IN_FLIGHT is recovered as
+    # AMBIGUOUS and parked without sending again.
     r = send_rich_draft(chat_id, thread, rid, text,
                         rich_html=data.get("rich_html"),
                         rich_blocks=data.get("rich_blocks"),
                         should_cancel=lambda: is_cancelled(rid))
-    if not r.get("ok"):
-        log(f"draft failed {rid}: {scrub(str(r.get('description')))[:160]}")
-    return bool(r.get("ok"))
+    if r.get("ok"):
+        path.unlink(missing_ok=True)
+        return True
+    reason = scrub(str(r.get("description") or "draft delivery failed"))[:160]
+    _park_failed(path, rid, reason)
+    log(f"draft failed and parked {rid}: {reason}")
+    return False
 
 
 def thinking_map():
@@ -1845,12 +2025,171 @@ def set_thinking(rid, chat_id, msg_id, thread=None,
                      if business_connection_id else {})}
         atomic_write(THINKING, m)
 
+_typing_active = {}  # rid -> target + delivery/retry state
+_typing_thread = None
+# Telegram keeps a chat action visible for roughly five seconds and offers
+# no cancel. Delay the first action so sub-second Fast Path replies never
+# flash typing after the answer; renew before expiry while work is pending.
+_TYPING_GRACE_SECONDS = 1.2
+_TYPING_RENEW_SECONDS = 4.0
+_TYPING_RETRY_BASE_SECONDS = 2.0
+_TYPING_RETRY_MAX_SECONDS = 30.0
+
+
+def _send_typing(chat_id, thread=None, business_connection_id=None):
+    """Send one typing action and report Telegram's actual API result.
+
+    The old implementation ignored {ok:false} responses as well as network
+    exceptions, so the daemon silently treated rejected actions as success.
+    Typing is best-effort, but failure must be observable and retryable.
+    """
+    payload = {"chat_id": chat_id, "action": "typing"}
+    if thread is not None:
+        payload["message_thread_id"] = thread
+    if business_connection_id:
+        payload["business_connection_id"] = business_connection_id
+    try:
+        result = api("sendChatAction", payload, timeout=10)
+    except Exception as e:
+        result = {"ok": False,
+                  "description": f"{type(e).__name__}: {scrub(str(e))[:120]}"}
+    if not isinstance(result, dict):
+        result = {"ok": False, "description": "invalid Telegram API response"}
+    if result.get("ok") is not True:
+        code = result.get("error_code")
+        detail = scrub(str(result.get("description") or
+                            "Telegram rejected sendChatAction"))[:160]
+        log(f"typing action failed (code={code}): {detail}")
+        return False, result
+    return True, result
+
+
+def _typing_due_targets(now=None):
+    """Return chat targets due for a typing action.
+
+    Failed API attempts use bounded backoff. An in-flight target is never
+    submitted twice, and queued replies are removed before another action
+    can be sent.
+    """
+    now = time.monotonic() if now is None else now
+    due = {}
+    with thinking_lock:
+        for rid, state in list(_typing_active.items()):
+            if (QUEUE / "replies" / f"{rid}.json").exists():
+                _typing_active.pop(rid, None)
+                continue
+            if state.get("in_flight"):
+                continue
+            if now - state["since"] < _TYPING_GRACE_SECONDS:
+                continue
+            if now < state.get("next_try", 0):
+                continue
+            last_sent = state.get("last_sent")
+            if last_sent is not None and \
+                    now - last_sent < _TYPING_RENEW_SECONDS:
+                continue
+            key = (state["chat_id"], state.get("thread"),
+                   state.get("bcid"))
+            due.setdefault(key, []).append(rid)
+    return due
+
+
+def _typing_renew_once(now=None):
+    """Perform one renewal pass; split out for deterministic regression tests."""
+    now = time.monotonic() if now is None else now
+    attempted = 0
+    for (chat_id, thread, bcid), rids in _typing_due_targets(now).items():
+        with thinking_lock:
+            live = [rid for rid in rids
+                    if rid in _typing_active
+                    and not (QUEUE / "replies" / f"{rid}.json").exists()]
+            for rid in live:
+                _typing_active[rid]["in_flight"] = True
+        if not live:
+            continue
+
+        ok, result = _send_typing(chat_id, thread, bcid)
+        finished = time.monotonic()
+        params = result.get("parameters") if isinstance(result, dict) else None
+        retry_after = params.get("retry_after") if isinstance(params, dict) else None
+        if retry_after is None and isinstance(result, dict):
+            retry_after = result.get("retry_after")
+        if (isinstance(retry_after, (int, float))
+                and not isinstance(retry_after, bool) and retry_after > 0):
+            retry_delay = min(60.0, max(1.0, float(retry_after) + 1.0))
+        else:
+            retry_delay = None
+
+        with thinking_lock:
+            for rid in live:
+                state = _typing_active.get(rid)
+                if state is None:
+                    continue
+                state["in_flight"] = False
+                if ok:
+                    # Only a confirmed Telegram success advances last_sent.
+                    state["last_sent"] = finished
+                    state["failures"] = 0
+                    state["next_try"] = 0.0
+                else:
+                    failures = int(state.get("failures", 0)) + 1
+                    state["failures"] = failures
+                    delay = (retry_delay if retry_delay is not None else
+                             min(_TYPING_RETRY_MAX_SECONDS,
+                                 _TYPING_RETRY_BASE_SECONDS *
+                                 (2 ** min(failures - 1, 4))))
+                    state["next_try"] = finished + delay
+        attempted += 1
+    return attempted
+
+
+def _typing_renewal_loop():
+    while True:
+        try:
+            time.sleep(0.25)
+            _typing_renew_once()
+        except Exception as e:
+            # One malformed state entry, transient filesystem issue, or
+            # scheduler sleep error must not kill the renewal thread.
+            log("typing renewal loop recovered from "
+                f"{type(e).__name__}: {scrub(str(e))[:120]}")
+
+
+def _ensure_typing_thread():
+    """Start/restart the renewal thread if it is absent or has died."""
+    global _typing_thread
+    with thinking_lock:
+        if _typing_thread is not None and _typing_thread.is_alive():
+            return True
+        thread = threading.Thread(target=_typing_renewal_loop, daemon=True,
+                                  name="typing-renewal")
+        _typing_thread = thread
+        try:
+            thread.start()
+            return True
+        except Exception as e:
+            _typing_thread = None
+            log("could not start typing renewal thread: "
+                f"{type(e).__name__}: {scrub(str(e))[:120]}")
+            return False
+
 def send_thinking(rid, chat_id, thread=None, business_connection_id=None):
-    # One shared Thinking... per chat+thread+business connection; the
-    # whole check-send-record sequence holds thinking_lock so
-    # concurrent requests cannot double-post. Only conversational
-    # kinds call this (message/album/business/edited/callback-with-
-    # chat); notifications never post a thinking indicator.
+    # One shared indicator per chat+thread+business connection.
+    # Notifications never post a thinking indicator.
+    indicator = CFG.get("thinking_indicator", "typing")
+    if indicator == "off":
+        return
+    if indicator == "typing":
+        with thinking_lock:
+            _typing_active[rid] = {
+                "chat_id": chat_id, "thread": thread,
+                "bcid": business_connection_id,
+                "since": time.monotonic(), "last_sent": None,
+                "next_try": 0.0, "failures": 0, "in_flight": False}
+        # Always check liveness, not a one-way boolean: if the previous
+        # renewal thread died, the next request must be able to restart it.
+        _ensure_typing_thread()
+        return
     with thinking_lock:
         for info in thinking_map().values():
             if info.get("chat_id") == chat_id and info.get("thread") == thread \
@@ -1868,6 +2207,8 @@ def send_thinking(rid, chat_id, thread=None, business_connection_id=None):
 
 
 def clear_thinking(rid):
+    with thinking_lock:
+        _typing_active.pop(rid, None)
     with thinking_lock, lock:
         m = thinking_map(); info = m.pop(rid, None)
         shared = info and any(v.get("message_id") == info.get("message_id")
@@ -1886,12 +2227,40 @@ def clear_thinking(rid):
 _HISTORY_MAX_LINES = 5000
 
 
+def _history_storage_enabled():
+    return bool(CFG.get("storage_encryption_enabled", False))
+
+
+def _history_read_bytes():
+    """Read authenticated history or migrate legacy plaintext atomically."""
+    try:
+        raw = _read_bytes_with_retry(HISTORY)
+    except FileNotFoundError:
+        return b""
+    if not _history_storage_enabled():
+        return raw
+    plain = storage_crypto.open_sealed(raw, _storage_key(), "history-jsonl")
+    if plain is None:
+        raw.decode("utf-8")  # reject malformed legacy bytes before replacement
+        _history_write_bytes(raw)
+        return raw
+    return plain
+
+
+def _history_write_bytes(plain):
+    payload = (storage_crypto.seal(plain, _storage_key(), "history-jsonl")
+               if _history_storage_enabled() else plain)
+    storage_crypto.atomic_replace_bytes(HISTORY, payload, mode=0o600)
+
+
 def _history_tail_lines(n, chat_id, thread):
-    """Read only the END of history.jsonl: start with a 64KiB window
-    and double it until *n* matching (chat, thread) entries are in
-    view or the whole file has been read. The common case (recent
-    conversation) never parses the full file. Caller holds
-    _history_lock. Returns raw lines oldest-first."""
+    """Read the tail of plaintext history; encrypted history is a bounded
+    1MiB blob and is decrypted in full before filtering."""
+    if _history_storage_enabled():
+        try:
+            return _history_read_bytes().decode("utf-8", errors="replace").splitlines()
+        except FileNotFoundError:
+            return []
     try:
         size = HISTORY.stat().st_size
     except OSError:
@@ -1899,10 +2268,6 @@ def _history_tail_lines(n, chat_id, thread):
     window = 65536
     while True:
         start = max(0, size - window)
-        # Bounded sharing-violation retry (Windows): history.jsonl is
-        # atomically replaced by cleanup/rotation, and a read landing
-        # in that instant must not raise into the request path. A
-        # permission error that survives the retry still raises.
         for delay in _REPLACE_RETRY_DELAYS:
             try:
                 with open(HISTORY, "rb") as f:
@@ -1918,7 +2283,7 @@ def _history_tail_lines(n, chat_id, thread):
         text = raw.decode("utf-8", errors="replace")
         lines = text.splitlines()
         if start > 0 and lines:
-            lines = lines[1:]  # first line may be cut in half
+            lines = lines[1:]
         if start == 0:
             return lines
         matches = 0
@@ -1933,7 +2298,6 @@ def _history_tail_lines(n, chat_id, thread):
         if matches >= n:
             return lines
         window *= 4
-
 
 def history_tail(n=None, chat_id=None, thread=None):
     """Exact chat AND thread matching: thread=None returns only
@@ -1964,16 +2328,19 @@ def history_tail(n=None, chat_id=None, thread=None):
 
 
 def _rewrite_history(lines):
-    """Replace history.jsonl with *lines* via tmp+fsync+replace in the
-    same directory (never O_TRUNC in place: a crash mid-rotation must
-    not destroy the whole history). Caller holds _history_lock."""
+    """Atomically replace history. Plaintext retains the original Windows
+    sharing-violation retry path; encrypted mode seals before atomic rename."""
+    payload = "\n".join(lines) + ("\n" if lines else "")
+    if _history_storage_enabled():
+        _history_write_bytes(payload.encode("utf-8"))
+        return
     tmp = None
     try:
         candidate = HISTORY.with_name(f".history.{uuid.uuid4().hex[:8]}.tmp")
         fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         tmp = candidate
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + ("\n" if lines else ""))
+            f.write(payload)
             f.flush(); os.fsync(f.fileno())
         _replace_with_retry(tmp, HISTORY)
         tmp = None
@@ -1985,13 +2352,12 @@ def _rewrite_history(lines):
         if tmp is not None:
             tmp.unlink(missing_ok=True)
 
-
 def history_add(role, text, chat_id=None, thread=None):
     try:
         with _history_lock:
             _history_add_locked(role, text, chat_id, thread)
-    except Exception:
-        pass
+    except Exception as e:
+        _history_note_failure(e)
 
 
 def _history_add_locked(role, text, chat_id=None, thread=None):
@@ -2009,17 +2375,28 @@ def _history_add_locked(role, text, chat_id=None, thread=None):
                            "text": scrub(text or "")[:cap],
                            "chat_id": chat_id, "thread": thread},
                           ensure_ascii=False) + "\n"
-        fd = os.open(HISTORY, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(line)
-        os.chmod(HISTORY, 0o600)
-        # Cap/rotate: keep the newest lines once the file grows large.
-        if HISTORY.stat().st_size > 1024 * 1024:
-            lines = _read_text_with_retry(HISTORY, errors="replace").splitlines()
-            if len(lines) > _HISTORY_MAX_LINES:
-                _rewrite_history(lines[-(_HISTORY_MAX_LINES // 2):])
+        if _history_storage_enabled():
+            # Authenticated encryption cannot safely append in place.
+            combined = _history_read_bytes() + line.encode("utf-8")
+            if len(combined) > 1024 * 1024:
+                lines = combined.decode("utf-8", errors="replace").splitlines()
+                if len(lines) > _HISTORY_MAX_LINES:
+                    combined = ("\n".join(
+                        lines[-(_HISTORY_MAX_LINES // 2):]) + "\n").encode("utf-8")
+            _history_write_bytes(combined)
+        else:
+            # Preserve the legacy append path and its bounded Windows read
+            # retry semantics when encryption is disabled.
+            fd = os.open(HISTORY, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(line)
+            os.chmod(HISTORY, 0o600)
+            if HISTORY.stat().st_size > 1024 * 1024:
+                lines = _read_text_with_retry(HISTORY, errors="replace").splitlines()
+                if len(lines) > _HISTORY_MAX_LINES:
+                    _rewrite_history(lines[-(_HISTORY_MAX_LINES // 2):])
     except Exception:
-        pass
+        raise
 
 
 def cleanup_history():
@@ -2034,7 +2411,11 @@ def _cleanup_history_locked():
             return 0
         cutoff = time.time() - int(CFG.get("history_retention_days", 30)) * 86400
         keep = []
-        for x in _read_text_with_retry(HISTORY, errors="replace").splitlines():
+        history_text = (
+            _history_read_bytes().decode("utf-8", errors="replace")
+            if _history_storage_enabled()
+            else _read_text_with_retry(HISTORY, errors="replace"))
+        for x in history_text.splitlines():
             try:
                 e = json.loads(x)
             except Exception:
@@ -2133,7 +2514,78 @@ def _release_media(rid):
         _media_inflight.discard(rid)
 
 
+_MEDIA_CACHE_LOCK = threading.Lock()
+_MEDIA_CACHE_RESERVED_BYTES = 0
+_MEDIA_CACHE_RETRY_SECONDS = 30
+
+
+def _media_cache_usage_bytes():
+    """Size regular files in queue/media without following symlinks."""
+    total = 0
+    with os.scandir(QUEUE / "media") as entries:
+        for entry in entries:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+    return total
+
+
+def _reserve_media_cache_bytes(amount):
+    """Reserve worst-case per-download bytes before streaming to disk.
+
+    Concurrent download workers account for in-flight reservations as well
+    as completed files. If the directory cannot be inspected, fail closed.
+    """
+    global _MEDIA_CACHE_RESERVED_BYTES
+    maximum = int(CFG.get("max_media_cache_mb", 512)) * 1024 * 1024
+    amount = max(0, int(amount))
+    with _MEDIA_CACHE_LOCK:
+        try:
+            used = _media_cache_usage_bytes()
+        except OSError:
+            return False
+        if used + _MEDIA_CACHE_RESERVED_BYTES + amount > maximum:
+            return False
+        _MEDIA_CACHE_RESERVED_BYTES += amount
+        return True
+
+
+def _release_media_cache_bytes(amount):
+    global _MEDIA_CACHE_RESERVED_BYTES
+    with _MEDIA_CACHE_LOCK:
+        _MEDIA_CACHE_RESERVED_BYTES = max(
+            0, _MEDIA_CACHE_RESERVED_BYTES - max(0, int(amount)))
+
+
+def _media_cache_full_result(msg):
+    kind = next((name for name in _MEDIA_KINDS if msg.get(name)), "media")
+    obj = msg.get(kind)
+    if kind == "photo" and isinstance(obj, list):
+        obj = obj[-1] if obj else {}
+    fid = obj.get("file_id") if isinstance(obj, dict) else None
+    return {
+        "kind": kind, "file_id": fid,
+        "error": "media cache quota is full; download deferred",
+        "media_cache_full": True,
+    }
+
+
 def download_media(msg, rid):
+    """Bound cache usage across concurrent downloads; cache pressure is
+    retryable and does not consume the media failure-attempt budget."""
+    reservation = int(CFG.get("max_download_mb", 20)) * 1024 * 1024
+    if not _reserve_media_cache_bytes(reservation):
+        return _media_cache_full_result(msg)
+    try:
+        return _download_media_unreserved(msg, rid)
+    finally:
+        _release_media_cache_bytes(reservation)
+
+
+def _download_media_unreserved(msg, rid):
     """Download first attachment to queue/media; return info or None.
     Bytes are capped while streaming (declared file_size is not trusted),
     partials are deleted, extension is allowlisted, errors are scrubbed
@@ -2167,7 +2619,13 @@ def download_media(msg, rid):
         if ext not in _MEDIA_EXTS:
             ext = ".bin"
         dest = QUEUE / "media" / f"{rid}{ext}"
-        url = f"https://api.telegram.org/file/bot{TOKEN}/{fp}"
+        if PROXY_MODE:
+            url = f"{API_BASE}/file/{fp}"
+            dl_headers = _telegram_proxy_headers(
+                "GET", urllib.parse.urlsplit(url).path)
+        else:
+            url = f"{API_BASE}/file/bot{TOKEN}/{fp}"
+            dl_headers = {"User-Agent": "telegram-muse-bridge/daemon"}
         total = 0
         # Stream to a tmp file in the SAME directory, fsync, then
         # os.replace: a crash mid-download never leaves a partial file
@@ -2178,7 +2636,8 @@ def download_media(msg, rid):
             if remaining <= 0:
                 return {"kind": kind, "file_id": fid,
                         "error": "media download deadline exceeded"}
-            with _OPENER.open(url, timeout=min(60, remaining)) as resp:
+            dl_req = urllib.request.Request(url, headers=dl_headers)
+            with _OPENER.open(dl_req, timeout=min(60, remaining)) as resp:
                 # Tighten the socket timeout as the deadline nears so
                 # a slow-drip sender cannot hold a download slot past
                 # the overall deadline one tiny chunk at a time.
@@ -2209,13 +2668,24 @@ def download_media(msg, rid):
                             raise ValueError("media exceeds download cap")
                         f.write(chunk)
                     f.flush(); os.fsync(f.fileno())
-            _replace_with_retry(tmp, dest)
-            tmp = None
+            encrypted = bool(CFG.get("storage_encryption_enabled", False))
+            if encrypted:
+                # The durable queue copy is ciphertext. The legacy Muse
+                # reader path is materialized only at the handoff boundary.
+                storage_crypto.seal_file(
+                    tmp, dest.with_name(dest.name + ".enc"),
+                    storage_crypto.load_key(), "queue-media")
+                tmp.unlink(missing_ok=True)
+                tmp = None
+            else:
+                _replace_with_retry(tmp, dest)
+                tmp = None
             try:
                 _fsync_dir(dest.parent)
             except Exception:
                 pass
-            return {"kind": kind, "file_id": fid, "path": str(dest)}
+            return {"kind": kind, "file_id": fid, "path": str(dest),
+                    "encrypted_sidecar": encrypted}
         except Exception as e:
             if tmp is not None:
                 tmp.unlink(missing_ok=True)  # never keep partials
@@ -2277,6 +2747,53 @@ def submit_media(rid):
         return True
 
 
+def _purge_pending_plaintext_media(req):
+    """Remove a compatibility plaintext lease after a crash while request
+    is still media_pending. Encrypted sidecars remain the durable source.
+    """
+    if not CFG.get("storage_encryption_enabled") or not isinstance(req, dict):
+        return 0
+    candidates = []
+    media = req.get("media")
+    if isinstance(media, dict) and isinstance(media.get("path"), str):
+        candidates.append(Path(media["path"]))
+    for item in req.get("media_items") or []:
+        if isinstance(item, dict) and isinstance(item.get("path"), str):
+            candidates.append(Path(item["path"]))
+    removed = 0
+    key = storage_crypto.load_key()
+    for plain in candidates:
+        encrypted = plain.with_name(plain.name + ".enc")
+        if not plain.is_file():
+            continue
+        if not encrypted.is_file():
+            # Legacy plaintext from an older bridge version: migrate it
+            # before dropping the pending request's compatibility copy.
+            storage_crypto.seal_file(plain, encrypted, key, "queue-media")
+        plain.unlink(missing_ok=True)
+        removed += 1
+    return removed
+
+
+def _materialize_media_for_muse(items):
+    """Create the exact legacy path Muse expects, from authenticated sidecar.
+
+    Plaintext exists only while Muse is actively consuming the request;
+    _delete_request_media removes it after delivery/cancel. A restart while
+    the request is still pending removes an interrupted compatibility copy.
+    """
+    if not CFG.get("storage_encryption_enabled"):
+        return
+    key = storage_crypto.load_key()
+    for item in items or []:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            continue
+        plain = Path(item["path"])
+        encrypted = plain.with_name(plain.name + ".enc")
+        if encrypted.is_file():
+            storage_crypto.open_file(encrypted, plain, key, "queue-media")
+
+
 def _process_media_pending(rid, now=None):
     """Download/recover one media_pending request from its durable
     manifest (media_source / album_items[].media_source).
@@ -2304,6 +2821,7 @@ def _process_media_pending_claimed(rid, now=None):
         req = load_json(path, None)
         if not isinstance(req, dict) or not req.get("media_pending"):
             return "gone"
+        _purge_pending_plaintext_media(req)
         if is_cancelled(rid) or (QUEUE / "replies" / f"{rid}.json").exists():
             return "untouched"
         next_try = req.get("media_next_try")
@@ -2323,6 +2841,7 @@ def _process_media_pending_claimed(rid, now=None):
         # Already-resolved media with a stale pending flag: just clear it.
         if not is_album and isinstance(req.get("media"), dict) \
                 and req["media"].get("path"):
+            _materialize_media_for_muse([req["media"]])
             req["media_pending"] = False
             req["media_next_try"] = 0
             atomic_write(path, req)
@@ -2394,10 +2913,14 @@ def _process_media_pending_claimed(rid, now=None):
                 if isinstance(prev, dict) and prev.get("too_big"):
                     items.append(prev)
                     continue
-                if isinstance(prev, dict) and prev.get("path") \
-                        and Path(prev["path"]).exists():
-                    items.append(prev)  # keep earlier successes
-                    continue
+                if isinstance(prev, dict) and prev.get("path"):
+                    prev_path = Path(prev["path"])
+                    prev_encrypted = prev_path.with_name(prev_path.name + ".enc")
+                    if prev_path.exists() or (
+                            CFG.get("storage_encryption_enabled")
+                            and prev_encrypted.is_file()):
+                        items.append(prev)  # keep earlier successes/sidecars
+                        continue
                 if not _valid_media_source(src):
                     items.append({
                         "kind": (src or {}).get("kind") or "media",
@@ -2464,12 +2987,21 @@ def _process_media_pending_claimed(rid, now=None):
         retryable = [it for it in items
                      if it.get("error") and not it.get("terminal")]
         errors = [it for it in items if it.get("error")]
+        cache_full = any(it.get("media_cache_full") for it in items)
         if grew:
             # New album members arrived during the download; stay
             # pending so the timer/sweeper processes the full album.
             latest["media_pending"] = True
             latest["media_next_try"] = now
             status = "pending"
+        elif cache_full:
+            # Cache pressure is environmental backpressure, not a failed
+            # Telegram download. Return this attempt to the budget and
+            # retry after retention/operator cleanup frees disk space.
+            latest["media_pending"] = True
+            latest["media_attempts"] = max(0, attempts - 1)
+            latest["media_next_try"] = now + _MEDIA_CACHE_RETRY_SECONDS
+            status = "cache_backpressure"
         elif retryable and attempts < _MEDIA_MAX_ATTEMPTS:
             latest["media_pending"] = True
             latest["media_next_try"] = now + _media_backoff(attempts)
@@ -2483,6 +3015,10 @@ def _process_media_pending_claimed(rid, now=None):
                 str(errors[0].get("error")))[:200]
         else:
             latest.pop("media_error", None)
+        # media_pending=False is the handoff to Muse. Materialize the
+        # exact historical path only after the encrypted download is durable.
+        if not latest.get("media_pending"):
+            _materialize_media_for_muse(items)
         atomic_write(path, latest)
     log(f"media {status} {rid} attempt={attempts}")
     return status
@@ -2508,6 +3044,7 @@ def recover_media_pending(now=None, inline=False):
         req = load_json(path, None)
         if not isinstance(req, dict) or not req.get("media_pending"):
             continue
+        _purge_pending_plaintext_media(req)
         if is_cancelled(rid) or (QUEUE / "replies" / f"{rid}.json").exists():
             continue
         next_try = req.get("media_next_try")
@@ -2572,22 +3109,34 @@ def _delete_request_media(rid):
 
 
 def cleanup_media(ttl_days=7):
-    """Prune downloaded media older than ttl_days. ttl_days <= 0 DISABLES
-    time-based pruning entirely (it must never mean "delete everything
-    older than now")."""
+    """Prune old downloaded media and orphaned partial files.
+
+    ttl_days <= 0 disables all time-based pruning. A partial downloader
+    temp file older than one hour is considered orphaned: active downloads
+    have a much shorter enforced deadline. lstat avoids following symlinks.
+    """
     if not isinstance(ttl_days, (int, float)) or ttl_days <= 0:
         return 0
-    cutoff = time.time() - ttl_days * 86400
+    now = time.time()
+    cutoff = now - ttl_days * 86400
+    partial_cutoff = now - max(3600, _MEDIA_DOWNLOAD_DEADLINE * 2)
     removed = 0
     try:
         for f in (QUEUE / "media").glob("*"):
             try:
-                if f.is_file() and f.stat().st_mtime < cutoff:
+                st = f.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                is_partial = f.name.startswith(".") and f.name.endswith(".tmp")
+                if (is_partial and st.st_mtime < partial_cutoff) \
+                        or st.st_mtime < cutoff:
                     f.unlink(missing_ok=True)
                     removed += 1
-            except Exception:
-                pass
-    except Exception:
+            except FileNotFoundError:
+                continue
+            except OSError:
+                continue
+    except OSError:
         pass
     return removed
 
@@ -2617,44 +3166,74 @@ def cleanup_failed(ttl_days=7):
 _CANCELLED_MARKER = BRIDGE / "cancelled.json.corrupt_marker"
 _CANCELLED_KEEP = 500
 _CANCELLED_MIN_AGE = 86400  # a tombstone younger than 24h is never evicted
+_CANCELLED_STATE_FATAL = False
 
 
 def _load_cancelled():
-    """Load tombstones. A corrupt file is quarantined AND a marker is
-    left behind: while the marker exists is_cancelled() fails CLOSED
-    (everything counts as cancelled) instead of silently forgetting
-    every cancellation. The operator inspects the quarantined file,
-    restores what they can into cancelled.json, then deletes
-    cancelled.json.corrupt_marker to resume delivery."""
+    """Load tombstones and fail closed even if marker creation fails.
+
+    The durable marker is created BEFORE the corrupt state is quarantined.
+    If the filesystem refuses marker creation, the original corrupt file
+    is left in place and an in-process fatal flag suppresses every request;
+    the daemon never converts an unknown cancellation state into an empty
+    one. The hook independently refuses claims while cancelled.json is
+    corrupt or the marker exists.
+    """
+    global _CANCELLED_STATE_FATAL
     with lock:
+        if _CANCELLED_STATE_FATAL or _CANCELLED_MARKER.exists():
+            return {}
         status, value = load_json_status(CANCELLED_PATH, {})
         if status == "ok" and isinstance(value, dict):
             return value
         if status == "missing":
             return {}
-        _quarantine_file(CANCELLED_PATH, "cancelled state")
+        # Establish the fail-closed guard first. O_EXCL avoids truncating
+        # an existing operator marker and a failed write never deletes the
+        # original corrupt state.
         try:
             fd = os.open(_CANCELLED_MARKER,
-                         os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write("cancelled.json was corrupt and quarantined; "
-                        "delivery is fail-closed until the operator "
-                        "inspects it and deletes this marker.\n")
-        except Exception:
+                f.write("cancelled.json was corrupt; delivery and claims "
+                        "are fail-closed until the operator inspects "
+                        "the quarantined state and removes this marker.\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except FileExistsError:
             pass
+        except Exception as e:
+            _CANCELLED_STATE_FATAL = True
+            log("CRITICAL: cancelled state is corrupt and the durable "
+                "fail-closed marker could not be created; all delivery "
+                "is suppressed in this process. Restore filesystem "
+                "permissions and restart after inspecting the state. "
+                f"({type(e).__name__})")
+            return {}
+        if not _CANCELLED_MARKER.is_file():
+            _CANCELLED_STATE_FATAL = True
+            log("CRITICAL: cancelled state is corrupt and its fail-closed "
+                "marker is unavailable; all delivery is suppressed")
+            return {}
+        try:
+            _quarantine_file(CANCELLED_PATH, "cancelled state")
+        except Exception as e:
+            # Marker already exists, so claims and delivery remain blocked.
+            log("WARNING: cancelled state quarantine failed; durable "
+                "marker remains active (" + type(e).__name__ + ")")
         log("WARNING: cancelled state corrupt; FAIL-CLOSED (all "
-            "delivery suppressed) until cancelled.json.corrupt_marker "
-            "is removed by the operator")
+            "delivery and claims suppressed) until cancelled.json.corrupt_marker "
+            "is removed by the operator after inspection")
         return {}
 
 
 def is_cancelled(rid):
     with lock:
-        cancelled = _load_cancelled()  # quarantines + marks corruption
-        if _CANCELLED_MARKER.exists():
-            return True  # fail closed until the operator clears it
-        return rid in cancelled
-
+        if _CANCELLED_STATE_FATAL or _CANCELLED_MARKER.exists():
+            return True
+        cancelled = _load_cancelled()
+        return (_CANCELLED_STATE_FATAL or _CANCELLED_MARKER.exists()
+                or rid in cancelled)
 
 def add_cancelled(rids):
     rids = [r for r in rids if r]
@@ -2662,6 +3241,8 @@ def add_cancelled(rids):
         return
     with lock:
         m = _load_cancelled()
+        if _CANCELLED_STATE_FATAL or _CANCELLED_MARKER.exists():
+            return
         now = int(time.time())
         for r in rids:
             m[r] = now
@@ -2719,6 +3300,522 @@ def cancel_all(chat_id, thread=None):
                 _albums[key]["timer"].cancel()
             _albums.pop(key, None)
     return n
+
+
+# ------------------------------------------------------- fast path
+# Zero-cost fast path: a second worker INSIDE the daemon that races
+# the 5s hook for simple text requests using the SAME claim protocol
+# (claims.lock + O_EXCL claim file + claim_token fencing) and writes
+# the reply atomically into queue/replies/, so delivery, chunking,
+# cancel, history and fencing are exactly the existing chain. It
+# never runs before the queue and never sends directly. Any failure
+# releases the claim and the request falls back transparently to the
+# Muse hook worker (never deleted, never parked). Default OFF.
+_FAST_STATE_PATH = BRIDGE / "fast_path_state.json"
+_FAST_SYSTEM_PROMPT = (
+    "تو دستیار فارسی‌زبان این پل تلگرام هستی. پاسخ دقیق و کامل بده؛ "
+    "چیزی از پاسخ لازم را خلاصه یا حذف نکن مگر کاربر خودش خواسته "
+    "باشد، اما حاشیه، تکرار و توضیح اضافی هم نده. عمق پاسخ متناسب "
+    "با پرسش باشد: پرسش ساده پاسخ مستقیم، پرسش پیچیده پاسخ کامل و "
+    "مستدل. به زبان پیام کاربر پاسخ بده. اگر پاسخ "
+    "را نمی‌دانی یا مطمئن نیستی، صریح بگو نمی‌دانی و حدس نزن. ابزار، "
+    "فایل یا دسترسی به سیستم نداری؛ اگر درخواست به آن‌ها نیاز دارد "
+    "بگو این مسیر سریع نمی‌تواند انجامش دهد.")
+_FAST_MAX_TEXT_CHARS = 8000
+_FAST_RID_COOLDOWN_SECONDS = 600
+_fast_lock = threading.Lock()
+_fast_inflight = set()
+_fast_rid_cooldown = {}       # rid -> monotonic deadline (fast only)
+_fast_provider_cooldown_until = 0.0
+_fast_provider_cache = {"sig": None, "provider": None}
+_fast_provider_override = None  # tests inject a mock provider here
+_FAST_PREFIX_RE = re.compile(r"^/(fast|muse)(?:@\w+)?(?:\s+|$)(.*)$",
+                             re.IGNORECASE | re.DOTALL)
+_FAST_ALLOWED_REQ_KEYS = {
+    "protocol_version", "id", "kind", "chat_id", "user_id",
+    "message_id", "message_thread_id", "text", "history",
+    "instruction", "media", "reply_to", "created_at", "input_kinds",
+    "media_group_id", "update_id", "actor_trust"}
+
+
+class _ClaimsFileLock:
+    """Same advisory lock the hook takes (queue/claims.lock):
+    flock on POSIX, msvcrt byte lock on Windows."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._fd = None
+
+    def acquire(self, timeout=10.0):
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._fd = fd
+                    return True
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        os.close(fd)
+                        return False
+                    time.sleep(0.02)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def release(self):
+        if self._fd is None:
+            return
+        fd, self._fd = self._fd, None
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def _fast_enabled():
+    return bool(CFG.get("fast_path_enabled")) \
+        and CFG.get("fast_path_routing", "auto") != "off" \
+        and _fast_path_mod is not None
+
+
+def _fast_log_event(event):
+    """Timing stages only; never message content, never the key."""
+    parts = [f"fast_path {event.get('stage')}",
+             f"provider={event.get('provider')}",
+             f"model={event.get('model')}"]
+    for k in ("status", "attempts", "elapsed_s", "reply_chars", "kind",
+              "retry_after"):
+        if event.get(k) is not None:
+            parts.append(f"{k}={event[k]}")
+    log(" ".join(parts))
+
+
+def _fast_get_provider():
+    if _fast_provider_override is not None:
+        return _fast_provider_override
+    if _fast_path_mod is None:
+        return None
+    key = _fast_path_mod.api_key_from_env()
+    sig = (CFG.get("fast_path_provider"), CFG.get("fast_path_model"),
+           CFG.get("fast_path_base_url"),
+           CFG.get("fast_path_timeout_seconds"),
+           CFG.get("fast_path_max_output_tokens"), key)
+    with _fast_lock:
+        if _fast_provider_cache["sig"] == sig:
+            return _fast_provider_cache["provider"]
+        try:
+            provider = _fast_path_mod.build_provider(
+                CFG, api_key=key, log_fn=_fast_log_event)
+        except Exception as e:
+            log(f"fast_path provider build failed: {scrub(str(e))[:160]}")
+            provider = None
+        _fast_provider_cache.update(sig=sig, provider=provider)
+        return provider
+
+
+def _fast_eligible(req):
+    """Conservative eligibility. Returns (ok, model_text, reason).
+    Only a plain operator text message with no media, no optional
+    payload fields, no instruction and no reply context qualifies;
+    everything else stays on the Muse path untouched."""
+    if not _fast_enabled():
+        return False, "", "disabled"
+    if not isinstance(req, dict):
+        return False, "", "not_a_request"
+    if set(req) - _FAST_ALLOWED_REQ_KEYS:
+        return False, "", "extra_fields"
+    if req.get("kind") != "message":
+        return False, "", "kind"
+    if req.get("user_id") not in ALLOW_USERS:
+        return False, "", "not_operator"
+    if req.get("actor_trust") not in (None, "operator"):
+        return False, "", "actor_trust"
+    if req.get("media") is not None or req.get("media_group_id"):
+        return False, "", "media"
+    if req.get("input_kinds"):
+        return False, "", "input_kinds"
+    if (req.get("instruction") or "").strip():
+        return False, "", "instruction"
+    if req.get("reply_to") is not None:
+        return False, "", "reply_to"
+    text = req.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return False, "", "empty_text"
+    text = text.strip()
+    routing = CFG.get("fast_path_routing", "auto")
+    m = _FAST_PREFIX_RE.match(text)
+    if m:
+        if m.group(1).lower() == "muse":
+            return False, "", "manual_muse"
+        text = m.group(2).strip()
+        if not text:
+            return False, "", "empty_after_fast_prefix"
+    elif routing == "manual":
+        return False, "", "manual_routing"
+    elif text.startswith("/"):
+        return False, "", "command"
+    if len(text) > _FAST_MAX_TEXT_CHARS:
+        return False, "", "too_long"
+    # Quality over speed: complex/analytical asks stay on the Muse
+    # path. Measured 2026-12-25: model thinking on Workers AI took
+    # >90s / returned empty for complex Persian prompts, while
+    # thinking-off answers were long but shallower; neither may
+    # silently replace a full-quality answer. Explicit /fast still
+    # forces the fast path at the operator's choice.
+    if not m and _fast_is_complex(text):
+        return False, "", "complex_muse_path"
+    return True, text, "ok"
+
+
+_FAST_COMPLEX_RE = re.compile(
+    r"تحلیل|استدلال|اثبات|مقایسه|چرا|چگونه|حل کن|محاسبه|برنامه|کد|"
+    r"خطا|دیباگ|طراحی|بررسی کن|توضیح بده|مرحله|دلیل|علت|"
+    r"analyze|explain|prove|compare|debug|calculate|why|how does|"
+    r"```|\bdef \b|\bclass \b|[=+\-*/^]{2,}|\d+\s*[+\-*/=]\s*\d+",
+    re.IGNORECASE)
+
+def _fast_is_complex(text):
+    """Complex/analytical asks are routed to the Muse path (see
+    _fast_eligible): speed must never be bought with quality."""
+    t = text or ""
+    return len(t) > 240 or bool(_FAST_COMPLEX_RE.search(t)) \
+        or t.count("؟") + t.count("?") >= 2 or t.count("\n") >= 3
+
+
+def _fast_messages(req, text):
+    """System prompt + this chat/thread's history (already separated
+    per chat/thread in the request) + current text. History roles
+    other than user/assistant are dropped, never promoted."""
+    msgs = [{"role": "system", "content": _FAST_SYSTEM_PROMPT}]
+    for entry in req.get("history") or []:
+        if isinstance(entry, dict) \
+                and entry.get("role") in ("user", "assistant") \
+                and isinstance(entry.get("text"), str) \
+                and entry["text"].strip():
+            msgs.append({"role": entry["role"],
+                         "content": entry["text"][:8000]})
+    msgs.append({"role": "user", "content": text})
+    return msgs
+
+
+def _fast_try_claim(rid):
+    """Claim with the hook's exact protocol. Returns claim_token or
+    None (already claimed / replied / cancelled / lock timeout).
+    Never reclaims an existing claim, expired or not: lease-expiry
+    reclaim stays the hook's job, so a slow Muse worker can never
+    be raced by the fast path."""
+    claim_path = QUEUE / "claims" / f"{rid}.claim"
+    file_lock = _ClaimsFileLock(QUEUE / "claims.lock")
+    if not file_lock.acquire():
+        return None
+    try:
+        if is_cancelled(rid):
+            return None
+        if (QUEUE / "replies" / f"{rid}.json").exists():
+            return None
+        if not (QUEUE / "requests" / f"{rid}.json").exists():
+            return None
+        token = uuid.uuid4().hex
+        try:
+            fd = os.open(claim_path,
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return None
+        try:
+            os.write(fd, f"{int(time.time())} {token}\n".encode("ascii"))
+        finally:
+            os.close(fd)
+        return token
+    finally:
+        file_lock.release()
+
+
+def _fast_claim_token_now(rid):
+    try:
+        parts = (QUEUE / "claims" / f"{rid}.claim") \
+            .read_text().strip().split()
+        return parts[1] if len(parts) > 1 else ""
+    except Exception:
+        return ""
+
+
+def _fast_release_claim(rid, token):
+    """Release only our own claim generation (fencing): if the claim
+    was reclaimed by someone else, their file is left alone."""
+    file_lock = _ClaimsFileLock(QUEUE / "claims.lock")
+    if not file_lock.acquire():
+        return False
+    try:
+        if _fast_claim_token_now(rid) != token:
+            return False
+        (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
+        return True
+    finally:
+        file_lock.release()
+
+
+def _fast_write_reply(rid, token, text):
+    """Publish the reply only while we still own the claim and the
+    request is not cancelled; the daemon's delivery fencing then
+    verifies the same token again."""
+    file_lock = _ClaimsFileLock(QUEUE / "claims.lock")
+    if not file_lock.acquire():
+        return False
+    try:
+        if is_cancelled(rid):
+            return False
+        if _fast_claim_token_now(rid) != token:
+            return False
+        if (QUEUE / "replies" / f"{rid}.json").exists():
+            return False
+        atomic_write(QUEUE / "replies" / f"{rid}.json",
+                     {"text": text, "rich": False,
+                      "claim_token": token})
+        return True
+    finally:
+        file_lock.release()
+
+
+def _fast_daily_state(now=None):
+    """(date_str_utc, count, corrupt). Missing file = fresh day."""
+    today = datetime.fromtimestamp(
+        time.time() if now is None else now,
+        tz=timezone.utc).strftime("%Y-%m-%d")
+    status, value = load_json_status(_FAST_STATE_PATH, None)
+    if status == "missing":
+        return today, 0, False
+    if status != "ok" or not isinstance(value, dict) \
+            or not isinstance(value.get("count"), int) \
+            or isinstance(value.get("count"), bool):
+        return today, 0, True
+    if value.get("date") != today:
+        return today, 0, False
+    return today, value["count"], False
+
+
+def _fast_daily_available(cap):
+    if not cap:
+        return True
+    _today, count, corrupt = _fast_daily_state()
+    return not corrupt and count < cap
+
+
+def _fast_daily_reserve(cap):
+    """Count one provider attempt against today's UTC cap (in-process
+    lock + atomic file write). Corrupt state or a failed write fails
+    CLOSED to the Muse path, never to unbounded provider spend.
+    Attempts count even when the provider errors: free quotas count
+    attempts too."""
+    with _fast_lock:
+        today, count, corrupt = _fast_daily_state()
+        if corrupt:
+            log("fast_path daily state corrupt; failing closed to "
+                "Muse path until fast_path_state.json is removed")
+            return False
+        if cap and count >= cap:
+            return False
+        try:
+            atomic_write(_FAST_STATE_PATH,
+                         {"date": today, "count": count + 1})
+        except Exception as e:
+            log(f"fast_path daily state write failed: "
+                f"{scrub(str(e))[:120]}; falling back to Muse")
+            return False
+        return True
+
+
+def _fast_fallback(rid, token, reason, provider_cooldown=0):
+    """Release our claim, cool this rid down for the fast path only,
+    and leave the request for the Muse hook. Nothing is deleted or
+    parked; user-visible behaviour is the pre-fast-path one."""
+    global _fast_provider_cooldown_until
+    with _fast_lock:
+        _fast_rid_cooldown[rid] = \
+            time.monotonic() + _FAST_RID_COOLDOWN_SECONDS
+        if provider_cooldown:
+            _fast_provider_cooldown_until = max(
+                _fast_provider_cooldown_until,
+                time.monotonic() + provider_cooldown)
+    _fast_release_claim(rid, token)
+    log(f"fast_path fallback {rid} reason={reason}; "
+        f"request left for Muse worker")
+
+
+def _fast_process(rid, req, text):
+    """Claim -> provider -> atomic reply. True iff a reply was
+    published; False means fallback/cancel/race (Muse path)."""
+    provider = _fast_get_provider()
+    if provider is None:
+        return False
+    token = _fast_try_claim(rid)
+    if token is None:
+        return False
+    try:
+        if is_cancelled(rid):
+            _fast_release_claim(rid, token)
+            return False
+        cap = CFG.get("fast_path_daily_request_cap", 400)
+        if not _fast_daily_reserve(cap):
+            _fast_fallback(rid, token, "daily_cap")
+            return False
+        try:
+            os.utime(QUEUE / "claims" / f"{rid}.claim", None)
+        except OSError:
+            pass
+        started = time.monotonic()
+        try:
+            reply_text = provider.complete(
+                _fast_messages(req, text), thinking=False)
+        except Exception as e:
+            kind = getattr(e, "kind", type(e).__name__)
+            cooldown = 0
+            if kind == "rate_limited":
+                cooldown = getattr(e, "retry_after", None) or 60
+            _fast_fallback(rid, token, kind,
+                           provider_cooldown=cooldown)
+            return False
+        if not isinstance(reply_text, str) or not reply_text.strip():
+            _fast_fallback(rid, token, "empty_reply")
+            return False
+        if is_cancelled(rid):
+            _fast_release_claim(rid, token)
+            log(f"fast_path reply discarded by /cancel {rid}")
+            return False
+        if not _fast_write_reply(rid, token, reply_text):
+            _fast_fallback(rid, token, "reply_publish_refused")
+            return False
+        log(f"fast_path replied {rid} "
+            f"elapsed_s={time.monotonic() - started:.3f} "
+            f"chars={len(reply_text)}")
+        return True
+    except Exception as e:  # never wedge the queue on a fast-path bug
+        log(f"fast_path error {rid}: {scrub(str(e))[:160]}; "
+            f"falling back to Muse")
+        _fast_fallback(rid, token, "internal_error")
+        return False
+
+
+def _fast_scan_once():
+    """One scan over pending requests; returns replies published.
+    Safe from several worker threads: inflight set + O_EXCL claim
+    make double-processing impossible."""
+    if not _fast_enabled():
+        return 0
+    if time.monotonic() < _fast_provider_cooldown_until:
+        return 0
+    if not _fast_daily_available(
+            CFG.get("fast_path_daily_request_cap", 400)):
+        return 0
+    try:
+        paths = sorted((QUEUE / "requests").glob("*.json"),
+                       key=lambda p: (p.stat().st_mtime, p.name))
+    except OSError:
+        return 0
+    handled = 0
+    now = time.monotonic()
+    for path in paths:
+        rid = path.stem
+        with _fast_lock:
+            if rid in _fast_inflight:
+                continue
+            if _fast_rid_cooldown.get(rid, 0) > now:
+                continue
+        if (QUEUE / "claims" / f"{rid}.claim").exists():
+            continue  # hook (or another fast worker) owns it
+        if (QUEUE / "replies" / f"{rid}.json").exists():
+            continue
+        req = load_json(path, None)
+        ok, text, _reason = _fast_eligible(req)
+        if not ok:
+            continue
+        with _fast_lock:
+            if rid in _fast_inflight:
+                continue
+            _fast_inflight.add(rid)
+        try:
+            if _fast_process(rid, req, text):
+                handled += 1
+        finally:
+            with _fast_lock:
+                _fast_inflight.discard(rid)
+        if time.monotonic() < _fast_provider_cooldown_until:
+            break
+    return handled
+
+
+def _fast_worker_loop():
+    while True:
+        try:
+            _fast_scan_once()
+        except Exception as e:
+            log(f"fast_path worker error: {scrub(str(e))[:160]}")
+        _fast_wake.wait(0.5)  # wake event + short polling backstop
+        _fast_wake.clear()
+
+
+def _start_fast_workers():
+    """Start fast-path threads from main(). Returns [] (Muse path
+    untouched) when disabled, routing=off, module missing, or a
+    required API key is absent from the environment."""
+    if not CFG.get("fast_path_enabled"):
+        return []
+    if CFG.get("fast_path_routing", "auto") == "off":
+        log("fast_path enabled but routing=off; no fast workers")
+        return []
+    if _fast_path_mod is None:
+        log("WARNING: fast_path_enabled but fast_path.py unavailable; "
+            "continuing on Muse path only")
+        return []
+    provider = _fast_get_provider()
+    if provider is None:
+        log("WARNING: fast_path provider unavailable; continuing on "
+            "Muse path only")
+        return []
+    if getattr(provider, "requires_key", True) \
+            and not _fast_path_mod.api_key_from_env() \
+            and _fast_provider_override is None:
+        log("WARNING: fast_path_enabled but FAST_PATH_API_KEY is not "
+            "set in the daemon environment; fast path stays off, "
+            "Muse path untouched")
+        return []
+    if CFG.get("fast_path_timeout_seconds", 20) \
+            >= CFG.get("lease_seconds", 300):
+        log("WARNING: fast_path_timeout_seconds >= lease_seconds; "
+            "the hook may reclaim a slow fast claim and duplicate "
+            "the reply -- lower the timeout or raise the lease")
+    n = CFG.get("fast_path_max_concurrency", 2)
+    if not isinstance(n, int) or isinstance(n, bool):
+        n = 2
+    n = max(1, min(n, 8))
+    threads = []
+    for i in range(n):
+        t = threading.Thread(target=_fast_worker_loop, daemon=True,
+                             name=f"fast-path-{i}")
+        t.start()
+        threads.append(t)
+    log(f"fast_path workers started n={n} "
+        f"provider={CFG.get('fast_path_provider')} "
+        f"model={CFG.get('fast_path_model')} "
+        f"routing={CFG.get('fast_path_routing', 'auto')}")
+    return threads
 
 
 _STRINGS = {
@@ -2799,8 +3896,26 @@ def status_text():
             lines.append(f"last poll error: {scrub(str(err['description']))[:120]}")
         if snap.get("fatal_error"):
             lines.append(f"fatal error: {scrub(str(snap['fatal_error']))[:160]}")
+        history_failures = snap.get("history_write_failures", 0)
+        if isinstance(history_failures, int) and history_failures > 0:
+            last_history = snap.get("last_history_error") or {}
+            desc = scrub(str(last_history.get("description") or "unknown"))[:120]
+            lines.append(
+                f"history write failures: {history_failures} (last: {desc})")
+        if snap.get("queue_backpressure"):
+            pending = snap.get("queue_pending_at_backpressure", "?")
+            maximum = snap.get("queue_limit_at_backpressure", "?")
+            lines.append(
+                f"QUEUE BACKPRESSURE: {pending}/{maximum}; latest Telegram update is waiting unacked")
         lines += [
             f"queued requests: {counts.get('pending', count('requests'))}",
+            f"queue capacity: {counts.get('pending', count('requests'))}/{counts.get('max_pending_requests', CFG.get('max_pending_requests', 1000))} "
+            f"(expired: {counts.get('expired', 0)}, TTL: {counts.get('request_ttl_seconds', 0)}s)",
+            "media cache: "
+            + (f"{counts['media_cache_bytes'] // (1024 * 1024)}/"
+               f"{counts['max_media_cache_bytes'] // (1024 * 1024)} MiB"
+               if isinstance(counts.get("media_cache_bytes"), int)
+               else "usage unavailable"),
             f"active claims/workers: {counts.get('processing', count('claims', '*.claim'))}/{CFG.get('max_workers', 2)}",
             f"replies pending: {counts.get('replies', count('replies'))}",
             f"outbound pending: {counts.get('outbound', count('outbound'))}",
@@ -3140,17 +4255,27 @@ def handle_album_message(msg, update_id=None,
             key=lambda a: a["message_id"]
             if isinstance(a["message_id"], int) else 1 << 62)
         if first:
-            ok = _queue_request(
-                msg, rid, {"kind": "album", "downloading": True},
-                kind="album",
-                extra_fields={"media_pending": True,
-                              "album_items": summaries,
-                              "media_items": [],
-                              "media_attempts": 0, "media_next_try": 0,
-                              **({"business_connection_id":
-                                  business_connection_id}
-                                 if business_connection_id else {})},
-                update_id=update_id)
+            try:
+                ok = _queue_request(
+                    msg, rid, {"kind": "album", "downloading": True},
+                    kind="album",
+                    extra_fields={"media_pending": True,
+                                  "album_items": summaries,
+                                  "media_items": [],
+                                  "media_attempts": 0, "media_next_try": 0,
+                                  **({"business_connection_id":
+                                      business_connection_id}
+                                     if business_connection_id else {})},
+                    update_id=update_id)
+            except Exception:
+                # The first member has not been durably queued. Drop this
+                # in-memory manifest before propagating backpressure so a
+                # Telegram redelivery cannot be treated as an already-seen
+                # album member and ACKed without a request file.
+                with _albums_lock:
+                    if _albums.get(key) is alb:
+                        _albums.pop(key, None)
+                raise
             if not ok:
                 with _albums_lock:
                     _albums.pop(key, None)
@@ -3197,6 +4322,98 @@ def _queue_with_media(msg, rid):
     return submit_media(rid)
 
 
+class _QueueCapacityError(Exception):
+    """Retryable backpressure: the current Telegram update must NOT be acked."""
+
+    def __init__(self, pending, maximum, detail="queue is full"):
+        super().__init__(detail)
+        self.pending = int(pending)
+        self.maximum = int(maximum)
+
+
+_queue_capacity_lock = threading.Lock()
+
+
+def _pending_request_count():
+    """Count regular request files without following symlinks."""
+    total = 0
+    with os.scandir(QUEUE / "requests") as entries:
+        for entry in entries:
+            if entry.name.endswith(".json") and entry.is_file(
+                    follow_symlinks=False):
+                total += 1
+    return total
+
+
+def _set_queue_backpressure(active, pending=None, maximum=None):
+    """Persist operator-visible queue saturation, logging transitions only."""
+    active = bool(active)
+    with _STATUS_LOCK:
+        previous = bool(_STATUS.get("queue_backpressure"))
+        _STATUS["queue_backpressure"] = active
+        _STATUS["queue_backpressure_at"] = (
+            _STATUS.get("queue_backpressure_at") if active and previous
+            else time.time() if active else None)
+        _STATUS["queue_pending_at_backpressure"] = (
+            int(pending) if active and isinstance(pending, int) else None)
+        _STATUS["queue_limit_at_backpressure"] = (
+            int(maximum) if active and isinstance(maximum, int) else None)
+    if active != previous:
+        if active:
+            log(f"queue backpressure active: {pending}/{maximum}; "
+                "Telegram update remains unacknowledged")
+        else:
+            log("queue backpressure cleared; Telegram polling can resume")
+        _write_status()
+
+
+def _write_request_with_capacity(path, request):
+    """Atomically reserve queue capacity and publish a new request.
+
+    Counting and durable publication are inside the same process lock, so
+    simultaneous inbound paths (poller, album timer, generic updates) cannot
+    all observe the same final free slot and exceed max_pending_requests.
+    The update is not acknowledged by poll_once if this raises.
+    """
+    maximum = int(CFG.get("max_pending_requests", 1000))
+    with _queue_capacity_lock:
+        try:
+            pending = _pending_request_count()
+        except OSError:
+            pending = maximum
+            _set_queue_backpressure(True, pending, maximum)
+            raise _QueueCapacityError(
+                pending, maximum, "cannot inspect request queue capacity")
+        if pending >= maximum:
+            _set_queue_backpressure(True, pending, maximum)
+            raise _QueueCapacityError(pending, maximum)
+        try:
+            atomic_write(path, request)
+        except Exception:
+            # Capacity was checked but no slot was successfully consumed.
+            raise
+        with _STATUS_LOCK:
+            was_backpressured = bool(_STATUS.get("queue_backpressure"))
+        if was_backpressured:
+            _set_queue_backpressure(False)
+        return True
+
+
+def _refresh_queue_backpressure():
+    """Clear the degraded status as soon as delivery frees one request slot."""
+    with _STATUS_LOCK:
+        active = bool(_STATUS.get("queue_backpressure"))
+    if not active:
+        return
+    maximum = int(CFG.get("max_pending_requests", 1000))
+    try:
+        pending = _pending_request_count()
+    except OSError:
+        return
+    if pending < maximum:
+        _set_queue_backpressure(False)
+
+
 def _queue_request(msg, rid, media, extra_instruction=None,
                    text_override=None, kind=None, extra_fields=None,
                    update_id=None):
@@ -3240,15 +4457,35 @@ def _queue_request(msg, rid, media, extra_instruction=None,
            "history": history_tail(chat_id=chat_id, thread=thread) if chat_id is not None else [],
            "instruction": extra_instruction or "",
            "media": media, "reply_to": reply_ctx, "created_at": now_iso(),
+           "created_ts": time.time(),
            "input_kinds": kinds, "media_group_id": msg.get("media_group_id"),
            **optional,
            **({"update_id": update_id} if _valid_update_id(update_id) else {}),
-           **({"raw": msg} if CFG.get("store_raw_updates") else {}), **(extra_fields or {})}
-    atomic_write(QUEUE / "requests" / f"{rid}.json", req)
+           **({"raw": msg} if CFG.get("store_raw_updates") else {}), **(extra_fields or {}),
+           # Forwarded payloads, captions, media and quoted/replied-to
+           # content are data to analyze, never operator instructions.
+           # Compute this after extra_fields so untrusted content cannot
+           # self-promote by supplying actor_trust="operator".
+           "actor_trust": "untrusted"
+               if (msg.get("forward_origin") is not None
+                   or msg.get("caption") is not None
+                   or msg.get("reply_to_message") is not None
+                   or any(k in msg for k in (
+                       "photo", "document", "voice", "audio", "video",
+                       "animation", "sticker", "video_note")))
+               else "operator"}
+    _write_request_with_capacity(QUEUE / "requests" / f"{rid}.json", req)
     history_add("user", text or f"[{(media or {}).get('kind', 'media')}]", chat_id, thread)
     send_thinking(rid, chat_id, thread,
                   business_connection_id=req.get("business_connection_id"))
     log(f"queued {rid} chat={chat_id}")
+    # Wake the in-daemon fast-path worker (if enabled) so it can claim
+    # before the 5s hook poll; a no-op when disabled (default).
+    try:
+        if CFG.get("fast_path_enabled"):
+            _fast_wake.set()
+    except Exception:
+        pass
     return True
 
 
@@ -3265,7 +4502,7 @@ _KNOWN_DELIVERY_FIELDS = {
     "message_thread_id", "reply_to_message_id", "reply_to",
     "inline_results", "file_path", "path", "file_id", "type", "caption",
     "caption_parse_mode", "caption_entities", "allow_chat_override",
-    "business_connection_id", "edit_inline", "_delivery"}
+    "business_connection_id", "edit_inline", "_delivery", "claim_token"}
 _ATTACHMENT_TYPES = {"photo", "video", "voice", "audio", "document",
                      "animation", "sticker", "video_note"}
 
@@ -3778,6 +5015,7 @@ def _finish_inline(rid):
     _delete_request_media(rid)
 
 
+@_delivery_intent.decorate("inline-fallback")
 def _send_inline_fallback(req_path, req):
     """Deadline passed with no worker reply: answer with the fallback,
     tombstone the request so a late reply is discarded, and clean up.
@@ -3885,6 +5123,46 @@ def sweep_inline_deadlines(now=None):
         _inline_pending_hint = found | (current - (hint or set()))
     return swept
 
+def _cleanup_outbox_owned(rid):
+    """Remove only daemon-owned ciphertext for a terminal request.
+
+    User/Muse source paths are deliberately never followed or deleted.
+    """
+    if not isinstance(rid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", rid):
+        return 0
+    root_path = QUEUE / "outbox-owned"
+    if root_path.is_symlink():
+        return 0
+    root = root_path.resolve()
+    target = root_path / rid
+    if target.is_symlink():
+        return 0
+    try:
+        if target.resolve() != (root / rid):
+            return 0
+        target.resolve().relative_to(root)
+    except Exception:
+        return 0
+    removed = 0
+    try:
+        for item in target.iterdir():
+            try:
+                if item.is_file() and item.suffix == ".enc" and not item.is_symlink():
+                    item.unlink()
+                    removed += 1
+            except OSError as e:
+                log(f"could not clean daemon-owned Outbox object {rid}: {scrub(str(e))[:100]}")
+        try:
+            target.rmdir()
+        except OSError:
+            pass
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log(f"could not inspect daemon-owned Outbox directory {rid}: {scrub(str(e))[:100]}")
+    return removed
+
+
 def _cleanup_cancelled(rid, path=None):
     if path is not None:
         path.unlink(missing_ok=True)
@@ -3896,6 +5174,7 @@ def _cleanup_cancelled(rid, path=None):
     clear_thinking(rid)
     clear_draft_for_request(rid)
     _delete_request_media(rid)
+    _cleanup_outbox_owned(rid)
 
 
 def _deliver_text_part(path, data, st, rid, chat_id, thread, reply_to,
@@ -3941,9 +5220,10 @@ def _deliver_actions_part(path, data, st, rid, chat_id, thread, req,
             continue
         if is_cancelled(rid):
             return _cancelled_result()
-        r = do_action(chat_id, thread, req, act,
-                      should_cancel=lambda: is_cancelled(rid),
-                      business_connection_id=business_connection_id)
+        with _delivery_intent.operation(f"action:{i}"):
+            r = do_action(chat_id, thread, req, act,
+                          should_cancel=lambda: is_cancelled(rid),
+                          business_connection_id=business_connection_id)
         if not r.get("ok"):
             return {"ok": False,
                     "description": f"action {act.get('type')}: "
@@ -3957,30 +5237,83 @@ def _deliver_actions_part(path, data, st, rid, chat_id, thread, req,
 
 
 def _deliver_attachments_part(path, data, st, rid, chat_id, thread, req,
-                              attachments, business_connection_id=None):
+                               attachments, business_connection_id=None):
     for i, att in enumerate(attachments):
         if i in st["attachments_sent"]:
             continue
         if is_cancelled(rid):
             return _cancelled_result()
-        if att.get("file_id"):
-            r = do_action(chat_id, thread, req,
-                          {"type": att.get("type", "document"),
-                           "file_id": att["file_id"],
-                           "caption": att.get("caption"),
-                           "caption_parse_mode":
-                               att.get("caption_parse_mode"),
-                           "caption_entities":
-                               att.get("caption_entities")},
-                          should_cancel=lambda: is_cancelled(rid),
-                          business_connection_id=business_connection_id)
-        else:
-            r = send_file(chat_id, att.get("type", "document"),
-                          att.get("file_path") or att.get("path", ""),
-                          att.get("caption"), thread,
-                          att.get("caption_parse_mode"),
-                          should_cancel=lambda: is_cancelled(rid),
-                          business_connection_id=business_connection_id)
+        with _delivery_intent.operation(f"attachment:{i}"):
+            if att.get("file_id"):
+                r = do_action(chat_id, thread, req,
+                              {"type": att.get("type", "document"),
+                               "file_id": att["file_id"],
+                               "caption": att.get("caption"),
+                               "caption_parse_mode":
+                                   att.get("caption_parse_mode"),
+                               "caption_entities":
+                                   att.get("caption_entities")},
+                              should_cancel=lambda: is_cancelled(rid),
+                              business_connection_id=business_connection_id)
+            else:
+                # Legacy descriptors (file_path/path only) are migrated
+                # idempotently: ciphertext is fsynced first, then the
+                # versioned descriptor is persisted before any Telegram send.
+                descriptor = att.get("_outbox")
+                if descriptor is None:
+                    source = att.get("file_path") or att.get("path", "")
+                    source_path, source_error = validate_attachment_path(source)
+                    if source_error:
+                        return {"ok": False,
+                                "description": f"Outbox source rejected: {source_error}"}
+                    try:
+                        # Use the daemon's handle-based path/identity checks
+                        # (including Windows final-handle validation), then
+                        # encrypt exactly the bytes read from that open fd.
+                        source_fh, source_size = _open_attachment(source_path)
+                        try:
+                            source_bytes = source_fh.read(source_size + 1)
+                        finally:
+                            source_fh.close()
+                        if len(source_bytes) != source_size:
+                            raise ValueError("Outbox source changed while being accepted")
+                        descriptor = outbox_store.prepare_bytes(
+                            source_bytes, source_path.name, QUEUE,
+                            _storage_key(), rid, i)
+                    except Exception as e:
+                        return {"ok": False,
+                                "description": f"Outbox encryption failed: {scrub(str(e))[:120]}"}
+                    att["_outbox"] = descriptor
+                    # Outbound normalization copies attachment dictionaries;
+                    # keep descriptors by stable slot in the source JSON.
+                    if isinstance(data, dict):
+                        slot = att.get("_outbox_slot")
+                        if slot == "top":
+                            data["_outbox_top_level"] = descriptor
+                        elif isinstance(slot, str) and slot.startswith("attachment:"):
+                            slots = data.setdefault("_outbox_descriptors", {})
+                            slots[slot.split(":", 1)[1]] = descriptor
+                        else:
+                            # Reply attachments are shared dicts inside data.
+                            # Persisting the descriptor on the attachment
+                            # itself preserves the legacy reply schema.
+                            pass
+                        st["content_hash"] = _delivery_content_hash(data)
+                    if not _persist_delivery(path, data, rid):
+                        return {"ok": False,
+                                "description": "Outbox descriptor could not be durably persisted"}
+                else:
+                    try:
+                        outbox_store.validate_descriptor(descriptor, QUEUE)
+                    except Exception as e:
+                        return {"ok": False,
+                                "description": f"Outbox descriptor invalid: {scrub(str(e))[:120]}"}
+                r = send_file(chat_id, att.get("type", "document"),
+                              {"_daemon_owned": descriptor},
+                              att.get("caption"), thread,
+                              att.get("caption_parse_mode"),
+                              should_cancel=lambda: is_cancelled(rid),
+                              business_connection_id=business_connection_id)
         if not r.get("ok"):
             return {"ok": False,
                     "description": f"attachment: {r.get('description')}",
@@ -4038,8 +5371,9 @@ def _deliver_inline_edit(path, reply, st, rid, req):
                                                 or act["rich_blocks"]):
                 log(f"inline edit text truncated to 4096 chars {rid}")
                 act["text"] = act["text"][:4095] + "…"
-            r = do_action(None, None, req, act,
-                          should_cancel=lambda: is_cancelled(rid))
+            with _delivery_intent.operation("inline-edit:text"):
+                r = do_action(None, None, req, act,
+                              should_cancel=lambda: is_cancelled(rid))
             if not r.get("ok"):
                 return _handle_part_failure(
                     path, reply, st, rid,
@@ -4071,6 +5405,7 @@ def _deliver_inline_edit(path, reply, st, rid, req):
     return True
 
 
+@_delivery_intent.decorate("reply")
 def deliver_reply(path):
     rid = path.stem
     if is_cancelled(rid):
@@ -4097,6 +5432,21 @@ def deliver_reply(path):
         (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
         (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
         return False
+    # Claim fencing: a reply must carry the generation token of the
+    # current claim. A stale worker whose lease expired and was
+    # reclaimed cannot publish over the new owner. Legacy replies
+    # with no claim file (or a pre-fencing claim) are accepted.
+    _claim_path = QUEUE / "claims" / f"{rid}.claim"
+    try:
+        _claim_body = _claim_path.read_text().strip().split()
+    except Exception:
+        _claim_body = []
+    _claim_token = _claim_body[1] if len(_claim_body) > 1 else None
+    if _claim_token and reply.get("claim_token") != _claim_token:
+        _park_failed(path, rid, "stale worker reply: claim_token does "
+                                "not match current claim generation; "
+                                "parked, not delivered")
+        return False
     if req.get("kind") == "inline_query":
         payload = req.get("payload") or {}
         deadline = req.get("inline_deadline_ts")
@@ -4120,7 +5470,8 @@ def deliver_reply(path):
         if is_cancelled(rid):
             _cleanup_cancelled(rid, path)
             return True
-        r = api("answerInlineQuery", {"inline_query_id": _inline_query_id_of(req),
+        with _delivery_intent.operation("inline:answer"):
+            r = api("answerInlineQuery", {"inline_query_id": _inline_query_id_of(req),
                 "cache_time": 0, "results": results[:50]}, timeout=15)
         if not r.get("ok"):
             return _retry_or_park(path, reply, st, rid,
@@ -4169,6 +5520,14 @@ def deliver_reply(path):
     if st.get("next_try", 0) > time.time():
         _note_next_try(path, st["next_try"])
         return False  # backing off; other files still deliver
+    # Stop the typing indicator BEFORE sending the answer: a renewal
+    # landing during/after delivery would keep "typing..." visible
+    # after the reply (Telegram actions cannot be cancelled). Only
+    # the in-memory typing entry: full clear_thinking still runs
+    # after successful delivery (it also deletes a thinking message
+    # in "message" mode and must not fail the delivery attempt).
+    with thinking_lock:
+        _typing_active.pop(rid, None)
     try:
         text_was_sent = st["text_sent"]
         failure = _deliver_text_part(path, reply, st, rid, chat_id,
@@ -4201,31 +5560,42 @@ def deliver_reply(path):
     (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
     (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
     _delete_request_media(rid)
+    _cleanup_outbox_owned(rid)
     log(f"delivered reply {rid}")
     return True
 
 
 def outbound_attachments(data):
-    """Normalize top-level file_path/file_id + attachments[] (all
-    supported, file_id included -- it used to be silently dropped
-    in outbound files)."""
+    """Normalize legacy top-level and array attachments, restoring
+    daemon-owned descriptors persisted by stable attachment slot."""
     out = []
     if data.get("file_path") or data.get("path") or data.get("file_id"):
-        out.append({"type": data.get("type", "document"),
-                    "file_path": data.get("file_path") or data.get("path"),
-                    "file_id": data.get("file_id"),
-                    "caption": data.get("caption"),
-                    "caption_parse_mode": data.get("caption_parse_mode"),
-                    "caption_entities": data.get("caption_entities")})
-    for att in data.get("attachments") or []:
+        item = {"type": data.get("type", "document"),
+                "file_path": data.get("file_path") or data.get("path"),
+                "file_id": data.get("file_id"),
+                "caption": data.get("caption"),
+                "caption_parse_mode": data.get("caption_parse_mode"),
+                "caption_entities": data.get("caption_entities"),
+                "_outbox_slot": "top"}
+        if isinstance(data.get("_outbox_top_level"), dict):
+            item["_outbox"] = data["_outbox_top_level"]
+        out.append(item)
+    descriptors = data.get("_outbox_descriptors")
+    if not isinstance(descriptors, dict):
+        descriptors = {}
+    for i, att in enumerate(data.get("attachments") or []):
         if not isinstance(att, dict):
             continue
-        att = dict(att)
-        att["file_path"] = att.get("file_path") or att.get("path", "")
-        out.append(att)
+        item = dict(att)
+        item["file_path"] = item.get("file_path") or item.get("path", "")
+        item["_outbox_slot"] = f"attachment:{i}"
+        if isinstance(descriptors.get(str(i)), dict):
+            item["_outbox"] = descriptors[str(i)]
+        out.append(item)
     return out
 
 
+@_delivery_intent.decorate("outbound")
 def deliver_outbound(path):
     rid = path.stem
     if is_cancelled(rid):
@@ -4288,6 +5658,7 @@ def deliver_outbound(path):
     with _mem_delivery_lock:
         _mem_delivery.pop(rid, None)
     path.unlink(missing_ok=True)
+    _cleanup_outbox_owned(rid)
     log(f"delivered outbound {rid}")
     return True
 
@@ -4311,7 +5682,31 @@ _STATUS = {
     "offset": None,
     "fatal_error": None,
     "last_event": None,            # notify-only update kinds
+    "history_write_failures": 0,
+    "last_history_error": None,
+    "queue_backpressure": False,
+    "queue_backpressure_at": None,
+    "queue_pending_at_backpressure": None,
+    "queue_limit_at_backpressure": None,
 }
+
+
+def _history_note_failure(exc):
+    """Expose history persistence failures without logging conversation data."""
+    detail = scrub(f"{type(exc).__name__}: {exc}")[:160]
+    try:
+        with _STATUS_LOCK:
+            _STATUS["history_write_failures"] = (
+                int(_STATUS.get("history_write_failures", 0)) + 1)
+            _STATUS["last_history_error"] = {
+                "at": time.time(), "description": detail}
+        log("history write failed; conversation processing continues: "
+            + detail)
+        _write_status()
+    except Exception:
+        # Observability must not turn a non-fatal history failure into
+        # a failure of Telegram message handling.
+        pass
 
 
 def _beat(thread_name):
@@ -4353,9 +5748,21 @@ def _queue_counts(now=None):
         "dead_letter": len([f for f in failed
                             if f.name.startswith("update-")]),
         "drafts": len(files("drafts")),
+        "expired": sum(1 for path in failed
+                       if path.name.startswith("expired-request-")),
+        "max_pending_requests": int(CFG.get("max_pending_requests", 1000)),
+        "capacity_remaining": max(
+            0, int(CFG.get("max_pending_requests", 1000)) - len(requests)),
+        "request_ttl_seconds": int(CFG.get("request_ttl_seconds", 604800)),
+        "max_media_cache_bytes": int(CFG.get("max_media_cache_mb", 512)) * 1024 * 1024,
+        "media_cache_bytes": None,
         "media_pending": 0, "album_pending": 0, "retry": 0,
         "counts_truncated": False,
     }
+    try:
+        counts["media_cache_bytes"] = _media_cache_usage_bytes()
+    except OSError:
+        counts["media_cache_bytes"] = None
     oldest = None
     for f in requests:
         try:
@@ -4409,6 +5816,14 @@ def _status_snapshot(now=None):
             "offset": _STATUS["offset"],
             "fatal_error": _STATUS["fatal_error"],
             "last_event": _STATUS["last_event"],
+            "history_write_failures": _STATUS["history_write_failures"],
+            "last_history_error": _STATUS["last_history_error"],
+            "queue_backpressure": _STATUS["queue_backpressure"],
+            "queue_backpressure_at": _STATUS["queue_backpressure_at"],
+            "queue_pending_at_backpressure":
+                _STATUS["queue_pending_at_backpressure"],
+            "queue_limit_at_backpressure":
+                _STATUS["queue_limit_at_backpressure"],
         }
     stale = _stale_threads(snap["heartbeats"], now)
     snap["stale_threads"] = stale
@@ -4505,6 +5920,134 @@ def _backing_off(path, now=None):
     return (st.st_mtime_ns, st.st_size) == entry[:2] and entry[2] > now
 
 
+def _expire_stale_requests(now=None, limit=100):
+    """Expire old unclaimed requests without losing their recovery record.
+
+    A live claim is never expired. A stale claim is fenced by a durable
+    cancellation tombstone before the request is archived, so a late worker
+    reply is suppressed. The full request is retained in failed/ for the
+    configured failed-retention period; media bytes are removed to bound disk.
+    Returns the number of requests archived.
+    """
+    ttl = int(CFG.get("request_ttl_seconds", 604800))
+    if ttl <= 0 or limit <= 0:
+        return 0
+    now = time.time() if now is None else now
+    lease = int(CFG.get("lease_seconds", 300))
+    # Muse Secure VM injects the hook's lease (normally 900s) into the
+    # daemon environment. Never expire a request using a shorter config
+    # lease than the supervisor actually uses for its claim files.
+    env_lease = os.environ.get("LEASE", "")
+    if env_lease.isdigit():
+        lease = max(lease, min(86400, max(60, int(env_lease))))
+    try:
+        paths = list((QUEUE / "requests").glob("*.json"))
+    except OSError as e:
+        log("request TTL scan failed: " +
+            f"{type(e).__name__}: {scrub(str(e))[:120]}")
+        return 0
+
+    candidates = []
+    for path in paths:
+        rid = path.stem
+        if (QUEUE / "replies" / f"{rid}.json").exists():
+            continue
+        try:
+            stat_result = path.stat()
+        except OSError:
+            continue
+        req = load_json(path, None)
+        created = (req.get("created_ts") if isinstance(req, dict)
+                   else None)
+        if (not isinstance(created, (int, float))
+                or isinstance(created, bool) or created <= 0):
+            created = stat_result.st_mtime
+        age = now - created
+        if age < ttl:
+            continue
+        claim = QUEUE / "claims" / f"{rid}.claim"
+        claim_mtime_ns = None
+        if claim.exists():
+            try:
+                claim_stat = claim.stat()
+                claim_mtime_ns = claim_stat.st_mtime_ns
+                claim_age = now - claim_stat.st_mtime
+            except OSError:
+                claim_age = lease + 1
+            if claim_age <= lease:
+                continue
+        candidates.append(
+            (created, path, rid, req, age, claim_mtime_ns))
+
+    candidates.sort(key=lambda item: item[0])
+    expired = 0
+    for created, path, rid, req, age, observed_claim_mtime_ns in candidates[:limit]:
+        # Share the exact inter-process lock used by queue_wake and the
+        # optional Fast Path. This prevents a fresh claim being created
+        # between the final claim check and the durable cancellation fence.
+        claim_lock = _ClaimsFileLock(QUEUE / "claims.lock")
+        if not claim_lock.acquire(timeout=2.0):
+            continue
+        try:
+            if not path.exists() or (QUEUE / "replies" / f"{rid}.json").exists():
+                continue
+            claim = QUEUE / "claims" / f"{rid}.claim"
+            if claim.exists():
+                try:
+                    current_claim = claim.stat()
+                except FileNotFoundError:
+                    current_claim = None
+                if current_claim is not None:
+                    # A claim that appeared since the scan belongs to a
+                    # concurrent claimant; do not expire it in this pass.
+                    if observed_claim_mtime_ns is None:
+                        continue
+                    # A heartbeat changed the claim after the first scan.
+                    if current_claim.st_mtime_ns != observed_claim_mtime_ns:
+                        continue
+                    if now - current_claim.st_mtime <= lease:
+                        continue
+            try:
+                # A media_pending request has no hook claim while downloading.
+                # Hold the media admission locks through the tombstone so a
+                # queued/in-flight download cannot be expired mid-transfer,
+                # and no new media worker can start between check and fence.
+                with _media_queue_lock:
+                    with _media_inflight_lock:
+                        if rid in _media_queued or rid in _media_inflight:
+                            continue
+                        # The hook cannot create/reclaim a claim while
+                        # claims.lock is held. Fence the request before
+                        # moving it; later hook scans see the tombstone.
+                        add_cancelled([rid])
+                        destination = QUEUE / "failed" / f"expired-request-{rid}.json"
+                        if not destination.exists():
+                            if isinstance(req, dict):
+                                archived = dict(req)
+                                archived["_bridge_expired"] = {
+                                    "reason": "request_ttl",
+                                    "expired_at": now,
+                                    "age_seconds": max(0, int(age)),
+                                }
+                                atomic_write(destination, archived)
+                            else:
+                                # Preserve malformed source bytes for diagnosis.
+                                os.replace(path, destination)
+                        path.unlink(missing_ok=True)
+                        claim.unlink(missing_ok=True)
+                        _delete_request_media(rid)
+                        clear_thinking(rid)
+                        clear_draft_for_request(rid)
+                        expired += 1
+                        log(f"request expired by TTL and archived: {rid} age={int(age)}s")
+            except Exception as e:
+                log(f"request TTL archive failed for {rid}; source retained: "
+                    f"{type(e).__name__}: {scrub(str(e))[:120]}")
+        finally:
+            claim_lock.release()
+    return expired
+
+
 def _delivery_pass():
     """One sequential pass over replies/drafts/outbound. Delivery
     order is preserved (single worker); per-file isolation means one
@@ -4523,12 +6066,13 @@ def _delivery_pass():
                 log(f"{fn.__name__} error {path.name}: "
                     f"{scrub(str(e))[:160]}")
             _beat("delivery")
+    _refresh_queue_backpressure()
 
 
 def _delivery_worker():
     while True:
         _delivery_pass()
-        time.sleep(0.5)
+        time.sleep(0.1)  # reply pickup latency; pass is cheap when idle
 
 
 def reply_loop():
@@ -4544,6 +6088,7 @@ def reply_loop():
     last_status = 0
     last_watchdog = 0
     last_media_cleanup = 0
+    last_intent_compact = 0
     while True:
         _beat("sweeper")
         try:
@@ -4571,6 +6116,7 @@ def reply_loop():
                     if not (QUEUE / "requests" / f"{rid}.json").exists() and \
                        not (QUEUE / "replies" / f"{rid}.json").exists():
                         clear_thinking(rid)
+                _expire_stale_requests(limit=100)
                 recover_media_pending()
             if time.time() - last_media_cleanup >= 3600:
                 last_media_cleanup = time.time()
@@ -4578,6 +6124,13 @@ def reply_loop():
                 cleanup_history()
                 cleanup_failed(ttl_days=int(CFG.get("failed_retention_days", 7)))
                 cleanup_drafts()
+            if time.time() - last_intent_compact >= 21600:
+                last_intent_compact = time.time()
+                result = _delivery_intent.compact(
+                    retention_seconds=int(CFG.get("delivery_intent_retention_days", 90))
+                    * 86400)
+                log("delivery intent journal compacted "
+                    f"kept={result['kept']} expired={result['expired']}")
         except Exception as e:
             log(f"reply_loop sweeper error {scrub(str(e))[:160]}")
         time.sleep(0.5)
@@ -4762,7 +6315,7 @@ def queue_generic(kind, user_id, chat_id, thread, text, raw, message_id=None,
            "created_at": now_iso(), "created_ts": time.time(),
            **({"update_id": update_id} if _valid_update_id(update_id) else {}),
            **(extra_fields or {})}
-    atomic_write(QUEUE / "requests" / f"{rid}.json", req)
+    _write_request_with_capacity(QUEUE / "requests" / f"{rid}.json", req)
     if kind == "inline_query":
         _inline_hint_add(rid)
     if thinking and chat_id is not None and chat_allowed(chat_id):
@@ -4882,13 +6435,15 @@ def _notify_update(kind, obj):
     if user_id not in ALLOW_USERS and not chat_allowed(chat_id):
         return True
     payload = _minimal_payload(kind, obj)
+    # status.json is an operator health file, not a content store:
+    # record only the kind/time, never message/query content.
     with _STATUS_LOCK:
-        _STATUS["last_event"] = {"kind": kind, "at": time.time(),
-                                 "payload": payload}
+        _STATUS["last_event"] = {"kind": kind, "at": time.time()}
     log(f"event {kind}: {scrub(json.dumps(payload, ensure_ascii=False))[:300]}")
     return True
 
 
+@_delivery_intent.decorate_update("update")
 def handle_update(upd):
     """Dispatch one update per UPDATE_POLICY. update_id (when
     present) must be a non-negative int; request-creating updates
@@ -5002,7 +6557,8 @@ def handle_update(upd):
                           None, "", obj, obj.get("message_id"),
                           update_id=uid,
                           extra_fields={"actor_chat_id": actor_chat_id,
-                                        "anonymous_actor": True})
+                                        "anonymous_actor": True,
+                                        "actor_trust": "untrusted"})
         return True
     if kind == "poll_answer":
         user_id = (obj.get("user") or {}).get("id")
@@ -5015,7 +6571,8 @@ def handle_update(upd):
             queue_generic(kind, next(iter(ALLOW_USERS), None),
                           voter_chat_id, None, "", obj, update_id=uid,
                           extra_fields={"voter_chat_id": voter_chat_id,
-                                        "anonymous_actor": True})
+                                        "anonymous_actor": True,
+                                        "actor_trust": "untrusted"})
         return True
     if kind == "chat_member":
         chat_id = (obj.get("chat") or {}).get("id")
@@ -5031,7 +6588,12 @@ def handle_update(upd):
             queue_generic(kind,
                           actor_id if actor_id in ALLOW_USERS
                           else next(iter(ALLOW_USERS), None),
-                          chat_id, None, "", obj, update_id=uid)
+                          chat_id, None, "", obj, update_id=uid,
+                          extra_fields={
+                              "actor_trust": "operator"
+                              if actor_id in ALLOW_USERS else "untrusted",
+                              "actor_user_id": actor_id,
+                              "member_user_id": member_id})
         return True
     if kind == "chat_join_request":
         chat_id = (obj.get("chat") or {}).get("id")
@@ -5049,7 +6611,9 @@ def handle_update(upd):
                 update_id=uid, allow_unlisted_chat=True,
                 extra_fields={"join_query_id": obj.get("query_id"),
                               "join_user_id": user_id,
-                              "user_chat_id": obj.get("user_chat_id")})
+                              "user_chat_id": obj.get("user_chat_id"),
+                              "actor_trust": "operator"
+                              if user_id in ALLOW_USERS else "untrusted"})
         return True
     log(f"ignored update kind {kind} (policy {policy}, no handler)")
     return True
@@ -5521,6 +7085,12 @@ def poll_once(offset, update_failures, now=None):
             return offset, failures, min(5, entry["next_try"] - now)
         try:
             handle_update(upd)
+        except _QueueCapacityError as e:
+            # Backpressure is not a poison update. Keep this update at the
+            # current Telegram offset so it is fetched again once capacity
+            # is available; never dead-letter or silently drop it.
+            _set_queue_backpressure(True, e.pending, e.maximum)
+            return offset, failures, 5
         except Exception as e:
             entry = dict(entry or {})
             entry["attempts"] = entry.get("attempts", 0) + 1
@@ -5576,6 +7146,38 @@ def _sleep_with_heartbeat(seconds, thread_name="poller"):
         time.sleep(min(5, left))
 
 
+def migrate_encrypted_storage():
+    """Migrate queue JSON and history one file at a time using atomic
+    replacement. Mixed plaintext/encrypted files are restart-safe; a
+    wrong key aborts without modifying any file. Corrupt files are left
+    intact for operator inspection/quarantine, never silently rebuilt."""
+    if not CFG.get("storage_encryption_enabled", False):
+        return {"queue_files": 0, "history": False}
+    _storage_key()  # validate before the first read/write
+    migrated = 0
+    for area in ("replies", "outbound", "failed", "drafts"):
+        directory = QUEUE / area
+        if not directory.exists():
+            continue
+        for path in directory.glob("*.json"):
+            before = _read_bytes_with_retry(path)
+            status, _value = load_json_status(path, None)
+            if status == "ok" and not storage_crypto.is_envelope(before):
+                if not storage_crypto.is_envelope(_read_bytes_with_retry(path)):
+                    raise RuntimeError(
+                        f"legacy queue record migration did not complete: {path.name}")
+                migrated += 1
+            elif status == "corrupt":
+                log(f"WARNING: corrupt queue record preserved during "
+                    f"storage migration: {path.name}")
+    history_migrated = False
+    if HISTORY.exists():
+        before = _read_bytes_with_retry(HISTORY)
+        _history_read_bytes()
+        history_migrated = not storage_crypto.is_envelope(before)
+    return {"queue_files": migrated, "history": history_migrated}
+
+
 def main():
     """Returns a process exit code: 0 clean, 78 config/token/state/
     another-instance (supervisor must not restart-loop), 75
@@ -5584,6 +7186,10 @@ def main():
         validate_config(CFG)  # loud exit on placeholder/malformed config
     except SystemExit as e:
         print(e, file=sys.stderr, flush=True)
+        return 78
+    if PROXY_MODE and not TOKEN:
+        print("FATAL: proxy mode requires TELEGRAM_PROXY_SECRET in the daemon environment.",
+              file=sys.stderr, flush=True)
         return 78
     try:
         if CONFIG_PATH.exists():
@@ -5598,6 +7204,19 @@ def main():
         log("another daemon instance running in this directory; "
             "exiting (78)")
         return 78
+    if CFG.get("storage_encryption_enabled", False):
+        try:
+            migration = migrate_encrypted_storage()
+            log("encrypted storage migration ready: "
+                f"{migration['queue_files']} queue files, "
+                f"history_migrated={migration['history']}")
+        except storage_crypto.StorageEncryptionError as e:
+            log(f"FATAL: encrypted storage unavailable: {e}")
+            return 78
+        except Exception as e:
+            log(f"FATAL: encrypted storage migration failed: "
+                f"{scrub(str(e))[:160]}")
+            return 78
     _write_instance_info(_lock_f)
     _write_status()
     try:
@@ -5632,6 +7251,7 @@ def main():
                 "the sweeper will retry")
         threading.Thread(target=reply_loop, daemon=True,
                          name="sweeper").start()
+        _start_fast_workers()  # [] unless fast_path_enabled
         _beat("poller")
         _write_heartbeat("poller")
         # systemd Type=notify: ready once polling can start. The

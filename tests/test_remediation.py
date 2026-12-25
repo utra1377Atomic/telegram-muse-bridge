@@ -327,6 +327,7 @@ class ReleaseHardeningTests(unittest.TestCase):
     def test_corrupt_cancel_state_is_fail_closed_when_marker_creation_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = load_daemon(tmp)
+            d.log = lambda *args, **kwargs: None
             corrupt = d.CANCELLED_PATH
             corrupt.write_text("{broken", encoding="utf-8")
             original = d.os.open
@@ -347,6 +348,7 @@ class ReleaseHardeningTests(unittest.TestCase):
     def test_corrupt_cancel_state_persists_marker_before_quarantine(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = load_daemon(tmp)
+            d.log = lambda *args, **kwargs: None
             d.CANCELLED_PATH.write_text("{broken", encoding="utf-8")
             self.assertTrue(d.is_cancelled("any-request"))
             self.assertTrue(d._CANCELLED_MARKER.is_file())
@@ -401,7 +403,10 @@ class ReleaseHardeningTests(unittest.TestCase):
                         d, "ATTACHMENT_ROOT", Path(r"C:\bridge\outbox")), \
                      mock.patch.object(
                         d, "_windows_final_path_for_fd",
-                        return_value=r"C:\bridge\config.json"):
+                        return_value=r"C:\bridge\config.json"), \
+                     mock.patch.object(
+                        d, "_windows_final_path_for_path",
+                        return_value=r"C:\bridge\outbox"):
                     with self.assertRaisesRegex(ValueError, "outside"):
                         d._validate_windows_attachment_handle(fd, st)
             finally:
@@ -419,8 +424,9 @@ class ReleaseHardeningTests(unittest.TestCase):
             fd = os.open(file_path, os.O_RDONLY)
             try:
                 final = d._windows_final_path_for_fd(fd)
+                root = d._windows_final_path_for_path(d.ATTACHMENT_ROOT)
                 self.assertTrue(d._windows_path_is_within_root(
-                    final, d.ATTACHMENT_ROOT))
+                    final, root), f"final={final!r}, root={root!r}")
             finally:
                 os.close(fd)
 

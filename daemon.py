@@ -1230,18 +1230,9 @@ def validate_attachment_path(file_path):
     return p, None
 
 
-def _windows_final_path_for_fd(fd):
-    """Resolve the final path from the opened Windows file handle.
-
-    GetFinalPathNameByHandleW binds confinement to the object actually
-    opened, unlike realpath(path), which can resolve a different object
-    after a concurrent symlink/junction swap.
-    """
-    if os.name != "nt":
-        raise OSError("Windows handle-path lookup is available only on Windows")
+def _windows_final_path_from_handle(handle):
+    """Return a normalized DOS/UNC path for a native Windows HANDLE."""
     import ctypes
-    import msvcrt
-    import ntpath
     from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1249,22 +1240,60 @@ def _windows_final_path_for_fd(fd):
     get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR,
                           wintypes.DWORD, wintypes.DWORD]
     get_final.restype = wintypes.DWORD
-    handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
-    # Windows long paths can exceed MAX_PATH. Fail closed if the normalized
-    # final path cannot fit in this maximum-length API buffer.
     buf = ctypes.create_unicode_buffer(32768)
-    length = get_final(handle, buf, len(buf), 0)  # normalized DOS path
+    length = get_final(handle, buf, len(buf), 0)
     if not length:
         raise ctypes.WinError(ctypes.get_last_error())
     if length >= len(buf):
-        raise OSError("opened attachment final path exceeds Windows path limit")
+        raise OSError("opened path exceeds Windows path buffer limit")
     final = buf.value
     if final.startswith("\\\\?\\UNC\\"):
         final = "\\\\" + final[8:]
     elif final.startswith("\\\\?\\"):
         final = final[4:]
-    return ntpath.normpath(final)
+    return final
 
+
+def _windows_final_path_for_fd(fd):
+    """Resolve the final path from the opened Windows file descriptor."""
+    if os.name != "nt":
+        raise OSError("Windows handle-path lookup is available only on Windows")
+    import msvcrt
+    import ntpath
+    from ctypes import wintypes
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+    return ntpath.normpath(_windows_final_path_from_handle(handle))
+
+
+def _windows_final_path_for_path(path):
+    """Resolve a directory path through a handle so 8.3/long-name aliases
+    are compared in the same canonical namespace as the opened file handle.
+    Junctions are followed by CreateFileW; the returned directory target,
+    not the textual input, becomes the attachment-root trust anchor.
+    """
+    if os.name != "nt":
+        raise OSError("Windows path-handle lookup is available only on Windows")
+    import ctypes
+    import ntpath
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.HANDLE]
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    handle = create_file(str(path), 0, 0x1 | 0x2 | 0x4, None, 3,
+                         0x02000000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ntpath.normpath(_windows_final_path_from_handle(handle))
+    finally:
+        close_handle(handle)
 
 def _windows_path_is_within_root(final_path, root_path):
     """Windows case-insensitive, separator-aware path containment."""
@@ -1282,9 +1311,11 @@ def _validate_windows_attachment_handle(fd, st):
     attrs = getattr(st, "st_file_attributes", 0)
     if attrs & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
         raise ValueError("attachment is a reparse point; blocked")
-    final = Path(_windows_final_path_for_fd(fd))
-    if not _windows_path_is_within_root(final, ATTACHMENT_ROOT):
+    final_text = _windows_final_path_for_fd(fd)
+    root_text = _windows_final_path_for_path(ATTACHMENT_ROOT)
+    if not _windows_path_is_within_root(final_text, root_text):
         raise ValueError("attachment outside attachment_root blocked")
+    final = Path(final_text)
     if _attachment_denied(final):
         raise ValueError("attachment is a protected bridge file; blocked")
     return final

@@ -70,6 +70,14 @@ Add to `config.json` (keep the file 0600; back it up first):
 
 Single-Worker proxy route (AI and Telegram API; requires `AI_SHARED_SECRET`, `TG_SHARED_SECRET`, `TELEGRAM_BOT_TOKEN` Worker Secret, and the two Worker allowlist vars):
 
+The Worker uses a SQLite-backed Durable Object binding named `STATE`
+(migration `v1`) for atomic nonce replay protection, rate/daily counters,
+update cursors and file/query capabilities. It does not use a KV namespace
+for per-request state. Keep the Cloudflare account on Workers Free if a
+hard no-charge boundary is required; the documented free quotas cause
+operations to fail when exceeded rather than creating overage charges.
+
+
 ```json
 "fast_path_enabled": true,
 "fast_path_provider": "custom",

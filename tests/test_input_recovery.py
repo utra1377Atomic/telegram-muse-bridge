@@ -531,6 +531,7 @@ class QueueCapacityAndTTLTests(RecoveryTestCase):
         counts = self.d._queue_counts()
         self.assertEqual(counts["media_cache_bytes"], 1024 * 1024)
         self.assertEqual(counts["max_media_cache_bytes"], 512 * 1024 * 1024)
+        self.assertTrue(self.d._write_status())
         self.assertIn("media cache: 1/512 MiB", self.d.status_text())
 
     def test_media_cache_reservations_bound_concurrent_downloads(self):

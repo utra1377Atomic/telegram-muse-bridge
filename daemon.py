@@ -4461,7 +4461,19 @@ def _queue_request(msg, rid, media, extra_instruction=None,
            "input_kinds": kinds, "media_group_id": msg.get("media_group_id"),
            **optional,
            **({"update_id": update_id} if _valid_update_id(update_id) else {}),
-           **({"raw": msg} if CFG.get("store_raw_updates") else {}), **(extra_fields or {})}
+           **({"raw": msg} if CFG.get("store_raw_updates") else {}), **(extra_fields or {}),
+           # Forwarded payloads, captions, media and quoted/replied-to
+           # content are data to analyze, never operator instructions.
+           # Compute this after extra_fields so untrusted content cannot
+           # self-promote by supplying actor_trust="operator".
+           "actor_trust": "untrusted"
+               if (msg.get("forward_origin") is not None
+                   or msg.get("caption") is not None
+                   or msg.get("reply_to_message") is not None
+                   or any(k in msg for k in (
+                       "photo", "document", "voice", "audio", "video",
+                       "animation", "sticker", "video_note")))
+               else "operator"}
     _write_request_with_capacity(QUEUE / "requests" / f"{rid}.json", req)
     history_add("user", text or f"[{(media or {}).get('kind', 'media')}]", chat_id, thread)
     send_thinking(rid, chat_id, thread,

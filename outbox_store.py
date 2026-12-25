@@ -6,6 +6,8 @@ Plaintext is held only in memory for the duration of a Multipart send.
 import io
 import os
 import re
+import hashlib
+import stat
 from pathlib import Path
 
 import storage_crypto
@@ -66,7 +68,24 @@ def prepare(source, queue_root, key, request_id, index):
             raise OutboxDescriptorError("Outbox source identity changed")
     finally:
         os.close(fd)
-    ciphertext = storage_crypto.seal(b"".join(chunks), key, STORAGE_KIND)
+    return prepare_bytes(b"".join(chunks), source.name, queue_root,
+                         key, request_id, index)
+
+
+def prepare_bytes(payload, source_name, queue_root, key, request_id, index):
+    """Persist an already safely-opened source payload as ciphertext."""
+    if (not isinstance(request_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id)):
+        raise OutboxDescriptorError("Invalid Outbox request identity")
+    if not isinstance(index, int) or isinstance(index, bool) or index < 0 or index > 1000:
+        raise OutboxDescriptorError("Invalid Outbox attachment slot")
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise OutboxDescriptorError("Outbox payload must be bytes")
+    payload = bytes(payload)
+    root = _private_dir(Path(queue_root) / "outbox-owned")
+    item_dir = _private_dir(root / str(request_id))
+    destination = item_dir / (str(int(index)) + ".enc")
+    ciphertext = storage_crypto.seal(payload, key, STORAGE_KIND)
     storage_crypto.atomic_replace_bytes(destination, ciphertext, mode=0o600)
     try:
         os.chmod(destination, 0o600)
@@ -80,8 +99,9 @@ def prepare(source, queue_root, key, request_id, index):
         "state": "READY",
         "encrypted_path": destination.relative_to(Path(queue_root).resolve()).as_posix(),
         "source_delete_authorized": False,
-        "name": source.name,
-        "size": st.st_size,
+        "name": Path(str(source_name or "file")).name,
+        "size": len(payload),
+        "ciphertext_sha256": hashlib.sha256(ciphertext).hexdigest(),
     }
 
 
@@ -104,7 +124,7 @@ def validate_descriptor(descriptor, queue_root):
     if candidate.suffix != ".enc" or not candidate.is_file():
         raise OutboxDescriptorError("Encrypted Outbox object is missing")
     st = candidate.stat()
-    if not st.st_mode & 0o170000 == 0o100000 or st.st_nlink != 1:
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
         raise OutboxDescriptorError("Encrypted Outbox object identity is unsafe")
     return candidate
 
@@ -112,7 +132,23 @@ def validate_descriptor(descriptor, queue_root):
 def open_stream(descriptor, queue_root, key):
     """Authenticate ciphertext and return an in-memory binary stream."""
     path = validate_descriptor(descriptor, queue_root)
-    raw = path.read_bytes()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise OutboxDescriptorError("Encrypted Outbox object identity changed")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if not isinstance(descriptor.get("ciphertext_sha256"), str) or not hashlib.sha256(raw).hexdigest() == descriptor["ciphertext_sha256"]:
+        raise OutboxDescriptorError("Outbox ciphertext digest mismatch")
     plain = storage_crypto.open_sealed(raw, key, STORAGE_KIND)
     if plain is None:
         raise OutboxDescriptorError("Outbox object is not encrypted")

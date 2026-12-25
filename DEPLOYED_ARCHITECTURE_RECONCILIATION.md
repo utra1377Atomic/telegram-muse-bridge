@@ -15,17 +15,37 @@ This note records an operator-provided description of the currently live deploym
 
 These facts materially reduce the impact of a same-UID Muse worker reading local credentials: the Telegram bot token and Cloudflare account credential are not reported to be present in the VM. They do **not** eliminate the risk from compromise of the two shared secrets, nor access to queue/history/media files.
 
-## Repository/deployment drift that must be reconciled
+## Source reconciliation completed on the PR branch
 
-The checked-in branch `feat/production-hardening-1.2.0` currently contains a different or older topology:
+The operator supplied the operational Worker source at
+`feat/fast-path-zero-cost:d2f19ea` (`cloudflare-worker/worker.js`) and
+reported the running daemon as local commit `f9c1725`, with content
+identical to the uploaded `daemon.py`.
 
-- `daemon.py` documents and implements Telegram token loading from `TELEGRAM_BOT_TOKEN` or `config.json`.
-- `SECURITY.md` and `MUSE_SECURITY.md` describe the bot token as stored in the VM's `config.json`.
-- `cloudflare-worker/worker.js` is an OpenAI-compatible Workers AI proxy using `env.AI`; it does not, in the checked-in source, implement the reported Telegram Bot API proxy.
-- `cloudflare-worker/wrangler.toml` names that Worker `telegram-bridge-ai`, not `telegram-bridge`.
-- The checked-in Fast Path documentation describes a daemon-side shared secret for the AI proxy.
+The source branch and PR branch were **diverged**, not a safe fast-forward:
+the PR branch was 61 commits ahead and 3 behind the supplied Worker branch
+at the comparison point (merge base `4c905586130360058cf0cd241775230883226865`).
+The entire branch was not merged. The PR selectively incorporated the
+single-Worker topology and daemon proxy protocol while preserving the
+production-hardening work already on the PR branch.
 
-Therefore the live topology cannot yet be treated as source-verified or reproducible from this branch. Do not infer that the running deployment matches this repository's current code. Before release, reconcile the deployed Worker source/revision and daemon revision with this branch, without exporting or pasting any secret values.
+PR-branch integration includes:
+- unified Worker name `telegram-bridge`, AI route `/ai/v1`, Telegram
+  proxy route `/tg`, Workers AI `AI` binding and `LIMITS` KV binding;
+- daemon proxy mode via `telegram_api_base` and
+  `TELEGRAM_PROXY_SECRET`, while retaining direct-token mode for
+  compatibility; in proxy mode the real `bot_token` must be empty;
+- Worker tests and daemon proxy-signature regression tests;
+- updated Wrangler config, migration guide and security documentation.
+
+**Live/development boundary:** the operator-reported live Worker remains
+the supplied `d2f19ea` revision until the operator explicitly deploys
+a reviewed replacement. The PR has not deployed anything to Cloudflare
+and has not touched the live bot. The PR daemon's new signed protocol
+is not wire-compatible with the old `d2f19ea` path-secret protocol;
+do not upgrade the live daemon independently of a coordinated Worker
+upgrade. The Worker changes in this branch are proposed code, not live
+protection.
 
 ## Revised threat model for the operator-reported topology
 
@@ -60,4 +80,4 @@ Therefore the live topology cannot yet be treated as source-verified or reproduc
 
 The operator-reported topology improves the *conditional* credential-isolation assessment substantially compared with the old assumption that the Telegram token lived in `config.json` inside the VM. It does not justify a final score above 9.5 because the deployed source is not yet reconciled, shared-secret capabilities are unverified, local queue/history/media remain plaintext, and same-UID queue access remains possible.
 
-Until the evidence above is supplied and the relevant regression tests pass, report the security score as **provisional** and keep the release gate open. Do not claim that the live Worker topology is implemented by this repository merely because it is reported to be running.
+The source-reconciliation blocker is cleared for code review, but runtime parity and live deployment remain unverified. Report the security score as **unverified** until the PR Worker is configured, deployed by the operator, and tested against the daemon. Keep the release gate open.

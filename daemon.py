@@ -5951,6 +5951,7 @@ def reply_loop():
     last_status = 0
     last_watchdog = 0
     last_media_cleanup = 0
+    last_intent_compact = 0
     while True:
         _beat("sweeper")
         try:
@@ -5986,6 +5987,13 @@ def reply_loop():
                 cleanup_history()
                 cleanup_failed(ttl_days=int(CFG.get("failed_retention_days", 7)))
                 cleanup_drafts()
+            if time.time() - last_intent_compact >= 21600:
+                last_intent_compact = time.time()
+                result = _delivery_intent.compact(
+                    retention_seconds=int(CFG.get("delivery_intent_retention_days", 90))
+                    * 86400)
+                log("delivery intent journal compacted "
+                    f"kept={result['kept']} expired={result['expired']}")
         except Exception as e:
             log(f"reply_loop sweeper error {scrub(str(e))[:160]}")
         time.sleep(0.5)

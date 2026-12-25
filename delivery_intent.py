@@ -33,7 +33,7 @@ def _encode_event(event):
 def _decode_event(line):
     # Windows text-mode append historically translated LF to CRLF. Accept
     # those existing records while new appends explicitly use binary mode.
-    line = line.rstrip(b"\\r")
+    line = line.rstrip(b"\r")
     if line.startswith(_JOURNAL_PREFIX):
         try:
             sealed = base64.b64decode(line[len(_JOURNAL_PREFIX):], validate=True)

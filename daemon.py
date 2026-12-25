@@ -6817,6 +6817,38 @@ def _sleep_with_heartbeat(seconds, thread_name="poller"):
         time.sleep(min(5, left))
 
 
+def migrate_encrypted_storage():
+    """Migrate queue JSON and history one file at a time using atomic
+    replacement. Mixed plaintext/encrypted files are restart-safe; a
+    wrong key aborts without modifying any file. Corrupt files are left
+    intact for operator inspection/quarantine, never silently rebuilt."""
+    if not CFG.get("storage_encryption_enabled", False):
+        return {"queue_files": 0, "history": False}
+    _storage_key()  # validate before the first read/write
+    migrated = 0
+    for area in ("requests", "replies", "outbound", "failed", "drafts"):
+        directory = QUEUE / area
+        if not directory.exists():
+            continue
+        for path in directory.glob("*.json"):
+            before = _read_bytes_with_retry(path)
+            status, _value = load_json_status(path, None)
+            if status == "ok" and not storage_crypto.is_envelope(before):
+                if not storage_crypto.is_envelope(_read_bytes_with_retry(path)):
+                    raise RuntimeError(
+                        f"legacy queue record migration did not complete: {path.name}")
+                migrated += 1
+            elif status == "corrupt":
+                log(f"WARNING: corrupt queue record preserved during "
+                    f"storage migration: {path.name}")
+    history_migrated = False
+    if HISTORY.exists():
+        before = _read_bytes_with_retry(HISTORY)
+        _history_read_bytes()
+        history_migrated = not storage_crypto.is_envelope(before)
+    return {"queue_files": migrated, "history": history_migrated}
+
+
 def main():
     """Returns a process exit code: 0 clean, 78 config/token/state/
     another-instance (supervisor must not restart-loop), 75
@@ -6844,6 +6876,19 @@ def main():
             "exiting (78)")
         return 78
     _write_instance_info(_lock_f)
+    if CFG.get("storage_encryption_enabled", False):
+        try:
+            migration = migrate_encrypted_storage()
+            log("encrypted storage migration ready: "
+                f"{migration['queue_files']} queue files, "
+                f"history_migrated={migration['history']}")
+        except storage_crypto.StorageEncryptionError as e:
+            log(f"FATAL: encrypted storage unavailable: {e}")
+            return 78
+        except Exception as e:
+            log(f"FATAL: encrypted storage migration failed: "
+                f"{scrub(str(e))[:160]}")
+            return 78
     _write_status()
     try:
         # getMe sanity: catch a wrong/revoked token immediately, not

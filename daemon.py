@@ -1230,17 +1230,74 @@ def validate_attachment_path(file_path):
     return p, None
 
 
-def _open_attachment(p):
-    """Open a validated attachment path SAFELY and return (fh, size).
+def _windows_final_path_for_fd(fd):
+    """Resolve the final path from the opened Windows file handle.
 
-    Closes the validate->open TOCTOU window: POSIX opens with
-    O_NOFOLLOW (a symlink swapped in after validation fails) and
-    O_NONBLOCK (a FIFO swapped in cannot block the daemon), then
-    identity is re-checked from the fd itself -- regular file, size,
-    hardlink/protected-inode -- and on Linux the fd's final path
-    (/proc/self/fd) must still live under attachment_root and off
-    the denylist. On Windows the reparse-point attribute is checked
-    and the final path compared case-insensitively."""
+    GetFinalPathNameByHandleW binds confinement to the object actually
+    opened, unlike realpath(path), which can resolve a different object
+    after a concurrent symlink/junction swap.
+    """
+    if os.name != "nt":
+        raise OSError("Windows handle-path lookup is available only on Windows")
+    import ctypes
+    import msvcrt
+    import ntpath
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_final = kernel32.GetFinalPathNameByHandleW
+    get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR,
+                          wintypes.DWORD, wintypes.DWORD]
+    get_final.restype = wintypes.DWORD
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+    # Windows long paths can exceed MAX_PATH. Fail closed if the normalized
+    # final path cannot fit in this maximum-length API buffer.
+    buf = ctypes.create_unicode_buffer(32768)
+    length = get_final(handle, buf, len(buf), 0)  # normalized DOS path
+    if not length:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if length >= len(buf):
+        raise OSError("opened attachment final path exceeds Windows path limit")
+    final = buf.value
+    if final.startswith("\\\\?\\UNC\\"):
+        final = "\\\\" + final[8:]
+    elif final.startswith("\\\\?\\"):
+        final = final[4:]
+    return ntpath.normpath(final)
+
+
+def _windows_path_is_within_root(final_path, root_path):
+    """Windows case-insensitive, separator-aware path containment."""
+    import ntpath
+    try:
+        final = ntpath.normcase(ntpath.normpath(str(final_path)))
+        root = ntpath.normcase(ntpath.normpath(str(root_path)))
+        return ntpath.commonpath([root, final]) == root
+    except (OSError, ValueError):
+        return False
+
+
+def _validate_windows_attachment_handle(fd, st):
+    """Validate path confinement and denylist against the opened handle."""
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+        raise ValueError("attachment is a reparse point; blocked")
+    final = Path(_windows_final_path_for_fd(fd))
+    if not _windows_path_is_within_root(final, ATTACHMENT_ROOT):
+        raise ValueError("attachment outside attachment_root blocked")
+    if _attachment_denied(final):
+        raise ValueError("attachment is a protected bridge file; blocked")
+    return final
+
+
+def _open_attachment(p):
+    """Open and validate the exact file object that will be uploaded.
+
+    POSIX uses O_NOFOLLOW/O_NONBLOCK, then checks the opened descriptor's
+    identity and (where available) /proc/self/fd final path. Windows uses
+    GetFinalPathNameByHandleW on the opened descriptor, not realpath(path),
+    so a path/junction swap cannot make the check inspect a different object.
+    """
     flags = os.O_RDONLY
     if os.name != "nt":
         flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -1251,18 +1308,7 @@ def _open_attachment(p):
         if err:
             raise ValueError(err)
         if os.name == "nt":
-            attrs = getattr(st, "st_file_attributes", 0)
-            if attrs & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
-                raise ValueError("attachment is a reparse point; blocked")
-            final = Path(os.path.realpath(p))
-            root = ATTACHMENT_ROOT.resolve()
-            if not str(final).casefold().startswith(
-                    str(root).casefold() + os.sep) \
-                    and str(final).casefold() != str(root).casefold():
-                raise ValueError("attachment outside attachment_root blocked")
-            if _attachment_denied(final):
-                raise ValueError(
-                    "attachment is a protected bridge file; blocked")
+            _validate_windows_attachment_handle(fd, st)
         elif os.path.isdir("/proc/self/fd"):
             final_raw = os.readlink(f"/proc/self/fd/{fd}")
             if final_raw.endswith(" (deleted)"):

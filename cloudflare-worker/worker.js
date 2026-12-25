@@ -174,14 +174,14 @@ export async function handleRequest(request, env, now = new Date()) {
   let minOk;
   let dayOk;
   try {
-    minOk = await bumpCounter(env.LIMITS, \`min:\${minute}\`,
+    minOk = await bumpCounter(env.LIMITS, `min:${minute}`,
                               ratePerMin, 180);
     if (!minOk) {
       return errorJson(429, "rate limit exceeded", "rate_limit_error", {
         "Retry-After": "60",
       });
     }
-    dayOk = await bumpCounter(env.LIMITS, \`day:\${day}\`,
+    dayOk = await bumpCounter(env.LIMITS, `day:${day}`,
                               dailyCap, 172800);
   } catch {
     // KV can throttle writes (including same-key writes during bursts)

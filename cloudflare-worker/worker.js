@@ -418,7 +418,7 @@ async function verifyTgAuth(request, env, pathname, now) {
       !/^[a-f0-9]{64}$/.test(signature)) return false;
   const seconds = Number(ts);
   if (!Number.isSafeInteger(seconds) || Math.abs(Math.floor(now.getTime()/1000)-seconds) > 60) return false;
-  const canonical = [ts, nonce, request.method, pathname].join("\\n");
+  const canonical = [ts, nonce, request.method, pathname].join("\n");
   const key = await crypto.subtle.importKey(
     "raw", new TextEncoder().encode(env.TG_SHARED_SECRET),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);

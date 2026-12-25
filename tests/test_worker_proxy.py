@@ -1,7 +1,7 @@
 """Static + simulated checks for cloudflare-worker/worker.js.
 
 The real behaviour tests are node:test cases in
-cloudflare-worker/worker.test.mjs (mock AI binding + mock KV). This
+cloudflare-worker/worker.test.mjs (mock AI binding + SQLite Durable Object state stub). This
 wrapper runs them when node is available and always checks the
 security invariants that must hold in the shipped source: no
 Cloudflare API token, AI binding use, secret comparison, caps, and

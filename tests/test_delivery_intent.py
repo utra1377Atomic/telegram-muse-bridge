@@ -110,5 +110,33 @@ class DeliveryIntentTests(unittest.TestCase):
         self.assertEqual(sent, [])
 
 
+    def test_logical_chunk_slot_survives_progress_skipping_earlier_chunks(self):
+        sent = []
+        with delivery_intent.scope("reply:req-7"):
+            with delivery_intent.operation("text:chunk:0:plain"):
+                delivery_intent.call("sendMessage", {"text": "first"}, None,
+                                     lambda: sent.append("first") or {"ok": True})
+            with delivery_intent.operation("text:chunk:1:plain"):
+                delivery_intent.call("sendMessage", {"text": "second"}, None,
+                                     lambda: sent.append("second") or {"ok": True})
+        with delivery_intent.scope("reply:req-7"):
+            with delivery_intent.operation("text:chunk:1:plain"):
+                result = delivery_intent.call("sendMessage", {"text": "second"}, None,
+                                              lambda: sent.append("duplicate") or {"ok": True})
+        self.assertTrue(result["ok"])
+        self.assertEqual(sent, ["first", "second"])
+
+    def test_immediate_inline_update_has_stable_update_identity(self):
+        sent = []
+        @delivery_intent.decorate_update("update")
+        def handle(update):
+            return delivery_intent.call(
+                "answerInlineQuery", {"inline_query_id": update["inline_query_id"]},
+                None, lambda: sent.append(update["inline_query_id"]) or {"ok": True})
+        self.assertTrue(handle({"update_id": 88, "inline_query_id": "iq-88"})["ok"])
+        self.assertTrue(handle({"update_id": 88, "inline_query_id": "iq-88"})["ok"])
+        self.assertEqual(sent, ["iq-88"])
+
+
 if __name__ == "__main__":
     unittest.main()

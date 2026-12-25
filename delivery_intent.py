@@ -77,13 +77,28 @@ def _load():
 @contextlib.contextmanager
 def scope(delivery_id):
     previous = getattr(_local, "scope", None)
-    _local.scope = {"id": str(delivery_id), "seq": 0}
+    _local.scope = {"id": str(delivery_id), "seq": 0, "counts": {}, "slots": []}
     try:
         with _lock:
             _load()
         yield
     finally:
         _local.scope = previous
+
+
+@contextlib.contextmanager
+def operation(name):
+    """Attach a stable logical part/index to the next API call."""
+    ctx = getattr(_local, "scope", None)
+    if ctx is None:
+        yield
+        return
+    old = list(ctx.get("slots") or [])
+    ctx["slots"] = old + [str(name)]
+    try:
+        yield
+    finally:
+        ctx["slots"] = old
 
 
 def active():
@@ -103,7 +118,14 @@ def call(method, payload, multipart, sender):
         if multipart:
             material += b"\0multipart\0" + hashlib.sha256(multipart[0]).digest()
         fingerprint = hashlib.sha256(method.encode() + b"\0" + material).hexdigest()
-        op = f"{ctx['id']}:{seq}"
+        slots = ctx.get("slots") or []
+        if slots:
+            suffix = "/".join(slots)
+        else:
+            occurrence = ctx["counts"].get(fingerprint, 0)
+            ctx["counts"][fingerprint] = occurrence + 1
+            suffix = f"fp:{fingerprint}:{occurrence}"
+        op = f"{ctx['id']}:{suffix}"
         old = _latest.get(op)
         if old:
             if old.get("fingerprint") != fingerprint:

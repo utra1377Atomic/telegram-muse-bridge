@@ -155,6 +155,62 @@ test("secretMatches uses digest comparison", async () => {
   assert.ok(!(await secretMatches("abc", "abd")));
   assert.ok(!(await secretMatches("", "abc")));
 });
+test("BridgeState: nonce, quota, cursor and capability operations are atomic", async () => {
+  const ns = stateNamespace();
+  const state = ns.instance;
+  const now = 1800000000;
+  async function op(body) {
+    const response = await state.fetch("https://state.internal/op", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ now, ...body }),
+    });
+    return response.json();
+  }
+  const first = await op({
+    op: "consumeTg", nonce: "b".repeat(32),
+    minuteKey: "tg:min:test", dayKey: "tg:day:test",
+    minuteCap: 1, dayCap: 10, required: null, offset: null,
+  });
+  assert.equal(first.ok, true);
+  const replay = await op({
+    op: "consumeTg", nonce: "b".repeat(32),
+    minuteKey: "tg:min:test", dayKey: "tg:day:test",
+    minuteCap: 1, dayCap: 10, required: null, offset: null,
+  });
+  assert.equal(replay.reason, "replay");
+  const limited = await op({
+    op: "consumeTg", nonce: "c".repeat(32),
+    minuteKey: "tg:min:test", dayKey: "tg:day:test",
+    minuteCap: 1, dayCap: 10, required: null, offset: null,
+  });
+  assert.equal(limited.reason, "rate");
+
+  const digest = "d".repeat(64);
+  assert.equal((await op({
+    op: "recordCapabilities", capabilities: [{ kind: "fileid", digest, ttl: 600 }],
+  })).ok, true);
+  const authorized = await op({
+    op: "consumeTg", nonce: "e".repeat(32),
+    minuteKey: "tg:min:other", dayKey: "tg:day:other",
+    minuteCap: 10, dayCap: 10, required: { kind: "fileid", digest }, offset: null,
+  });
+  assert.equal(authorized.ok, true);
+  const denied = await op({
+    op: "consumeTg", nonce: "f".repeat(32),
+    minuteKey: "tg:min:other", dayKey: "tg:day:other",
+    minuteCap: 10, dayCap: 10, required: { kind: "fileid", digest: "a".repeat(64) }, offset: null,
+  });
+  assert.equal(denied.reason, "capability");
+
+  await op({ op: "recordUpdates", maxUpdateId: 99, capabilities: [] });
+  const cursor = await op({
+    op: "consumeTg", nonce: "1".repeat(32),
+    minuteKey: "tg:min:cursor", dayKey: "tg:day:cursor",
+    minuteCap: 10, dayCap: 10, required: null, offset: 10000,
+  });
+  assert.equal(cursor.reason, "offset");
+});
+
 
 function tgEnv(overrides = {}) { return mockEnv(overrides); }
 async function tgReq(path, env, options = {}) {

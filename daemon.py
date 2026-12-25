@@ -5220,8 +5220,11 @@ def _deliver_attachments_part(path, data, st, rid, chat_id, thread, req,
                     # Outbound normalization copies attachment dictionaries;
                     # keep descriptors by stable slot in the source JSON.
                     if isinstance(data, dict):
-                        slots = data.setdefault("_outbox_descriptors", {})
-                        slots[str(i)] = descriptor
+                        if isinstance(data.get("attachments"), list):
+                            slots = data.setdefault("_outbox_descriptors", {})
+                            slots[str(i)] = descriptor
+                        else:
+                            data["_outbox_top_level"] = descriptor
                         st["content_hash"] = _delivery_content_hash(data)
                     if not _persist_delivery(path, data, rid):
                         return {"ok": False,
@@ -5489,23 +5492,30 @@ def deliver_reply(path):
 
 
 def outbound_attachments(data):
-    """Normalize top-level file_path/file_id + attachments[] (all
-    supported, file_id included -- it used to be silently dropped
-    in outbound files)."""
+    """Normalize legacy top-level and array attachments, restoring
+    daemon-owned descriptors persisted by stable attachment slot."""
     out = []
     if data.get("file_path") or data.get("path") or data.get("file_id"):
-        out.append({"type": data.get("type", "document"),
-                    "file_path": data.get("file_path") or data.get("path"),
-                    "file_id": data.get("file_id"),
-                    "caption": data.get("caption"),
-                    "caption_parse_mode": data.get("caption_parse_mode"),
-                    "caption_entities": data.get("caption_entities")})
-    for att in data.get("attachments") or []:
+        item = {"type": data.get("type", "document"),
+                "file_path": data.get("file_path") or data.get("path"),
+                "file_id": data.get("file_id"),
+                "caption": data.get("caption"),
+                "caption_parse_mode": data.get("caption_parse_mode"),
+                "caption_entities": data.get("caption_entities")}
+        if isinstance(data.get("_outbox_top_level"), dict):
+            item["_outbox"] = data["_outbox_top_level"]
+        out.append(item)
+    descriptors = data.get("_outbox_descriptors")
+    if not isinstance(descriptors, dict):
+        descriptors = {}
+    for i, att in enumerate(data.get("attachments") or []):
         if not isinstance(att, dict):
             continue
-        att = dict(att)
-        att["file_path"] = att.get("file_path") or att.get("path", "")
-        out.append(att)
+        item = dict(att)
+        item["file_path"] = item.get("file_path") or item.get("path", "")
+        if isinstance(descriptors.get(str(i)), dict):
+            item["_outbox"] = descriptors[str(i)]
+        out.append(item)
     return out
 
 

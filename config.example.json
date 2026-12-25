@@ -1,4 +1,5 @@
 {
+  "storage_encryption_enabled": false,
   "allowed_user_ids": [
     123456789
   ],

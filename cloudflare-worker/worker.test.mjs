@@ -236,3 +236,62 @@ test("secrets are not interchangeable across surfaces", async () => {
     env, new Date(), async () => new Response("{}", { status: 200 }));
   assert.equal(r.status, 401);
 });
+
+test("tg abuse: non-allowlisted methods are 403 even with valid secret", async () => {
+  let called = false;
+  const fetchFn = async () => { called = true; return new Response("{}", { status: 200 }); };
+  for (const method of ["setWebhook", "deleteWebhook", "banChatMember",
+                        "unbanChatMember", "kickChatMember", "getChat",
+                        "getChatMember", "promoteChatMember",
+                        "restrictChatMember", "leaveChat", "closeChat",
+                        "createChatInviteLink", "exportChatInviteLink",
+                        "setChatTitle", "deleteChatPhoto", "getWebhookInfo",
+                        "logOut", "close", "sendInvoice", "refundStarPayment"]) {
+    const r = await handleRequest(
+      tgReq(`/tg/botshared-secret-value/${method}`,
+            { method: "POST", body: "{}" }),
+      tgEnv(), new Date(), fetchFn);
+    assert.equal(r.status, 403, method);
+  }
+  assert.equal(called, false);
+});
+
+test("tg: header secret with placeholder URL works, secret not in URL", async () => {
+  let url;
+  const fetchFn = async (u) => { url = u; return new Response("{}", { status: 200 }); };
+  const r = await handleRequest(
+    tgReq("/tg/botproxy/getMe", {
+      method: "POST", body: "{}",
+      headers: { "X-Bridge-Secret": "shared-secret-value" },
+    }), tgEnv(), new Date(), fetchFn);
+  assert.equal(r.status, 200);
+  assert.ok(!url.includes("shared-secret-value"));
+  // wrong header / missing header -> 401, never forwards
+  for (const headers of [{ "X-Bridge-Secret": "wrong" }, {}]) {
+    const bad = await handleRequest(
+      tgReq("/tg/botproxy/getMe", { method: "POST", body: "{}", headers }),
+      tgEnv(), new Date(), fetchFn);
+    assert.equal(bad.status, 401);
+  }
+  // header form does not bypass the allowlist either
+  const abuse = await handleRequest(
+    tgReq("/tg/botproxy/setWebhook", {
+      method: "POST", body: "{}",
+      headers: { "X-Bridge-Secret": "shared-secret-value" },
+    }), tgEnv(), new Date(), fetchFn);
+  assert.equal(abuse.status, 403);
+});
+
+test("tg: every allowlisted daemon method forwards", async () => {
+  const { ALLOWED_TG_METHODS } = await import("./worker.js");
+  assert.equal(ALLOWED_TG_METHODS.size, 36);
+  const fetchFn = async () => new Response("{}", { status: 200 });
+  for (const method of ALLOWED_TG_METHODS) {
+    const r = await handleRequest(
+      tgReq(`/tg/botproxy/${method}`, {
+        method: "POST", body: "{}",
+        headers: { "X-Bridge-Secret": "shared-secret-value" },
+      }), tgEnv(), new Date(), fetchFn);
+    assert.equal(r.status, 200, method);
+  }
+});

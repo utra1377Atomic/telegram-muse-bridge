@@ -6,7 +6,9 @@ ever enters the daemon VM:
 - `POST /ai/v1/chat/completions` — OpenAI-compatible Workers AI fast
   path. The model is called through the internal **AI binding**
   (`env.AI`); no Cloudflare API token exists in code, config, or VM.
-- `/tg/bot<secret>/<method>` and `/tg/file/bot<secret>/<file_path>` —
+- `/tg/botproxy/<method>` and `/tg/file/botproxy/<file_path>` with the
+  shared secret in the `X-Bridge-Secret` header (legacy
+  `/tg/bot<secret>/...` URL form still accepted) —
   Telegram Bot API proxy. The real bot token lives only as the
   `TELEGRAM_BOT_TOKEN` Worker secret, set by the owner in the
   Cloudflare dashboard (Workers & Pages > telegram-bridge >
@@ -32,8 +34,17 @@ ever enters the daemon VM:
   ≤16000 chars/message, ≤64000 total, body ≤256 KiB, no streaming,
   `max_tokens` clamped to ≤4096. Model thinking is ON by default;
   the daemon sends `thinking:false` only for simple short asks.
-- Telegram routes validate the method name and reject path traversal
-  in file downloads; bodies are capped at the Bot API upload ceiling.
+- Telegram routes enforce an exact allowlist of the 36 Bot API
+  methods the daemon actually calls; everything else (setWebhook,
+  banChatMember, getChat, ...) is 403 even with a valid shared
+  secret. File downloads reject path traversal; bodies are capped
+  at the Bot API upload ceiling.
+- Residual risk: the shared secret is a bearer credential — its
+  holder can replay allowlisted requests until it is rotated
+  (no per-request signing/nonce). TLS protects it in transit, it
+  travels in a header rather than the URL, and the allowlist +
+  rate limit bound the blast radius. Rotate `TG_SHARED_SECRET`
+  and the daemon env together if exposure is suspected.
 - Message content and tokens are never logged; errors never echo
   content/secrets. `GET /health` reports only booleans.
 - The previously created Workers AI API token is **not needed** by

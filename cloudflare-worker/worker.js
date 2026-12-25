@@ -196,6 +196,26 @@ export async function handleAiRequest(request, env, now = new Date()) {
 const METHOD_RE = /^[A-Za-z][A-Za-z0-9_]{1,63}$/;
 const TG_MAX_BODY_BYTES = 64 * 1024 * 1024; // Bot API upload ceiling
 
+// Exact allowlist of Bot API methods the daemon actually calls
+// (extracted from daemon.py). Anything else — setWebhook,
+// deleteWebhook, banChatMember, getChat, ... — is 403 even with a
+// valid TG_SHARED_SECRET, so a leaked shared secret cannot be
+// turned into full bot control. Keep in sync with daemon.py; the
+// abuse tests in worker.test.mjs pin the dangerous exclusions.
+export const ALLOWED_TG_METHODS = new Set([
+  "answerCallbackQuery", "answerInlineQuery", "approveChatJoinRequest",
+  "copyMessage", "declineChatJoinRequest", "deleteMessage",
+  "editMessageCaption", "editMessageReplyMarkup", "editMessageText",
+  "forwardMessage", "getFile", "getMe", "getUpdates",
+  "pinChatMessage", "sendAnimation", "sendAudio", "sendChatAction",
+  "sendContact", "sendDice", "sendDocument", "sendLocation",
+  "sendMediaGroup", "sendMessage", "sendPhoto", "sendPoll",
+  "sendRichMessage", "sendRichMessageDraft", "sendSticker",
+  "sendVenue", "sendVideo", "sendVideoNote", "sendVoice",
+  "setChatMenuButton", "setMessageReaction", "setMyCommands",
+  "unpinChatMessage",
+]);
+
 export function parseRoute(pathname) {
   // Returns {kind:"method", secret, method} |
   //         {kind:"file", secret, filePath} | null
@@ -224,8 +244,20 @@ export async function handleTgRequest(request, env, now = new Date(),
   if (!env.TG_SHARED_SECRET || !env.LIMITS) {
     return json(500, { ok: false, description: "worker is not configured" });
   }
-  if (!(await secretMatches(route.secret, env.TG_SHARED_SECRET))) {
+  // Preferred: secret in the X-Bridge-Secret header with the
+  // literal placeholder "proxy" in the URL, so the secret never
+  // lands in URL logs. Legacy URL-secret form still accepted for
+  // older daemons. Residual risk (documented in README): a holder
+  // of the shared secret can replay requests until it is rotated;
+  // TLS protects it in transit and the method allowlist + rate
+  // limit bound the blast radius.
+  const headerSecret = request.headers.get("X-Bridge-Secret") || "";
+  const presented = route.secret === "proxy" ? headerSecret : route.secret;
+  if (!(await secretMatches(presented, env.TG_SHARED_SECRET))) {
     return json(401, { ok: false, description: "unauthorized" });
+  }
+  if (route.kind === "method" && !ALLOWED_TG_METHODS.has(route.method)) {
+    return json(403, { ok: false, description: "method not allowed" });
   }
   if (!env.TELEGRAM_BOT_TOKEN) {
     return json(503, {

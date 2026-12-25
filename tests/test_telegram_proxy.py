@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import os
 import time
+import tomllib
 import uuid
 import shutil
 import subprocess
@@ -70,6 +71,18 @@ class WorkerSourceInvariants(unittest.TestCase):
     def test_no_telegram_secret_in_worker_route(self):
         self.assertIn('request.headers.get("Authorization")', self.src)
         self.assertNotIn('pathname.match(/^\\/tg\\/bot', self.src)
+
+    def test_state_is_sqlite_durable_object_not_kv(self):
+        with open(os.path.join(WORKER_DIR, "wrangler.toml"), "rb") as fh:
+            config = tomllib.load(fh)
+        bindings = config.get("durable_objects", {}).get("bindings", [])
+        self.assertTrue(any(x.get("name") == "STATE" and
+                            x.get("class_name") == "BridgeState"
+                            for x in bindings), bindings)
+        migrations = config.get("migrations", [])
+        self.assertTrue(any("BridgeState" in x.get("new_sqlite_classes", [])
+                            for x in migrations), migrations)
+        self.assertNotIn("LIMITS", self.src)
 
 
 @unittest.skipUnless(shutil.which("node"), "node not available")

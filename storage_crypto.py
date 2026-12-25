@@ -165,3 +165,37 @@ def atomic_replace_bytes(path, data, mode=0o600):
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def seal_file(source, destination, key, kind):
+    """Encrypt a bounded local file into a versioned AES-GCM envelope.
+
+    The caller is responsible for enforcing its own size cap. This helper
+    reads one file into memory; current bridge media caps are deliberately
+    small (default 20 MiB) and callers run under a bounded worker pool.
+    """
+    source, destination = Path(source), Path(destination)
+    blob = source.read_bytes()
+    atomic_replace_bytes(destination, seal(blob, key, kind))
+    return len(blob)
+
+
+def open_file(source, destination, key, kind):
+    """Authenticate and materialize a sealed file atomically."""
+    source, destination = Path(source), Path(destination)
+    blob = source.read_bytes()
+    plain = open_sealed(blob, key, kind)
+    if plain is None:
+        raise StorageIntegrityError("expected encrypted file envelope")
+    atomic_replace_bytes(destination, plain)
+    return len(plain)
+
+
+def rotate_file(source, destination, old_key, new_key, kind):
+    """Re-encrypt one authenticated envelope without exposing plaintext on disk."""
+    source, destination = Path(source), Path(destination)
+    plain = open_sealed(source.read_bytes(), old_key, kind)
+    if plain is None:
+        raise StorageIntegrityError("cannot rotate a legacy plaintext file")
+    atomic_replace_bytes(destination, seal(plain, new_key, kind))
+    return len(plain)

@@ -63,6 +63,7 @@ def load_daemon(tmp, overrides=None):
     shutil.copy(ROOT / "daemon.py", tmp / "daemon.py")
     shutil.copy(ROOT / "bridge_config.py", tmp / "bridge_config.py")
     shutil.copy(ROOT / "storage_crypto.py", tmp / "storage_crypto.py")
+    shutil.copy(ROOT / "delivery_intent.py", tmp / "delivery_intent.py")
     cfg = dict(_BASE_CONFIG)
     cfg.update(overrides or {})
     (tmp / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
@@ -1298,6 +1299,7 @@ class ClaimHookTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         shutil.copy(ROOT / "daemon.py", self.tmp / "daemon.py")
         shutil.copy(ROOT / "bridge_config.py", self.tmp / "bridge_config.py")
+        shutil.copy(ROOT / "delivery_intent.py", self.tmp / "delivery_intent.py")
         (self.tmp / "config.json").write_text(json.dumps({
             "allowed_user_ids": [USER], "allowed_chat_ids": [GROUP],
             "bot_token": FAKE_TOKEN, "attachment_root": "outbox",

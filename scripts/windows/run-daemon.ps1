@@ -8,6 +8,17 @@
 
       powershell -ExecutionPolicy Bypass -File scripts\windows\run-daemon.ps1
 
+  Requires Windows 10 22H2 / 11 and a real Python 3.11+ (the
+  Microsoft Store stub is rejected). The task runs only while you
+  are logged on (Interactive logon; see install-task.ps1).
+
+  Exit codes: the daemon exits 78 for config/token/state problems
+  or when another instance already owns the folder. This wrapper
+  maps 78 to 0 so Task Scheduler does not restart-loop a daemon
+  that cannot start; the reason is in daemon.log / status.json.
+  Fix the cause, then start the task again manually. Any other
+  nonzero exit propagates so Task Scheduler restarts the daemon.
+
   No secret lives in this script. The bot token is taken from the
   TELEGRAM_BOT_TOKEN environment variable of the user running the task
   (preferred), or from bot_token in config.json. To set the user
@@ -16,9 +27,13 @@
       [Environment]::SetEnvironmentVariable("TELEGRAM_BOT_TOKEN", "<token>", "User")
 
   Note: a user environment variable is stored in your registry profile
-  in plain text, readable by processes running as you. The alternative
-  is bot_token in config.json (also plain text; restrict its ACL).
-  Never paste a real token into this script or commit it.
+  (HKCU\Environment) in PLAIN TEXT, readable by processes running as
+  you. The alternative is bot_token in config.json (also plain text;
+  restrict its ACL -- install-task.ps1 does this by default). For a
+  stronger option keep the token in Windows Credential Manager /
+  DPAPI and inject TELEGRAM_BOT_TOKEN at launch; the bridge does not
+  read Credential Manager itself (see SECURITY.md). Never paste a
+  real token into this script or commit it.
 
   Exactly one poller per bot token: do not run this while the same
   token is polling elsewhere (Telegram 409 Conflict, lost replies).
@@ -33,6 +48,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if ([Environment]::OSVersion.Version.Build -lt 19045) {
+    throw "Windows 10 22H2 (build 19045) or Windows 11 is required."
+}
 if (-not $Python) { $Python = "python" }
 $daemon = Join-Path $BridgeDir "daemon.py"
 $config = Join-Path $BridgeDir "config.json"
@@ -45,6 +63,17 @@ if (-not (Test-Path -LiteralPath $config)) {
 $pythonCmd = Get-Command $Python -ErrorAction SilentlyContinue
 if (-not $pythonCmd) {
     throw "Python not found: '$Python'. Install Python 3.11+ or pass -Python <path-to-python.exe> (or set BRIDGE_PYTHON)."
+}
+if ($pythonCmd.Source -like "*\Microsoft\WindowsApps\*") {
+    throw "Python resolved to the Microsoft Store stub ($($pythonCmd.Source)). Install Python 3.11+ from python.org or pass -Python <path-to-python.exe>."
+}
+$probe = & $pythonCmd.Source -c "import sys; print(sys.executable); print('%d.%d' % sys.version_info[:2])" 2>$null
+if ($LASTEXITCODE -ne 0 -or -not $probe -or $probe.Count -lt 2) {
+    throw "Python candidate '$Python' did not run as an interpreter (Microsoft Store stub?). Install Python 3.11+ from python.org."
+}
+$pythonExe = $probe[0].Trim()
+if ([version]$probe[1].Trim() -lt [version]"3.11") {
+    throw "Python 3.11+ required, got $($probe[1].Trim()) at $pythonExe."
 }
 
 # Token presence check only; the value is never printed or logged.
@@ -68,5 +97,12 @@ $token = $null
 
 $env:BRIDGE_DIR = $BridgeDir
 Set-Location -LiteralPath $BridgeDir
-& $pythonCmd.Source -u $daemon
-exit $LASTEXITCODE
+& $pythonExe -u $daemon
+$code = $LASTEXITCODE
+if ($code -eq 78) {
+    $msg = "$(Get-Date -Format o) run-daemon: daemon exited 78 (config/token/state/another instance); not restart-looping. See daemon.log/status.json, fix the cause, start the task manually."
+    Add-Content -LiteralPath (Join-Path $BridgeDir "daemon.log") -Value $msg
+    Write-Host $msg
+    exit 0
+}
+exit $code

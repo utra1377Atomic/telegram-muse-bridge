@@ -548,7 +548,7 @@ def _queue_encryption_kind(path):
     if len(rel.parts) < 2 or rel.suffix.lower() != ".json":
         return None
     area = rel.parts[0]
-    if area not in {"requests", "replies", "outbound", "failed", "drafts"}:
+    if area not in {"replies", "outbound", "failed", "drafts"}:
         return None
     return "queue-json:" + area
 
@@ -6826,7 +6826,7 @@ def migrate_encrypted_storage():
         return {"queue_files": 0, "history": False}
     _storage_key()  # validate before the first read/write
     migrated = 0
-    for area in ("requests", "replies", "outbound", "failed", "drafts"):
+    for area in ("replies", "outbound", "failed", "drafts"):
         directory = QUEUE / area
         if not directory.exists():
             continue

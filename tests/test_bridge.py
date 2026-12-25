@@ -315,6 +315,8 @@ class ConfigTests(BridgeTestCase):
         bad = [
             {"history_limit": -1}, {"history_char_cap": -1},
             {"max_download_mb": 0}, {"max_upload_mb": 0},
+            {"max_media_cache_mb": 32, "max_download_mb": 64},
+            {"max_media_cache_mb": 32}, {"max_media_cache_mb": 32769},
             {"max_workers": 0}, {"max_workers": 33},
             {"lease_seconds": 59}, {"lease_seconds": 86401},
             {"hook_interval_seconds": 0},

@@ -498,6 +498,39 @@ class QueueCapacityAndTTLTests(RecoveryTestCase):
         self.assertEqual(sorted(results), ["accepted", "backpressure"])
         self.assertEqual(len(self.queue_files("requests")), 1)
 
+    def test_media_cache_usage_is_reported_in_status(self):
+        cache_file = self.d.QUEUE / "media" / "status-fixture.bin"
+        cache_file.write_bytes(b"x" * (1024 * 1024))
+        counts = self.d._queue_counts()
+        self.assertEqual(counts["media_cache_bytes"], 1024 * 1024)
+        self.assertEqual(counts["max_media_cache_bytes"], 512 * 1024 * 1024)
+        self.assertIn("media cache: 1/512 MiB", self.d.status_text())
+
+    def test_media_cache_reservations_bound_concurrent_downloads(self):
+        self.d.CFG["max_media_cache_mb"] = 32
+        self.d.CFG["max_download_mb"] = 20
+        results = []
+        guard = threading.Lock()
+        barrier = threading.Barrier(2)
+
+        def reserve():
+            barrier.wait(timeout=3)
+            result = self.d._reserve_media_cache_bytes(20 * 1024 * 1024)
+            with guard:
+                results.append(result)
+
+        threads = [threading.Thread(target=reserve) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(sorted(results), [False, True])
+        self.assertEqual(
+            self.d._MEDIA_CACHE_RESERVED_BYTES, 20 * 1024 * 1024)
+        self.d._release_media_cache_bytes(20 * 1024 * 1024)
+        self.assertEqual(self.d._MEDIA_CACHE_RESERVED_BYTES, 0)
+
     def test_media_cache_quota_rejects_download_before_network_call(self):
         self.d.CFG["max_media_cache_mb"] = 32
         self.d.CFG["max_download_mb"] = 20
@@ -535,6 +568,42 @@ class QueueCapacityAndTTLTests(RecoveryTestCase):
             req["media_next_try"], now + self.d._MEDIA_CACHE_RETRY_SECONDS)
         self.assertTrue(req["media"]["media_cache_full"])
         self.assertNotIn("getFile", [call[0] for call in self.api_calls])
+
+
+    def test_full_queue_album_redelivery_retries_without_ghost_manifest(self):
+        self.d.handle_update(self.upd(1, "fills the only slot"))
+        album_msg = self.msg(
+            None, message_id=77, media_group_id="album-capacity-test",
+            document={"file_id": "test-album-file", "file_size": 1024})
+        update = {"update_id": 2, "message": album_msg}
+        batch = {"ok": True, "result": [update]}
+        self.d.api = mock.MagicMock(
+            side_effect=lambda method, *args, **kwargs:
+                batch if method == "getUpdates"
+                else {"ok": True, "result": {"message_id": 10}})
+
+        with mock.patch.object(self.d, "_arm_album_timer") as arm, \
+             mock.patch.object(self.d, "send_thinking"):
+            offset, failures, _ = self.d.poll_once(2, {})
+            self.assertEqual(offset, 2)
+            self.assertEqual(failures, {})
+            self.assertEqual(len(self.requests()), 1)
+            self.assertEqual(self.queue_files("failed"), [])
+            self.assertFalse(any(
+                key[2] == "album-capacity-test" for key in self.d._albums))
+
+            # Once space is freed, Telegram redelivers the same update. It
+            # must create the durable album placeholder rather than hit an
+            # in-memory duplicate-member shortcut.
+            self.queue_files("requests")[0].unlink()
+            offset, failures, _ = self.d.poll_once(offset, failures)
+
+        self.assertEqual(offset, 3)
+        requests = self.requests()
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["kind"], "album")
+        self.assertEqual(requests[0]["update_id"], 2)
+        self.assertEqual(len(requests[0]["album_items"]), 1)
 
 
     def test_generic_update_uses_the_same_capacity_guard(self):

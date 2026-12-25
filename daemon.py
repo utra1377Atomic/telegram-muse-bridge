@@ -3679,6 +3679,11 @@ def status_text():
             f"queued requests: {counts.get('pending', count('requests'))}",
             f"queue capacity: {counts.get('pending', count('requests'))}/{counts.get('max_pending_requests', CFG.get('max_pending_requests', 1000))} "
             f"(expired: {counts.get('expired', 0)}, TTL: {counts.get('request_ttl_seconds', 0)}s)",
+            "media cache: "
+            + (f"{counts['media_cache_bytes'] // (1024 * 1024)}/"
+               f"{counts['max_media_cache_bytes'] // (1024 * 1024)} MiB"
+               if isinstance(counts.get("media_cache_bytes"), int)
+               else "usage unavailable"),
             f"active claims/workers: {counts.get('processing', count('claims', '*.claim'))}/{CFG.get('max_workers', 2)}",
             f"replies pending: {counts.get('replies', count('replies'))}",
             f"outbound pending: {counts.get('outbound', count('outbound'))}",
@@ -4018,17 +4023,27 @@ def handle_album_message(msg, update_id=None,
             key=lambda a: a["message_id"]
             if isinstance(a["message_id"], int) else 1 << 62)
         if first:
-            ok = _queue_request(
-                msg, rid, {"kind": "album", "downloading": True},
-                kind="album",
-                extra_fields={"media_pending": True,
-                              "album_items": summaries,
-                              "media_items": [],
-                              "media_attempts": 0, "media_next_try": 0,
-                              **({"business_connection_id":
-                                  business_connection_id}
-                                 if business_connection_id else {})},
-                update_id=update_id)
+            try:
+                ok = _queue_request(
+                    msg, rid, {"kind": "album", "downloading": True},
+                    kind="album",
+                    extra_fields={"media_pending": True,
+                                  "album_items": summaries,
+                                  "media_items": [],
+                                  "media_attempts": 0, "media_next_try": 0,
+                                  **({"business_connection_id":
+                                      business_connection_id}
+                                     if business_connection_id else {})},
+                    update_id=update_id)
+            except Exception:
+                # The first member has not been durably queued. Drop this
+                # in-memory manifest before propagating backpressure so a
+                # Telegram redelivery cannot be treated as an already-seen
+                # album member and ACKed without a request file.
+                with _albums_lock:
+                    if _albums.get(key) is alb:
+                        _albums.pop(key, None)
+                raise
             if not ok:
                 with _albums_lock:
                     _albums.pop(key, None)
@@ -5384,9 +5399,15 @@ def _queue_counts(now=None):
         "capacity_remaining": max(
             0, int(CFG.get("max_pending_requests", 1000)) - len(requests)),
         "request_ttl_seconds": int(CFG.get("request_ttl_seconds", 604800)),
+        "max_media_cache_bytes": int(CFG.get("max_media_cache_mb", 512)) * 1024 * 1024,
+        "media_cache_bytes": None,
         "media_pending": 0, "album_pending": 0, "retry": 0,
         "counts_truncated": False,
     }
+    try:
+        counts["media_cache_bytes"] = _media_cache_usage_bytes()
+    except OSError:
+        counts["media_cache_bytes"] = None
     oldest = None
     for f in requests:
         try:

@@ -692,6 +692,7 @@ export async function handleTgRequest(request, env, now = new Date(),
   let required = null;
   let offset = null;
   let decodedPath = null;
+  let tooLarge = () => false;
   if (route.kind === "file") {
     try { decodedPath = route.filePath.split("/").map(decodeURIComponent).join("/"); }
     catch { return json(400, { ok: false, description: "invalid file path" }); }
@@ -702,7 +703,6 @@ export async function handleTgRequest(request, env, now = new Date(),
           ctype.startsWith("multipart/form-data;"))) {
       return json(415, { ok: false, description: "unsupported content type" });
     }
-    let tooLarge = () => false;
     try {
       const read = await readTelegramRequestBody(request, ctype);
       if (read.error) return json(read.error, { ok: false, description: read.error === 413 ? "body too large" : "invalid content length" });

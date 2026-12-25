@@ -459,7 +459,7 @@ class QueueCapacityAndTTLTests(RecoveryTestCase):
         self.assertGreaterEqual(sleep_s, 1)
         self.assertTrue(self.d._STATUS["queue_backpressure"])
         self.assertEqual(len(self.requests()), 1)
-        self.assertEqual(self.d.queue_files("failed"), [])
+        self.assertEqual(self.queue_files("failed"), [])
 
         self.queue_files("requests")[0].unlink()
         offset, failures, sleep_s = self.d.poll_once(offset, failures)

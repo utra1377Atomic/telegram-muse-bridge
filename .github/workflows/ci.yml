@@ -84,7 +84,7 @@ jobs:
         continue-on-error: true
         run: |
           set +e
-          docker run --rm --user "$(id -u):$(id -g)" -v "$GITHUB_WORKSPACE:/repo" zricethezav/gitleaks:v8.24.2 git --log-opts="--all" --redact --report-format json --report-path /repo/gitleaks-report.json /repo
+          docker run --rm --user "$(id -u):$(id -g)" -v "$GITHUB_WORKSPACE:/repo" zricethezav/gitleaks:v8.24.2 git --log-opts="--all" --redact --report-format json --report-path /repo/gitleaks-raw.json /repo
           rc=$?
           echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
           exit 0
@@ -94,16 +94,20 @@ jobs:
         run: |
           python - <<'PY'
           import json, os
-          p = "gitleaks-report.json"
-          if os.path.exists(p):
-              with open(p, encoding="utf-8") as f:
-                  raw = json.load(f)
-              safe_keys = ("RuleID", "File", "Commit", "StartLine", "EndLine",
-                           "Author", "Date", "Fingerprint", "Tags")
-              safe = [{k: item.get(k) for k in safe_keys if k in item}
-                      for item in raw]
-              with open(p, "w", encoding="utf-8") as f:
-                  json.dump(safe, f, ensure_ascii=False, indent=2)
+          source = "gitleaks-raw.json"
+          target = "gitleaks-report-redacted.json"
+          if not os.path.exists(source):
+              raise SystemExit("Gitleaks raw report missing; scan is not verified.")
+          with open(source, encoding="utf-8") as f:
+              raw = json.load(f)
+          if not isinstance(raw, list):
+              raise SystemExit("Gitleaks report has an unexpected shape.")
+          safe_keys = ("RuleID", "File", "Commit", "StartLine", "EndLine",
+                       "Author", "Date", "Fingerprint", "Tags")
+          safe = [{k: item.get(k) for k in safe_keys if k in item}
+                  for item in raw]
+          with open(target, "w", encoding="utf-8") as f:
+              json.dump(safe, f, ensure_ascii=False, indent=2)
           PY
 
       - name: Summarize findings without printing secret material
@@ -111,7 +115,7 @@ jobs:
         run: |
           python - <<'PY'
           import json, os
-          p = "gitleaks-report.json"
+          p = "gitleaks-report-redacted.json"
           if not os.path.exists(p):
               print("Gitleaks report missing; scan is not verified.")
               raise SystemExit(1)
@@ -131,7 +135,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gitleaks-history-report
-          path: gitleaks-report.json
+          path: gitleaks-report-redacted.json
           if-no-files-found: error
           retention-days: 30
 

@@ -2041,12 +2041,12 @@ def _typing_renew_once(now=None):
 
 def _typing_renewal_loop():
     while True:
-        time.sleep(0.25)
         try:
+            time.sleep(0.25)
             _typing_renew_once()
         except Exception as e:
-            # One malformed state entry or transient filesystem error must
-            # not permanently kill the only renewal thread.
+            # One malformed state entry, transient filesystem issue, or
+            # scheduler sleep error must not kill the renewal thread.
             log("typing renewal loop recovered from "
                 f"{type(e).__name__}: {scrub(str(e))[:120]}")
 

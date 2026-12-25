@@ -1815,9 +1815,9 @@ class TypingIndicatorTests(BridgeTestCase):
         return rid, now
 
     def test_send_typing_reports_and_logs_telegram_rejection(self):
-        self.d.api.return_value = {
+        self.d.api = mock.MagicMock(return_value={
             "ok": False, "error_code": 403,
-            "description": "Forbidden: bot was blocked by the user"}
+            "description": "Forbidden: bot was blocked by the user"})
         ok, result = self.d._send_typing(USER, thread=12)
         self.assertFalse(ok)
         self.assertEqual(result["error_code"], 403)
@@ -1829,10 +1829,10 @@ class TypingIndicatorTests(BridgeTestCase):
 
     def test_typing_retries_after_failed_api_call_without_marking_it_sent(self):
         rid, now = self._activate()
-        self.d.api.return_value = {
+        self.d.api = mock.MagicMock(return_value={
             "ok": False, "error_code": 429,
             "description": "Too Many Requests",
-            "parameters": {"retry_after": 6}}
+            "parameters": {"retry_after": 6}})
         self.assertEqual(self.d._typing_renew_once(now=now), 1)
         state = self.d._typing_active[rid]
         self.assertIsNone(state["last_sent"])
@@ -1846,7 +1846,7 @@ class TypingIndicatorTests(BridgeTestCase):
 
     def test_successful_typing_renews_only_after_the_previous_action_expires(self):
         rid, now = self._activate()
-        self.d.api.return_value = {"ok": True, "result": True}
+        self.d.api = mock.MagicMock(return_value={"ok": True, "result": True})
         self.assertEqual(self.d._typing_renew_once(now=now), 1)
         state = self.d._typing_active[rid]
         self.assertIsNotNone(state["last_sent"])
@@ -1880,17 +1880,15 @@ class TypingIndicatorTests(BridgeTestCase):
     def test_thread_loop_survives_a_failed_renewal_pass(self):
         sleep_calls = []
         renew_calls = []
-        failures = [True]
 
         def fake_sleep(_seconds):
             sleep_calls.append(1)
-            if failures:
-                failures.pop()
-                raise RuntimeError("simulated transient failure")
-            raise SystemExit()
 
         def fake_renew():
             renew_calls.append(1)
+            if len(renew_calls) == 1:
+                raise RuntimeError("simulated transient failure")
+            raise SystemExit()
 
         with mock.patch.object(self.d.time, "sleep", side_effect=fake_sleep), \
              mock.patch.object(self.d, "_typing_renew_once",
@@ -1898,7 +1896,7 @@ class TypingIndicatorTests(BridgeTestCase):
             with self.assertRaises(SystemExit):
                 self.d._typing_renewal_loop()
         self.assertEqual(len(sleep_calls), 2)
-        self.assertEqual(len(renew_calls), 1)
+        self.assertEqual(len(renew_calls), 2)
         self.assertTrue(any("typing renewal loop recovered" in x
                             for x in self.logs))
 

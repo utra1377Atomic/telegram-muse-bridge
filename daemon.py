@@ -184,6 +184,8 @@ if not QUEUE.is_absolute():
     QUEUE = BRIDGE / QUEUE
 for d in ("requests", "replies", "claims", "outbound", "failed", "media", "drafts"):
     (QUEUE / d).mkdir(parents=True, exist_ok=True)
+import delivery_intent as _delivery_intent
+_delivery_intent.configure(QUEUE / "delivery-intents.jsonl")
 if os.name != "nt":
     # Queue contents are private conversation data: 0700 however the
     # daemon was started (umask of a scheduler must not widen it).
@@ -451,7 +453,7 @@ def _telegram_proxy_headers(method, path):
     }
 
 
-def api(method, payload=None, timeout=35, multipart=None):
+def _api_transport(method, payload=None, timeout=35, multipart=None):
     if PROXY_MODE:
         url = f"{API_BASE}/api/{method}"
         headers = _telegram_proxy_headers("POST", urllib.parse.urlsplit(url).path)
@@ -503,6 +505,14 @@ def api(method, payload=None, timeout=35, multipart=None):
         # ambiguous -- may have been delivered, do not auto-retry.
         return {"ok": False, "ambiguous": True,
                 "description": scrub(str(e))[:200]}
+
+
+def api(method, payload=None, timeout=35, multipart=None):
+    """Telegram API transport, journaled inside delivery scopes."""
+    sender = lambda: _api_transport(method, payload, timeout, multipart)
+    if _delivery_intent.active():
+        return _delivery_intent.call(method, payload, multipart, sender)
+    return sender()
 
 
 def _fsync_dir(dir_path):
@@ -1924,6 +1934,7 @@ def handle_stopped_generation(obj):
     return True
 
 
+@_delivery_intent.decorate("draft")
 def deliver_draft(path):
     rid = path.stem
     status, data = _load_delivery_file(path)
@@ -4890,6 +4901,7 @@ def _finish_inline(rid):
     _delete_request_media(rid)
 
 
+@_delivery_intent.decorate("inline-fallback")
 def _send_inline_fallback(req_path, req):
     """Deadline passed with no worker reply: answer with the fallback,
     tombstone the request so a late reply is discarded, and clean up.
@@ -5183,6 +5195,7 @@ def _deliver_inline_edit(path, reply, st, rid, req):
     return True
 
 
+@_delivery_intent.decorate("reply")
 def deliver_reply(path):
     rid = path.stem
     if is_cancelled(rid):
@@ -5361,6 +5374,7 @@ def outbound_attachments(data):
     return out
 
 
+@_delivery_intent.decorate("outbound")
 def deliver_outbound(path):
     rid = path.stem
     if is_cancelled(rid):

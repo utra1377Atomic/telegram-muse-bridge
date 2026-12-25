@@ -165,6 +165,12 @@ export class BridgeState {
         const nonceKey = `nonce:${body.nonce}`;
         if (this._get(nonceKey, now) !== null) return { ok: false, reason: "replay" };
         this._set(nonceKey, "1", now + 120);
+      }
+      const minute = this._increment(String(body.minuteKey), now + 180);
+      if (minute > Number(body.minuteCap)) return { ok: false, reason: "rate" };
+      const day = this._increment(String(body.dayKey), now + 172800);
+      if (day > Number(body.dayCap)) return { ok: false, reason: "daily" };
+      if (body.op === "consumeTg") {
         if (body.offset !== null && body.offset !== undefined) {
           if (!Number.isSafeInteger(body.offset) || body.offset < 0) {
             return { ok: false, reason: "offset" };
@@ -183,10 +189,6 @@ export class BridgeState {
           if (this._get(key, now) === null) return { ok: false, reason: "capability" };
         }
       }
-      const minute = this._increment(String(body.minuteKey), now + 180);
-      if (minute > Number(body.minuteCap)) return { ok: false, reason: "rate" };
-      const day = this._increment(String(body.dayKey), now + 172800);
-      if (day > Number(body.dayCap)) return { ok: false, reason: "daily" };
       return { ok: true };
     }
 

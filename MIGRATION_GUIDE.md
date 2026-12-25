@@ -50,11 +50,12 @@ The Worker fails closed when both allowlists are empty.
   `fast_path_api_key` and friends), never in the hook script,
   never in git.
 - Both variables must be present in the environment of the
-  **daemon process**. On POSIX the daemon also accepts a `.fast-path.env`
-  file next to the bridge, but only if it is a regular non-symlink file,
-  owned by the daemon UID and mode `0600` or stricter. Use `umask 077`
+  **daemon process**. On POSIX `.fast-path.env` can supply only
+  `FAST_PATH_API_KEY`; `TELEGRAM_PROXY_SECRET` must be injected separately
+  through the protected service environment. The `.fast-path.env` file
+  must be regular, non-symlink, owned by the daemon UID and mode `0600` or stricter. Use `umask 077`
   before creating it, then `chmod 600 .fast-path.env`.
-- On Windows, `.fast-path.env` is deliberately ignored; inject the key
+- On Windows, `.fast-path.env` is deliberately ignored; inject both values
   into the daemon process through a protected launcher/task environment.
   A regular user environment variable is plaintext in the user profile.
 - In Muse Secure VM the daemon and worker run as the same root identity;
@@ -73,7 +74,9 @@ Single-Worker proxy route (AI and Telegram API; requires `AI_SHARED_SECRET`, `TG
 "fast_path_enabled": true,
 "fast_path_provider": "custom",
 "fast_path_model": "@cf/qwen/qwen3.8-27b",
-"fast_path_base_url": "https://telegram-bridge-ai.<subdomain>.workers.dev/v1",
+"fast_path_base_url": "https://telegram-bridge.<subdomain>.workers.dev/ai/v1",
+"telegram_api_base": "https://telegram-bridge.<subdomain>.workers.dev/tg",
+"bot_token": "",
 "fast_path_timeout_seconds": 20,
 "fast_path_max_concurrency": 2,
 "fast_path_max_output_tokens": 1024,

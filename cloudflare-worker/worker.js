@@ -374,7 +374,12 @@ function updateAllowed(update, allow) {
        "edited_business_message"].includes(kind)) {
     return userAllowed && (chatAllowed || privateChatAllowed);
   }
-  if (["inline_query", "chosen_inline_result", "callback_query",
+  if (kind === "callback_query") {
+    const messageChat = value.message && value.message.chat && value.message.chat.id;
+    return userAllowed && (messageChat === undefined ||
+      allow.chats.has(String(messageChat)) || String(messageChat) === String(user));
+  }
+  if (["inline_query", "chosen_inline_result",
        "purchased_paid_media", "subscription"].includes(kind)) {
     return userAllowed;
   }
@@ -393,8 +398,12 @@ function updateAllowed(update, allow) {
       value.new_chat_member.user.id;
     const oldMember = value.old_chat_member && value.old_chat_member.user &&
       value.old_chat_member.user.id;
-    return chatAllowed || (userAllowed && (member !== undefined ||
-      oldMember !== undefined));
+    const chatScopeAllowed = chat !== undefined &&
+      (allow.chats.has(String(chat)) || allow.users.has(String(chat)));
+    const memberAllowed = (member !== undefined && allow.users.has(String(member))) ||
+      (oldMember !== undefined && allow.users.has(String(oldMember)));
+    return chatScopeAllowed && (userAllowed || memberAllowed ||
+      allow.chats.has(String(chat)));
   }
   if (kind === "chat_join_request") {
     return chatAllowed || userAllowed;

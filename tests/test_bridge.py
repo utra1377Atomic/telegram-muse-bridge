@@ -1957,6 +1957,15 @@ class EncryptedStorageIntegrationTests(BridgeTestCase):
         self.assertEqual((status, loaded), ("ok", value))
         self.assertTrue(self.d.storage_crypto.is_envelope(path.read_bytes()))
 
+    def test_encrypted_record_survives_normal_replies_to_failed_move(self):
+        source = self.d.QUEUE / "replies" / "move.json"
+        target = self.d.QUEUE / "failed" / "move.json"
+        value = {"text": "move without re-encryption"}
+        self.d.atomic_write(source, value)
+        source.replace(target)
+        status, loaded = self.d.load_json_status(target, None)
+        self.assertEqual((status, loaded), ("ok", value))
+
     def test_wrong_key_preserves_ciphertext_and_fails_closed(self):
         path = self.d.QUEUE / "outbound" / "wrong-key.json"
         self.d.atomic_write(path, {"text": "never overwrite"})

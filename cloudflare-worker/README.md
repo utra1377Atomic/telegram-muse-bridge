@@ -53,7 +53,7 @@ The daemon signs Telegram proxy requests. Set `TG_ALLOWED_USER_IDS` and `TG_ALLO
 
 ## Free-tier usage boundary
 
-The state object adds no VPS or external database. Cloudflare documents SQLite-backed Durable Objects on Workers Free with daily free quotas (requests, rows read/written and storage); exceeding a Workers Free quota causes operations to fail rather than creating billable overage. Keep the account on Workers Free for a hard no-charge requirement, and monitor the Cloudflare usage dashboard. The configured request caps are application safeguards, not a billing guarantee if the account is moved to a paid plan.
+The state object adds no VPS or external database. Cloudflare currently documents these Workers Free limits: 100,000 Worker requests/day and 10 ms CPU/request; SQLite Durable Objects: 100,000 DO requests/day, 13,000 GB-s/day, 5 million rows read/day, 100,000 rows written/day and 5 GB stored data. This Worker caps Telegram at 10,000 calls/day and AI at 400 calls/day; each Telegram call uses one atomic state transaction (nonce + two counters), with an extra state call for update/file capability recording. That is designed to stay below the published DO free quotas for one bot, but real traffic and row counts must be monitored. Free-plan overages fail closed (Workers request cap returns 1027); they do not create overage charges. Keep the account on Workers Free for a hard no-charge requirement. Moving the account to Workers Paid changes the billing boundary.
 
 ## Deploying a new Worker version
 

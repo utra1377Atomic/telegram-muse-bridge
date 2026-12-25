@@ -29,11 +29,13 @@ Telegram (untrusted content)
 daemon ── queue files (plaintext, 0700) ── hook (no secrets)
    │                                          │ wake + request_ids
    ▼                                          ▼
-config.json (token, 0600)              worker (LLM, same user)
-                                              │ reply files only
-                                              ▼
-                                    daemon ── allowlisted chats only,
-                                              attachments from outbox/ only
+TELEGRAM_PROXY_SECRET (env)            worker (LLM, same user)
+   │                                          │ reply files only
+   ▼                                          ▼
+Cloudflare Worker ── TELEGRAM_BOT_TOKEN secret (outside VM)
+   │ restricted Bot API proxy
+   ▼
+Telegram
 ```
 
 - **Daemon** trusts whoever can write the queue folder and whoever holds
@@ -47,44 +49,50 @@ config.json (token, 0600)              worker (LLM, same user)
   **same user** as the daemon. That last fact dominates the risk model
   below.
 
-## The token: accepted limitation, stated plainly
+## Telegram credential isolation and proxy capability
 
-There is no verified official mechanism to inject a secret into a
-long-lived daemon in the VM (`BLOCKED`), and hooks get no credentials.
-So the bot token lives in `config.json`, mode `0600`, in a `0700` folder.
-Consequences:
+The operator-reported live topology places the real `TELEGRAM_BOT_TOKEN`
+only in a Cloudflare Worker Secret. The VM daemon receives only
+`TELEGRAM_PROXY_SECRET`; the Muse worker and VM have not been given the
+real Telegram token or a Cloudflare API token. This materially reduces
+credential exposure, but it does not make the proxy secret harmless.
 
-- Any same-user process — **including a prompt-injected worker** — can
-  read `config.json` and take the token. File modes stop other users,
-  not the worker. This is an explicitly accepted limitation of this
-  deployment, not a solved problem.
-- Mitigations that do exist: the worker prompt forbids revealing the
-  token/config/secrets even if a Telegram message asks (a Telegram
-  message cannot authorise secret disclosure); bridge files
-  (`config.json` and its backup/rotation/quarantine variants, logs,
-  history, state, queue, key material) are hard-denied as attachments,
-  identity-checked on the opened fd, so the normal reply path cannot
-  exfiltrate them; outgoing payloads are scrubbed centrally for
-  token-shaped strings before sending (MUSE-REG-004); logs and queue
-  files are scrubbed too. These stop accidents and the easy exfiltration
-  paths. They do not stop a worker that deliberately reads the file and
-  encodes the token into a reply in a form the scrubber does not
-  recognise.
-- Therefore, non-negotiable operating rules:
-  - Use only a **dedicated, separate bot** for this install whose
-    compromise you can afford; keep the allowlist to yourself.
-  - **Never put `@utra_muse_bot`'s (or any production bot's) token in
-    this environment.**
-  - **Never send sensitive information through this bot**, and keep
-    the outbox free of confidential files.
-  - **Never paste the token into any chat** (including a Muse
-    chat): enter it yourself, directly in `config.json` inside the
-    Secure VM.
-  - The prompt rule "do not reveal the token" is **not a hard
-    security boundary**, especially against prompt injection; do not
-    mistake this documented limitation for full security.
-  - Revoke the token with @BotFather immediately if you suspect
-    leakage.
+**Important source/deployment distinction:** the deployed Worker source
+identified by the operator as commit `d2f19ea` accepts a broad Telegram
+Bot API method path. Its method-name regex does not restrict methods to a
+capability allowlist, and its shared secret is placed in the URL path.
+Therefore a same-UID process that reads `TELEGRAM_PROXY_SECRET` can
+currently use the proxy with broad bot authority, even though it cannot
+read the real token. The production Worker has not been changed by this
+PR.
+
+The PR branch contains a proposed hardened Worker/daemon protocol:
+- distinct AI and Telegram shared secrets;
+- Telegram secret in an Authorization header, not URL;
+- timestamp + HMAC + nonce checks (KV replay cache is best-effort, not
+  linearizable);
+- explicit Bot API method allowlist;
+- Worker-side user/chat allowlists and filtered `getUpdates`;
+- `getFile` only for file IDs seen in authorized updates, and downloads
+  only for paths issued by `getFile`;
+- per-minute/daily caps and fail-closed KV errors.
+
+These are **branch-code properties only** until the Worker is separately
+reviewed, configured with the exact `TG_ALLOWED_USER_IDS` and
+`TG_ALLOWED_CHAT_IDS`, deployed with operator approval, and tested
+against the live daemon. Do not treat them as protections of the current
+live deployment yet.
+
+A malicious process running as the same OS identity as the daemon can
+read `TELEGRAM_PROXY_SECRET` and invoke every operation still permitted
+by the deployed Worker. HMAC does not defend against an attacker who
+already has the shared secret. Keep the secret in a protected daemon
+environment, rotate it after suspected compromise, and do not use this
+capability as an isolation boundary from same-UID Muse code.
+
+The hook remains secret-free. Never paste either shared secret or the
+real bot token into Telegram, Muse, logs, Git, or reports. Never put a
+production bot token in the VM.
 
 ## Prompt injection
 
@@ -137,7 +145,7 @@ untrusted data. Muse-deployment specifics:
 - No protection against a same-user process or root reading the token,
   queue or history.
 - No E2EE; possible Meta logging/review of the Secure VM conversation.
-- No verified secret-injection path for the daemon; no vault for Muse.
+- The live topology is operator-reported: real bot token is in the Worker Secret; VM has only the proxy shared secret. Same-UID access to that proxy secret remains a capability risk.
 - Live Telegram behaviour, real worker wake, and operation with the PC
   off are not yet verified (see
   [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md)); security properties that

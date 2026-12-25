@@ -684,6 +684,7 @@ class WakeProtocolTests(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="bridge-wake-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         shutil.copy(ROOT / "daemon.py", self.tmp / "daemon.py")
+        shutil.copy(ROOT / "bridge_config.py", self.tmp / "bridge_config.py")
         (self.tmp / "config.json").write_text(json.dumps({
             "allowed_user_ids": [USER], "allowed_chat_ids": [],
             "bot_token": FAKE_TOKEN, "attachment_root": "outbox"}))

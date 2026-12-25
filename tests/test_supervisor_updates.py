@@ -744,6 +744,7 @@ class ScriptStaticTests(unittest.TestCase):
         bridge = tmp / "bridge %dir$x"
         (bridge / "hooks").mkdir(parents=True)
         shutil.copy(ROOT / "daemon.py", bridge / "daemon.py")
+        shutil.copy(ROOT / "bridge_config.py", bridge / "bridge_config.py")
         shutil.copy(ROOT / "hooks" / "keepalive.py",
                     bridge / "hooks" / "keepalive.py")
         cfg = {"allowed_user_ids": [USER], "allowed_chat_ids": [],

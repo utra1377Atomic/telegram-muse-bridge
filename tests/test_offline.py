@@ -10,6 +10,7 @@ import importlib.util, json, os, pathlib, shutil, sys, tempfile, uuid
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="bridge-test-"))
 shutil.copy(ROOT / "daemon.py", TMP / "daemon.py")
+shutil.copy(ROOT / "bridge_config.py", TMP / "bridge_config.py")
 TOKEN = "123456789:" + "A" * 35
 (TMP / "config.json").write_text(json.dumps({
     "allowed_user_ids": [111], "allowed_chat_ids": [-1001],

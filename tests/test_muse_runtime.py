@@ -8,6 +8,7 @@ MUSE_TEST_MATRIX.md, not claimed by these tests.
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ FAKE_TOKEN = "123456789:" + "A" * 35
 def make_bridge(tmp, pending=0):
     bridge = Path(tmp)
     (bridge / "daemon.py").write_text("# stub\n")
+    shutil.copy(ROOT / "bridge_config.py", bridge / "bridge_config.py")
     (bridge / "hooks").mkdir(exist_ok=True)
     for sub in ("requests", "replies", "claims", "outbound",
                 "failed", "media", "drafts"):

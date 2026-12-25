@@ -250,7 +250,7 @@ export async function handleAiRequest(request, env, now = new Date()) {
   if (request.method !== "POST") {
     return errorJson(405, "method not allowed");
   }
-  if (!env.AI_SHARED_SECRET || !env.AI || !env.LIMITS) {
+  if (!env.AI_SHARED_SECRET || !env.AI || !env.STATE) {
     return errorJson(500, "worker is not configured", "server_error");
   }
   const auth = request.headers.get("Authorization") || "";
@@ -304,16 +304,24 @@ export async function handleAiRequest(request, env, now = new Date()) {
   const ratePerMin = clampInt(env.AI_RATE_PER_MIN, 20, 1, 10000);
   const day = now.toISOString().slice(0, 10);
   const minute = now.toISOString().slice(0, 16);
-  let minOk;
-  let dayOk;
+  let quota;
   try {
-    minOk = await bumpCounter(env.LIMITS, `ai:min:${minute}`, ratePerMin, 180);
-    if (!minOk) return errorJson(429, "rate limit exceeded", "rate_limit_error", { "Retry-After": "60" });
-    dayOk = await bumpCounter(env.LIMITS, `ai:day:${day}`, dailyCap, 172800);
+    quota = await stateCall(env, {
+      op: "consumeAi",
+      now: Math.floor(now.getTime() / 1000),
+      minuteKey: `ai:min:${minute}`,
+      dayKey: `ai:day:${day}`,
+      minuteCap: ratePerMin,
+      dayCap: dailyCap,
+    });
   } catch {
     return errorJson(503, "quota service unavailable", "server_error", { "Retry-After": "60" });
   }
-  if (!dayOk) return errorJson(429, "daily cap exceeded", "rate_limit_error", { "Retry-After": "3600" });
+  if (!quota.ok) {
+    if (quota.reason === "rate") return errorJson(429, "rate limit exceeded", "rate_limit_error", { "Retry-After": "60" });
+    if (quota.reason === "daily") return errorJson(429, "daily cap exceeded", "rate_limit_error", { "Retry-After": "3600" });
+    return errorJson(503, "quota state unavailable", "server_error", { "Retry-After": "60" });
+  }
 
   const model = env.MODEL || DEFAULT_MODEL;
   const maxTokens = clampInt(body.max_tokens, 4096, 1, 4096);

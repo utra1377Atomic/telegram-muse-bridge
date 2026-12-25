@@ -1,19 +1,19 @@
 # Test Report
 
-## Current PR branch evidence — `feat/production-hardening-1.2.0`
+## Latest verified CI evidence — code state `1ccdbf3` (report-only updates may follow)
 
-Head: `1794803d953c4f024c6960e9441e30ac42d3a7e8`
+Verified code/config revision: `1ccdbf3d0205ed6a4c7354a5e2484f3db17e1fa3`
 PR #1 remains Draft and unmerged. No live Worker or bot was changed.
 
-Latest CI: [run 51834723773](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51834723773).
+Latest CI: [run 51835751495](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51835751495).
 - Gitleaks full-history job: **success**. Gitleaks v8.24.2 scanned
-  `--all`: **156 commits**, approximately **1.33 MB**, **0 findings**.
+  `--all`: **161 commits**, approximately **1.34 MB**, **0 findings**.
   Only allowlisted redacted metadata is uploaded:
-  [redacted report artifact](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51834723773/artifacts/17867272056).
+  [redacted report artifact](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51835751495/artifacts/17868305413).
 - Cross-platform matrix: **7/9 jobs successful** at last check:
   Ubuntu and Windows on Python 3.11/3.12/3.13, plus macOS Python 3.12.
   Each completed matrix job ran **394 unittest cases** (one skip).
-  macOS Python 3.11 and 3.13 remain queued; therefore the full workflow
+  macOS Python 3.12 and 3.13 remain queued; therefore the full workflow
   is **not green yet** and must not be reported as complete.
 - The Worker Node regression suite is invoked by the Python test wrapper.
   It covers HMAC/timestamp/nonce, replay, allowlists, file/query/join

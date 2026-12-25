@@ -11,7 +11,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="bridge-typing-test-"))
-for name in ("daemon.py", "bridge_config.py", "fast_path.py"):
+for name in ("daemon.py", "bridge_config.py", "fast_path.py", "delivery_intent.py"):
     shutil.copy(ROOT / name, TMP / name)
 (TMP / "config.json").write_text(json.dumps({
     "allowed_user_ids": [111], "allowed_chat_ids": [],

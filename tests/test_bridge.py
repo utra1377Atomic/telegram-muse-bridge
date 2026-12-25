@@ -1971,7 +1971,7 @@ class EncryptedStorageIntegrationTests(BridgeTestCase):
         self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
     def test_history_migrates_and_remains_encrypted(self):
-        legacy = b'{"role":"user","text":"old history","chat_id":111,"thread":null}\\n'
+        legacy = b'{"role":"user","text":"old history","chat_id":111,"thread":null}' + bytes((10,))
         self.d.HISTORY.write_bytes(legacy)
         self.assertEqual(self.d._history_read_bytes(), legacy)
         self.assertTrue(self.d.storage_crypto.is_envelope(
@@ -1988,7 +1988,7 @@ class EncryptedStorageIntegrationTests(BridgeTestCase):
         request.write_text('{"text":"old"}', encoding="utf-8")
         self.d.atomic_write(reply, {"text": "already encrypted"})
         self.d.HISTORY.write_text(
-            '{"role":"user","text":"history"}\\n', encoding="utf-8")
+            '{"role":"user","text":"history"}' + chr(10), encoding="utf-8")
         result = self.d.migrate_encrypted_storage()
         self.assertEqual(result["queue_files"], 1)
         self.assertTrue(result["history"])

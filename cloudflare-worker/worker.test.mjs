@@ -10,7 +10,7 @@ function fakeSql() {
   return {
     exec(query, ...args) {
       const q = query.replace(/\s+/g, " ").trim();
-      if (q.startsWith("CREATE TABLE")) return { toArray: () => [] };
+      if (q.startsWith("CREATE TABLE") || q.startsWith("CREATE INDEX")) return { toArray: () => [] };
       if (q.startsWith("SELECT value FROM bridge_state")) {
         const [key, now] = args;
         const row = state.get(key);

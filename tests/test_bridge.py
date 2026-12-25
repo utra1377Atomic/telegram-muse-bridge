@@ -509,12 +509,15 @@ class CancelTests(BridgeTestCase):
         self.assertTrue(self.d.is_cancelled(rid))
 
     def test_tombstone_store_is_capped(self):
+        # Cap evicts only tombstones older than 24h: 520 FRESH ids
+        # are all kept (cap exceeded temporarily) rather than
+        # resurrecting cancelled work.
         ids = [str(uuid.uuid4()) for _ in range(520)]
         self.d.add_cancelled(ids)
         on_disk = json.loads(
             (self.tmp / "cancelled.json").read_text(encoding="utf-8"))
-        self.assertLessEqual(len(on_disk), 500)
-        self.assertTrue(self.d.is_cancelled(ids[-1]))   # newest kept
+        self.assertEqual(len(on_disk), 520)
+        self.assertTrue(all(self.d.is_cancelled(i) for i in ids))
 
     def test_cancelled_reply_suppressed_and_cleaned(self):
         rid, path = self.write_queue("replies", {"chat_id": USER,
@@ -679,6 +682,10 @@ class RetryBackoffPoisonTests(BridgeTestCase):
         for data in cases:
             with self.subTest(data=str(data)[:40]):
                 rid, path = self.write_queue("replies", data)
+                # Unparseable files get an mtime grace (half-written
+                # writers); age it past the grace to test parking.
+                old = time.time() - 60
+                os.utime(path, (old, old))
                 self.assertFalse(self.d.deliver_reply(path))
                 self.assertFalse(path.exists())
                 self.assertTrue(
@@ -1306,7 +1313,7 @@ class ClaimHookTests(unittest.TestCase):
     def test_idle_queue_wake_false_no_claims(self):
         rc, payload, _ = self.run_hook()
         self.assertEqual(rc, 0)
-        self.assertEqual(payload, {"wake": False})
+        self.assertEqual(payload, {"wake": False, "protocol_version": 1})
         self.assertEqual(self.claims(), [])
 
     def test_claims_pending_request_and_emits_instruction(self):
@@ -1321,7 +1328,7 @@ class ClaimHookTests(unittest.TestCase):
         self.assertEqual(self.claims(), [f"{rid}.claim"])
         # Fresh lease: a second poll must not reclaim / re-wake it.
         rc, payload, _ = self.run_hook()
-        self.assertEqual(payload, {"wake": False})
+        self.assertEqual(payload, {"wake": False, "protocol_version": 1})
         self.assertEqual(self.claims(), [f"{rid}.claim"])
 
     def test_atomic_claim_two_workers_race_one_request(self):
@@ -1347,7 +1354,7 @@ class ClaimHookTests(unittest.TestCase):
         self.assertIs(payload["wake"], True)
         self.assertEqual(payload["request_ids"], ids[:2])
         rc, payload, _ = self.run_hook("--max-workers", "2")
-        self.assertEqual(payload, {"wake": False})    # both slots busy
+        self.assertEqual(payload, {"wake": False, "protocol_version": 1})    # both slots busy
         self.assertEqual(len(self.claims()), 2)
 
     def test_expired_lease_is_reclaimed_and_refreshed(self):
@@ -1370,7 +1377,7 @@ class ClaimHookTests(unittest.TestCase):
         (self.tmp / "queue" / "replies" / f"{rid}.json").write_text(
             json.dumps({"text": "done"}), encoding="utf-8")
         rc, payload, _ = self.run_hook()
-        self.assertEqual(payload, {"wake": False})
+        self.assertEqual(payload, {"wake": False, "protocol_version": 1})
         self.assertEqual(self.claims(), [])            # stale claim cleaned
 
     def test_cancelled_and_media_pending_requests_not_claimed(self):
@@ -1378,14 +1385,14 @@ class ClaimHookTests(unittest.TestCase):
         (self.tmp / "cancelled.json").write_text(
             json.dumps({rid: int(time.time())}), encoding="utf-8")
         rc, payload, _ = self.run_hook()
-        self.assertEqual(payload, {"wake": False})
+        self.assertEqual(payload, {"wake": False, "protocol_version": 1})
         self.assertEqual(self.claims(), [])
         (self.tmp / "cancelled.json").unlink()
         data = json.loads(path.read_text(encoding="utf-8"))
         data["media_pending"] = True
         path.write_text(json.dumps(data), encoding="utf-8")
         rc, payload, _ = self.run_hook()
-        self.assertEqual(payload, {"wake": False})     # still downloading
+        self.assertEqual(payload, {"wake": False, "protocol_version": 1})     # still downloading
         data["media_pending"] = False
         path.write_text(json.dumps(data), encoding="utf-8")
         rc, payload, _ = self.run_hook()

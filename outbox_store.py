@@ -73,7 +73,6 @@ def prepare(source, queue_root, key, request_id, index):
         "storage": "aes-256-gcm",
         "state": "READY",
         "encrypted_path": destination.relative_to(Path(queue_root).resolve()).as_posix(),
-        "source_path": str(source),
         "source_delete_authorized": False,
         "name": source.name,
         "size": st.st_size,

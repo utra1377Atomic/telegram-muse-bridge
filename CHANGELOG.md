@@ -9,6 +9,66 @@ All notable changes to this project are documented here. The format follows
 > mocked suites and the CI evidence named in
 > [TEST_REPORT.md](TEST_REPORT.md) — not live verification.
 
+## [Unreleased] - branch `feat/muse-secure-vm-runtime`
+
+Muse Secure VM deployment. Tests on this branch: **294** unittest
+(120 + 49 + 65 + 44 + 16 new `tests/test_muse_runtime.py`) + 38 offline
+checks. CI for this branch has **not run yet**; CI #22/#23 (all 9 jobs
+green) cover the pre-branch tree only. Runtime probe in a Secure VM
+(2026-12-25): harmless test hook registered disabled, dry run OK with
+workspace visible, adapter dry run `silent` with `pending=1` and no claim
+created (temporary queue, fake token; hook and test data removed),
+`api.telegram.org` egress verified (404 on invalid token), detached
+`setsid` process survived shell exit (PPID 1), guest systemd `running`
+with minimal `default.target` but user manager/bus not working and no
+system cron. Real worker wake, live Telegram end-to-end, PC-off
+operation, logout/sleep behaviour, 24/7 guarantee and VM-restart
+recovery remain **UNVERIFIED**; delivery remains neither exactly-once
+nor at-least-once (transient retry, ambiguous park for operator).
+
+### Added
+
+- Muse hook adapter `hooks/muse-hook.sh` (inline Bash contract:
+  `source "$HATCH_HOOK_RUNTIME"`, exactly one `silent`/`wake`,
+  `poll_interval_secs=5`, `script_timeout_secs=60`, read-only dry-run
+  branch because Muse dry runs do not isolate state, error wakes
+  rate-limited to 1/30 min). The hook owns the daemon — every poll
+  revives it, so no keepalive/cron — and claims one request per wake
+  (`MAX_WORKERS=1`, `LEASE=900`).
+- Fixed worker prompt `hooks/muse-worker-prompt.md` with explicit trust
+  boundary (`actor_trust`, forwarded/history/media as data, never reveal
+  token/config/secrets).
+- Idempotent installer `scripts/muse/install-muse.sh`
+  (`--check` read-only, `--uninstall` deletes nothing, never prints the
+  token, backs up existing `config.json`, locks it 0600, queue/outbox
+  0700).
+- Documentation set: `MUSE_SETUP.md`, `MUSE_TROUBLESHOOTING.md`,
+  `MUSE_SECURITY.md`, `MUSE_RECOVERY.md`,
+  `MUSE_RUNTIME_COMPATIBILITY.md`, `MUSE_TEST_MATRIX.md`,
+  `MUSE_LIMITATIONS.md`, with VERIFIED_OFFICIAL / VERIFIED_RUNTIME /
+  UNVERIFIED / BLOCKED / NOT_SUPPORTED evidence labels.
+- `tests/test_muse_runtime.py` (16 tests, MUSE-REG-001…008): check/dry-run
+  side-effect freedom, token-free config info, adapter silent/wake
+  mapping, outgoing scrubbing, attachment denylist variants,
+  conservative defaults, installer idempotence, static contract.
+- `actor_trust` marking for non-operator actors; central outgoing
+  payload scrubbing; attachment denylist extended to
+  backup/rotation/quarantine variants and key/credential files;
+  `status.json` carries no message content.
+
+### Changed
+
+- `inline_mode` default is now `"disabled"` (was `"echo"`); `"echo"` and
+  `"queue"` are explicit opt-ins. `config.example.json` updated to match.
+- Token storage for Muse: `config.json` (0600, folder 0700) as an
+  explicitly accepted limitation — hooks run without secrets and no
+  official secret injection into a long-lived daemon is verified. No
+  `WAKE_CMD` and no vault claim apply to the Muse deployment.
+- `hook_interval_seconds` is display-only in the Muse deployment; the
+  hook's `poll_interval_secs` is authoritative.
+- README/README.fa/INSTALL/SECURITY/RECOVERY_GUIDE/ARCHITECTURE/
+  TEST_REPORT/BUG_LEDGER updated for the Muse path and 294 tests.
+
 ## [1.1.0] - 2026-12-25
 
 Comprehensive audit mission A–U (see [AUDIT_REPORT.md](AUDIT_REPORT.md)

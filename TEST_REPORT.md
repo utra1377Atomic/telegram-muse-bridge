@@ -3,11 +3,18 @@
 Date: 2026-12-25 (Asia/Tehran). Environment: Linux, Python 3.12. No network
 calls to Telegram and no real bot token were used for the local suites.
 
+> **Branch `feat/muse-secure-vm-runtime`:** unittest total is now **294**
+> (278 below + 16 new `tests/test_muse_runtime.py`), offline still 38
+> checks. CI for this branch has **not run yet**; CI #22/#23 green below
+> cover the pre-branch tree only. Secure VM runtime-probe evidence and
+> the four-level matrix are in [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md);
+> summary under "Muse runtime probe" below.
+
 ## Executed
 
 | Suite | Command | Result |
 |---|---|---|
-| Unit + integration (mock Telegram API) | `python3 -m unittest discover -s tests` | **278 tests, OK** (120 baseline + 49 input/recovery + 65 output/security + 44 supervisor/update/status; includes 6 CI-failure regressions) |
+| Unit + integration (mock Telegram API) | `python3 -m unittest discover -s tests` | **294 tests, OK** on this branch (120 baseline + 49 input/recovery + 65 output/security + 44 supervisor/update/status + 16 Muse runtime; the 278 pre-branch tests include 6 CI-failure regressions) |
 | Offline regression script | `python3 tests/test_offline.py` | **ALL PASS** (38 checks) |
 | Byte-compile | `python3 -m py_compile daemon.py hooks/queue_wake.py hooks/keepalive.py tests/test_bridge.py` | OK |
 | GitHub Actions CI (baseline) | [CI run #9, commit 67c5d6b](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51690913396) | **Success — all 4 jobs passed, 56 s** |
@@ -22,8 +29,8 @@ below). CI jobs in that run, all successful:
 - `test (windows-latest, Python 3.11)`
 - `test (windows-latest, Python 3.12)`
 
-Test categories at audit close (278 total, all mocked, no network, no
-real bot token):
+Test categories (294 total on this branch; 278 at audit close, all
+mocked, no network, no real bot token):
 
 | File | Tests | Covers |
 |---|---|---|
@@ -31,6 +38,7 @@ real bot token):
 | `tests/test_input_recovery.py` | 49 | A–E/K/L: media + album recovery, dedup, corrupt state, dead letter + replay, history locking, atomic-write durability/quarantine |
 | `tests/test_output_security.py` | 65 | G/H/I/O/Q/R: cancel mid-delivery, delivery classification, attachment TOCTOU/hardlink/ADS, Rich caps/chunking, protocol versioning, scrubbing/retention/privacy |
 | `tests/test_supervisor_updates.py` | 44 | F/J/M/N/P/S/T/U: update policy (29 kinds), callbacks, status.json, poller 429/backoff/token, idle cost, instance lock, supervisor kill, script/unit/CI static checks |
+| `tests/test_muse_runtime.py` | 16 | MUSE-REG-001…008: `--check`/dry-run zero side effects, token-free config info, adapter silent/wake mapping with fake hook runtime, outgoing scrubbing, attachment denylist variants, conservative defaults (`inline_mode` disabled), installer idempotence/no token print, static adapter/prompt/gitignore contract |
 | `tests/test_offline.py` | 38 checks | Offline regression script — **ALL PASS** |
 
 **Windows CI limitation.** The `windows-latest` CI jobs run the mocked
@@ -140,3 +148,42 @@ byte-compile of daemon/hooks/tests.
   verification there is weaker (no `/proc`).
 - **Live Telegram** for the new update paths (inline callback edit,
   game answer, join approve, business reply) — mocked only.
+
+## Muse runtime probe (2026-12-25, Secure VM)
+
+Actually observed in a Muse Secure VM, with a harmless test hook, a
+temporary test queue and a fake token (hook removed and test data
+deleted afterwards; no production bot touched):
+
+- Test hook registered via the agent/chat path, starting **disabled**.
+- `dry_run` succeeded and the hook could see the workspace.
+- Adapter against the temporary queue in dry run: `silent`,
+  `pending=1`, **no claim created**.
+- Outbound network to `api.telegram.org`: invalid token returned HTTP
+  404 (connection works; no valid-token call made).
+- Detached process via `setsid` survived shell exit (PPID 1).
+- Guest systemd `running` with minimal `default.target`; user
+  manager/bus did not work; no system cron.
+
+Official-doc facts relied on (`VERIFIED_OFFICIAL`, `~/docs`): inline
+Bash hook script, `source "$HATCH_HOOK_RUNTIME"`, exactly one
+`silent`/`wake`, `poll_interval_secs` ≥ 5, `script_timeout_secs` ≤ 600,
+new hook disabled, dry run before enable and dry runs do not isolate
+state, hooks without secrets/credentials, state in `~/hooks/state`, UI
+registration undocumented (agent/chat path), home/workspace persistence,
+"Your computer stays on. Jobs run whether the user's app is closed or
+their phone is off" (`~/docs/chat/scheduling-and-watching.md:55-57`),
+hook/cron polling not live, systemd suggested for always-on programs but
+custom-program recovery after VM replacement not guaranteed (startup
+path required), secrets never in hook/unit/env-file/log, Secure VM not
+E2EE and possibly logged/reviewed by Meta, Confidential VM separate.
+
+**NOT TESTED / BLOCKED for Muse:** real worker wake from the bridge
+hook (only dry-run `silent` observed); live Telegram end-to-end
+(BLOCKED — no independent test bot; never test on `@utra_muse_bot`);
+PC-off operation in practice; logout; VM sleep/stop; 24/7 guarantee;
+definite CPU/RAM quota; official secret injection into the daemon
+(BLOCKED — token in `config.json` 0600/0700 is the accepted limitation);
+real VM restart recovery. Branch CI has not run; CI #22/#23 above are
+pre-branch evidence only. Full matrix:
+[MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md).

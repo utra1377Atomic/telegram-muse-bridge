@@ -55,7 +55,7 @@ DEFAULTS = {
     "history_max_total_chars": 20000, "history_retention_days": 30,
     "media_retention_days": 7, "failed_retention_days": 7,
     "album_debounce_ms": 1200, "album_max_items": 10,
-    "edited_message_mode": "ignore", "inline_mode": "echo",
+    "edited_message_mode": "ignore", "inline_mode": "disabled",
     "inline_answer_timeout_seconds": 8,
     "streaming_enabled": True, "draft_can_stop": True,
     "store_raw_updates": False,
@@ -446,8 +446,25 @@ def _is_pre_send_failure(exc):
     return type(reason).__name__ == "gaierror"
 
 
+def _scrub_payload(value):
+    """Recursively scrub secret-shaped strings from an outgoing JSON
+    payload. A worker reply/caption/draft/inline result must never be
+    able to exfiltrate the bot token (or any token-shaped secret) to a
+    chat, even an allowlisted group. Multipart file bytes are not
+    touched (attachment confinement governs those)."""
+    if isinstance(value, str):
+        return scrub(value)
+    if isinstance(value, dict):
+        return {k: _scrub_payload(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_payload(v) for v in value]
+    return value
+
+
 def api(method, payload=None, timeout=35, multipart=None):
     url = f"https://api.telegram.org/bot{TOKEN}/{method}"
+    if payload is not None:
+        payload = _scrub_payload(payload)
     if multipart:
         data, ctype = multipart
         req = urllib.request.Request(url, data=data, headers={"Content-Type": ctype})
@@ -1161,6 +1178,17 @@ def _attachment_denied(path):
     if name in _DENIED_BASENAMES or name.startswith(".env") \
             or name.startswith("cancelled.json.corrupt") \
             or Path(name).suffix in _DENIED_SUFFIXES:
+        return True
+    # Backup / rotation / quarantine variants of protected files, and
+    # well-known credential filenames, wherever they were copied.
+    if name.endswith((".bak", ".orig", ".save", "~")) \
+            or ".corrupt" in name \
+            or re.fullmatch(r".*\.log\.\d+", name) \
+            or name in ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+                        "credentials.json", "credentials", ".netrc",
+                        "authorized_keys") \
+            or name.startswith(("config.json.", "history.jsonl.",
+                                "state.json.", "daemon.log.")):
         return True
     return any(part.casefold() in ("queue", ".git") for part in path.parts)
 
@@ -4882,9 +4910,10 @@ def _notify_update(kind, obj):
     if user_id not in ALLOW_USERS and not chat_allowed(chat_id):
         return True
     payload = _minimal_payload(kind, obj)
+    # status.json is an operator health file, not a content store:
+    # record only the kind/time, never message/query content.
     with _STATUS_LOCK:
-        _STATUS["last_event"] = {"kind": kind, "at": time.time(),
-                                 "payload": payload}
+        _STATUS["last_event"] = {"kind": kind, "at": time.time()}
     log(f"event {kind}: {scrub(json.dumps(payload, ensure_ascii=False))[:300]}")
     return True
 
@@ -5002,7 +5031,8 @@ def handle_update(upd):
                           None, "", obj, obj.get("message_id"),
                           update_id=uid,
                           extra_fields={"actor_chat_id": actor_chat_id,
-                                        "anonymous_actor": True})
+                                        "anonymous_actor": True,
+                                        "actor_trust": "untrusted"})
         return True
     if kind == "poll_answer":
         user_id = (obj.get("user") or {}).get("id")
@@ -5015,7 +5045,8 @@ def handle_update(upd):
             queue_generic(kind, next(iter(ALLOW_USERS), None),
                           voter_chat_id, None, "", obj, update_id=uid,
                           extra_fields={"voter_chat_id": voter_chat_id,
-                                        "anonymous_actor": True})
+                                        "anonymous_actor": True,
+                                        "actor_trust": "untrusted"})
         return True
     if kind == "chat_member":
         chat_id = (obj.get("chat") or {}).get("id")
@@ -5031,7 +5062,12 @@ def handle_update(upd):
             queue_generic(kind,
                           actor_id if actor_id in ALLOW_USERS
                           else next(iter(ALLOW_USERS), None),
-                          chat_id, None, "", obj, update_id=uid)
+                          chat_id, None, "", obj, update_id=uid,
+                          extra_fields={
+                              "actor_trust": "operator"
+                              if actor_id in ALLOW_USERS else "untrusted",
+                              "actor_user_id": actor_id,
+                              "member_user_id": member_id})
         return True
     if kind == "chat_join_request":
         chat_id = (obj.get("chat") or {}).get("id")
@@ -5049,7 +5085,9 @@ def handle_update(upd):
                 update_id=uid, allow_unlisted_chat=True,
                 extra_fields={"join_query_id": obj.get("query_id"),
                               "join_user_id": user_id,
-                              "user_chat_id": obj.get("user_chat_id")})
+                              "user_chat_id": obj.get("user_chat_id"),
+                              "actor_trust": "operator"
+                              if user_id in ALLOW_USERS else "untrusted"})
         return True
     log(f"ignored update kind {kind} (policy {policy}, no handler)")
     return True

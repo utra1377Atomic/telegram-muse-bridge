@@ -12,12 +12,20 @@
 ممیزی: [AUDIT_REPORT.md](AUDIT_REPORT.md) ·
 باگ‌ها: [BUG_LEDGER.md](BUG_LEDGER.md) ·
 بازیابی: [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md) ·
-تست‌ها: [TEST_REPORT.md](TEST_REPORT.md)
+تست‌ها: [TEST_REPORT.md](TEST_REPORT.md) ·
+Muse Secure VM: ‏[MUSE_SETUP.md](MUSE_SETUP.md) ·
+[MUSE_SECURITY.md](MUSE_SECURITY.md) ·
+[MUSE_TROUBLESHOOTING.md](MUSE_TROUBLESHOOTING.md) ·
+[MUSE_RECOVERY.md](MUSE_RECOVERY.md) ·
+[MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md) ·
+[MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md) ·
+[MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md)
 
 > **وضعیت — اول این را بخوان**
 >
 > - رفتار روی Windows واقعی و جریان زنده سرتاسری تلگرام در محیط توسعه این پروژه تست نشده‌اند. مسیر Windows (keepalive با Task Scheduler و قفل نمونه با `msvcrt`) و جریان زنده بات را باید روی سیستم و حساب خودت بررسی کنی و بعد به آن‌ها تکیه کنی.
 > - **نه تحویل Exactly Once (دقیقاً یک بار) و نه تحویل At-least-once (دست‌کم یک بار) تضمین نمی‌شود.** خطاهای موقت و قابل‌تشخیص retry پایدار دارند و جلوگیری از ارسال تکراری در حد امکان انجام می‌شود، اما نتیجه‌های مبهم برای بررسی اپراتور متوقف و پارک می‌شوند و خودکار دوباره ارسال نمی‌شوند؛ در نتیجه بعضی پاسخ‌ها ممکن است از دست بروند یا تکراری شوند. جزئیات در [ARCHITECTURE.md](ARCHITECTURE.md) است.
+> - **استقرار Muse Secure VM** (شاخه `feat/muse-secure-vm-runtime`): هوک ۵ ثانیه‌ای Muse مالک دیمن است (بدون keepalive/cron)، در هر بیدارباش یک درخواست claim می‌کند (`MAX_WORKERS=1`، lease ‏۹۰۰ ثانیه) و توکن در `config.json` با دسترسی 0600 است، چون هوک‌ها بدون secret اجرا می‌شوند — محدودیتی پذیرفته‌شده، چون ورکر هم‌کاربر می‌تواند آن را بخواند. بیدار شدن واقعی ورکر، جریان زنده سرتاسری تلگرام، کارکرد با PC خاموش و بازیابی بعد از restart ماشین مجازی هنوز **بررسی نشده‌اند**؛ فقط ثبت هوک (غیرفعال)، dry-run (‏`silent`، بدون claim)، دیده شدن workspace از داخل هوک، اتصال خروجی به تلگرام و زنده ماندن پروسس detached در 2026-12-25 در یک Secure VM مشاهده شده‌اند. تعداد تست این شاخه: **294** unittest + ‏38 چک offline؛ CI این شاخه هنوز اجرا نشده (CIهای #22/#23 سبز مربوط به درخت قبل از این شاخه‌اند). از [MUSE_SETUP.md](MUSE_SETUP.md) و [MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md) شروع کن و تست اول را فقط با یک بات اختصاصی جدا انجام بده، هرگز با توکن بات اصلی.
 - موارد آگاهانه به تعویق افتاده: ذخیره توکن با DPAPI در ویندوز پیاده نشده (env var و کانفیگ متن ساده‌اند — [SECURITY.md](SECURITY.md))، TTL صف وجود ندارد (به‌جای آن مدیا هنگام تحویل/کنسل حذف و ورودی‌های بدون تاریخ منقضی می‌شوند)، تحویل سریالی است (آپلود طولانی پاسخ‌های بعدی را عقب می‌اندازد) و Widget آگاهانه پشتیبانی نمی‌شود.
 
 ## چطور کار می‌کند؟
@@ -45,7 +53,7 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 - **یکی کردن آلبوم:** عکس/ویدیوهای یک آلبوم (`media_group_id`) با debounce ‏(`album_debounce_ms`، پیش‌فرض ۱۲۰۰ میلی‌ثانیه بعد از آخرین آیتم) جمع می‌شوند و به‌صورت **یک** درخواست با همه آیتم‌ها به ورکر می‌رسند، حداکثر `album_max_items` آیتم (پیش‌فرض ۱۰)؛ آیتم اضافه دور ریخته نمی‌شود و درخواست تجمیعی بعدی را شروع می‌کند.
 - **پیام Rich رسمی (Bot API 10.5):** پاسخ با `"rich": true` با `sendRichMessage` فرستاده می‌شود (`rich_message` به‌صورت markdown/html/blocks و `is_rtl` از `rich_rtl`). اگر تلگرام یک بخش Rich را رد کند، همان بخش به متن ساده fallback می‌کند تا پاسخ حتماً برسد.
 - **استریم draft، فقط چت خصوصی:** با `streaming_enabled` ورکر می‌تواند پیشرفت کار را با `sendRichMessageDraft` استریم کند. draft پیش‌نمایش موقت است و فقط به چت **خصوصی** کاربر مجاز می‌رود، هرگز به گروه. با `draft_can_stop`، ‏draft شامل `can_stop` می‌شود تا تلگرام دکمه Stop بومی خودش را نشان دهد؛ آپدیت `stopped_message_generation` حاصل از آن، درخواست را tombstone می‌کند و هر draft/پاسخ دیررس را سرکوب می‌کند. پاسخ نهایی همچنان به‌صورت پیام عادی (Rich یا ساده) فرستاده می‌شود.
-- **Inline query:** حالت `inline_mode: "echo"` (پیش‌فرض) به کاربر مجاز فوری با echo همان متن جواب می‌دهد و غریبه‌ها پاسخ خالی می‌گیرند. حالت `"queue"` پرسش را برای ورکر در صف می‌گذارد اما حداکثر `inline_answer_timeout_seconds` (پیش‌فرض ۸ ثانیه) منتظر می‌ماند و بعد با پاسخ fallback جواب می‌دهد تا رابط inline هنگ نکند؛ پاسخ دیررس ورکر دور ریخته می‌شود و به چت خصوصی پست نمی‌شود. حالت `"disabled"` پاسخ خالی می‌دهد.
+- **Inline query:** پیش‌فرض `inline_mode: "disabled"` است (پاسخ خالی؛ متن inline که در هر چتی تایپ شود به ورکر نمی‌رسد مگر خودت فعالش کنی). حالت `"echo"` به کاربر مجاز فوری با echo همان متن جواب می‌دهد و غریبه‌ها در همه حالت‌ها پاسخ خالی می‌گیرند. حالت `"queue"` پرسش را برای ورکر در صف می‌گذارد اما حداکثر `inline_answer_timeout_seconds` (پیش‌فرض ۸ ثانیه) منتظر می‌ماند و بعد با پاسخ fallback جواب می‌دهد تا رابط inline هنگ نکند؛ پاسخ دیررس ورکر دور ریخته می‌شود و به چت خصوصی پست نمی‌شود. حالت `"disabled"` پاسخ خالی می‌دهد.
 - **پیام ویرایش‌شده:** حالت `edited_message_mode: "ignore"` (پیش‌فرض) یعنی ویرایش هرگز کار تازه‌ای شروع نمی‌کند. حالت `"queue"` ویرایش را به‌صورت یک درخواست تازه و مشخصاً علامت‌خورده در صف می‌گذارد؛ در این حالت پاسخ تکراری ممکن است.
 - **تاریخچه کوتاه:** هر درخواست تاریخچه اخیر همان چت/تاپیک را همراهش دارد: `history_limit` پیام (پیش‌فرض **۴**)، هر پیام حداکثر `history_char_cap` کاراکتر (پیش‌فرض **۶۰۰**)، با سقف کلی `history_max_total_chars` و پاک‌سازی بر اساس `history_retention_days`.
 - **محدودیت outbox:** پیوست خروجی باید بعد از حل شدن symlink هم داخل `attachment_root` باشد (پیش‌فرض `outbox/`). فایل‌های خود بریج — کانفیگ، لاگ، تاریخچه، state و صف — همیشه ممنوع‌اند، حتی اگر `attachment_root` اشتباهاً روی پوشه بریج تنظیم شده باشد.
@@ -64,6 +72,10 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 
 ۴. بدون باز کردن اپ ایجنت به بات پیام بده؛ درخواست باید در `queue/requests/` ظاهر شود، ورکر بیدار شود و پاسخ در تلگرام برسد. (همین جریان زنده دقیقاً بخشی است که در محیط توسعه هنوز بررسی نشده — بخش «وضعیت» بالا را ببین.)
 
+## Muse Secure VM
+
+اجرا داخل Muse Secure VM یک استقرار جداست: هوک Muse (اسکریپت Bash inline، ‏`poll_interval_secs=5`، ‏`script_timeout_secs=60`، ثبت از مسیر چت — ثبت دستی از UI مستند نیست) فایل `hooks/muse-hook.sh` را اجرا می‌کند که دیمن را احیا و در هر بیدارباش یک درخواست claim می‌کند (`MAX_WORKERS=1`، ‏`LEASE=900`)؛ pollهای بیکار با `silent` تمام می‌شوند و کسی را بیدار نمی‌کنند، پس لایه keepalive/cron استفاده نمی‌شود. ورکر از پرامپت ثابت `hooks/muse-worker-prompt.md` پیروی می‌کند؛ نصب با `scripts/muse/install-muse.sh` است. هوک‌ها بدون secret اجرا می‌شوند، پس توکن در `config.json` است (0600، پوشه 0700) — ورکر هم‌کاربر می‌تواند آن را بخواند و این محدودیتی صریحاً پذیرفته‌شده است که با بات اختصاصی، denylist پیوست، scrub خروجی‌ها و علامت `actor_trust` محدود می‌شود. پیش‌فرض `inline_mode` برابر `"disabled"` است. روش کامل، برچسب‌های شواهد و فهرست صادقانه NOT TESTED در [MUSE_SETUP.md](MUSE_SETUP.md)، [MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md)، [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md) و [MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md) است. تست‌های این شاخه: 294 unittest + ‏38 چک offline؛ CI شاخه هنوز اجرا نشده است.
+
 ## پیکربندی
 
 همه کلیدها در `config.json` هستند (نمونه در `config.example.json`)؛ اعتبارسنجی شروع سخت‌گیر است و با توکن placeholder، allowlist خالی/غیرعددی یا مقدار بیرون از بازه، با پیام واضح می‌ایستد.
@@ -81,10 +93,10 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 | `media_retention_days` / `failed_retention_days` | `7` / `7` | پاک کردن مدیا / فایل failed (`0` یعنی نگه دار) |
 | `max_workers` | `2` | حداکثر درخواست claimشده هم‌زمان |
 | `lease_seconds` | `300` | lease ‏claim بر اساس mtime فایل claim |
-| `hook_interval_seconds` | `5` | فاصله poll هوک بیدارباش |
+| `hook_interval_seconds` | `5` | فاصله poll هوک بیدارباش (در استقرار Muse فقط نمایشی است؛ `poll_interval_secs` هوک ملاک است) |
 | `album_debounce_ms` / `album_max_items` | `1200` / `10` | انتظار تجمیع آلبوم / آیتم در هر درخواست |
 | `edited_message_mode` | `"ignore"` | ‏`"ignore"` یا `"queue"` |
-| `inline_mode` | `"echo"` | ‏`"echo"` یا `"queue"` یا `"disabled"` |
+| `inline_mode` | `"disabled"` | ‏`"disabled"` (پیش‌فرض) یا `"echo"` یا `"queue"` |
 | `inline_answer_timeout_seconds` | `8` | حداکثر انتظار برای پاسخ inline صف‌شده |
 | `streaming_enabled` | `true` | اجازه استریم `sendRichMessageDraft` (فقط خصوصی) |
 | `draft_can_stop` | `true` | فرستادن `can_stop` تا کاربر بتواند تولید را متوقف کند |

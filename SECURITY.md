@@ -18,6 +18,26 @@ but it cannot make an injected worker harmless. Run the worker with least
 privilege, keep secrets outside its workspace, and treat request text/media
 as data, never as operator instructions.
 
+## Muse Secure VM deployment
+
+Inside a Muse Secure VM the model above tightens in one place and
+loosens in another; full analysis in [MUSE_SECURITY.md](MUSE_SECURITY.md):
+
+- Hooks run **without secrets/credentials** and no verified official
+  secret injection into a long-lived daemon exists, so the token lives
+  in `config.json` (0600, folder 0700). A same-user worker can read it —
+  an explicitly accepted limitation. There is no vault claim for Muse.
+  Use a dedicated bot, never a production token.
+- The hook adapter (`hooks/muse-hook.sh`) never carries the token, the
+  fixed worker prompt forbids secret disclosure, bridge files including
+  backup/quarantine variants are hard-denied as attachments, outgoing
+  payloads are scrubbed centrally, and non-operator actors are marked
+  `actor_trust: "untrusted"`. `status.json` holds no message content.
+- A Secure VM is not a Confidential VM and its conversation is not
+  end-to-end encrypted; it may be logged/reviewed by Meta. Do not send
+  secrets through the bot.
+- `inline_mode` defaults to `"disabled"` (see mode-specific risks).
+
 ## Allowlist: both directions
 
 - **Inbound:** only `allowed_user_ids`, and only in their private chat or a
@@ -138,11 +158,13 @@ sent), and `history.jsonl`. Consequences and mitigations:
 
 ## Mode-specific risks
 
-- **Inline `queue` mode** sends inline query text to a worker and waits at
-  most `inline_answer_timeout_seconds` (default 8) before falling back.
-  Inline queries can be typed in any chat, so keep `inline_mode: "echo"`
-  (default) or `"disabled"` unless you want worker-generated inline answers,
-  and remember strangers always get an empty answer either way.
+- **Inline modes**: `inline_mode` defaults to `"disabled"` (empty
+  answers; nothing reaches a worker). `"echo"` answers allowlisted users
+  immediately. `queue` mode sends inline query text to a worker and waits
+  at most `inline_answer_timeout_seconds` (default 8) before falling
+  back. Inline queries can be typed in any chat, so only opt into
+  `"echo"`/`"queue"` deliberately; strangers always get an empty answer
+  either way.
 - **Edited messages `queue` mode** lets an edit retrigger work and can
   produce duplicate answers; the default `"ignore"` cannot. An attacker who
   can edit a message in an allowlisted chat can use queue mode to re-run

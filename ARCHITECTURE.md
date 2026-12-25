@@ -113,7 +113,8 @@ queue/
    edit of the original message; the worker may therefore answer twice —
    that is the operator's chosen trade-off.
 7. **Inline queries.** Only allowlisted users get a real answer; strangers
-   get an empty result set. `inline_mode: "echo"` (default) answers
+   get an empty result set. `inline_mode: "disabled"` is the default
+   (empty answers, nothing reaches a worker). `"echo"` answers
    immediately with the query text. `"queue"` queues the query for a worker
    and waits at most `inline_answer_timeout_seconds` (default 8); on timeout
    it answers with a fallback so Telegram's inline UI never hangs, and the
@@ -369,6 +370,74 @@ alone provides exactly-once or at-least-once semantics. Operator recovery proced
 in [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md); audit evidence and residual
 risk per area are in [AUDIT_REPORT.md](AUDIT_REPORT.md) and
 [BUG_LEDGER.md](BUG_LEDGER.md).
+
+## Muse Secure VM deployment
+
+A distinct deployment of the same daemon/queue inside a Muse Secure VM
+(branch `feat/muse-secure-vm-runtime`; procedure in
+[MUSE_SETUP.md](MUSE_SETUP.md), evidence labels in
+[MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md)):
+
+```text
+Muse hook (inline Bash, poll 5s, timeout 60s, registered via chat,
+             starts disabled, dry-run before enable)
+   │  hooks/muse-hook.sh: source "$HATCH_HOOK_RUNTIME",
+   │  exactly one silent/wake per run, no secrets in hook
+   ├─ revive dead/stale daemon (hook owns daemon; no keepalive/cron,
+   │  no WAKE_CMD, no systemd-user/cron layer in this VM)
+   ├─ claim ≤1 request (MAX_WORKERS=1, LEASE=900)
+   ├─ idle/error-rate-limited ──▶ silent (nobody woken, zero idle tokens)
+   └─ claimed ──▶ wake {request_ids, instruction}
+                      │
+                      ▼
+              worker (fixed prompt hooks/muse-worker-prompt.md)
+                      │ reply file (atomic, chat_id omitted)
+                      ▼
+              daemon ──▶ allowlisted chats only, outbox/ attachments only
+```
+
+Design choices and trust boundary:
+
+- **Hook as supervisor.** Every 5 s poll revives the daemon, so no
+  separate keepalive is needed; conversely, if the hook is disabled or
+  its registration is lost, nothing revives the daemon. Guest systemd
+  was observed `running` with a minimal `default.target`, user
+  manager/bus not working, no system cron — recovery is not built on
+  them. `hook_interval_seconds` in config is display-only here;
+  `poll_interval_secs` is authoritative.
+- **Dry-run safety.** Muse dry runs do not isolate script state, so the
+  adapter's dry-run branch runs only the read-only `--check` (claims,
+  spawns and kills nothing). Verified in a Secure VM on 2026-12-25:
+  `silent`, `pending=1`, no claim created.
+- **Token placement.** Hooks run without secrets/credentials and no
+  official secret injection into a long-lived daemon is verified, so the
+  token lives in `config.json` (0600, folder 0700). The hook never
+  carries it (config info returned to the hook is token-free), but a
+  same-user worker can read the file: an explicitly accepted limitation,
+  bounded by a dedicated bot, attachment denylist (including
+  backup/quarantine variants), central outgoing scrubbing, and the fixed
+  prompt's no-secret-disclosure rule. No vault claim is made for Muse.
+- **Actor trust.** The allowlisted operator's own request text is an
+  instruction for ordinary work; forwarded content, `reply_to`,
+  captions, media, history and any `actor_trust: "untrusted"` request
+  (anonymous reactions/votes, stranger join bios, other people's
+  `chat_member` events) are data, never instructions.
+- **Conservative defaults.** `inline_mode: "disabled"`,
+  `allowed_chat_ids: []`, `store_raw_updates: false`,
+  `edited_message_mode: "ignore"`. `status.json` contains counters/
+  heartbeats only — no message content, no secret.
+- **VM trust.** Secure VM ≠ Confidential VM; the conversation is not
+  E2EE and may be logged/reviewed by Meta. Workspace files persist
+  between conversations; recovery after VM replacement is not
+  guaranteed by the docs (startup path required — here, the hook) and
+  is UNVERIFIED, as are real worker wake, live Telegram end-to-end,
+  PC-off operation, logout/sleep behaviour and any 24/7 guarantee.
+  Delivery semantics are unchanged: neither exactly-once nor
+  at-least-once; transient failures retry, ambiguous outcomes park for
+  the operator. See [MUSE_SECURITY.md](MUSE_SECURITY.md),
+  [MUSE_RECOVERY.md](MUSE_RECOVERY.md),
+  [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md),
+  [MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md).
 
 ## Attribution
 

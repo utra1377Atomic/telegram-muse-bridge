@@ -18,7 +18,7 @@
   "album_debounce_ms": 1200,
   "album_max_items": 10,
   "edited_message_mode": "ignore",
-  "inline_mode": "echo",
+  "inline_mode": "disabled",
   "inline_answer_timeout_seconds": 8,
   "streaming_enabled": true,
   "draft_can_stop": true,

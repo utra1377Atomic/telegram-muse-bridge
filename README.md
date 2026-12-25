@@ -15,7 +15,14 @@ Changes: [CHANGELOG.md](CHANGELOG.md) ·
 Audit: [AUDIT_REPORT.md](AUDIT_REPORT.md) ·
 Bugs: [BUG_LEDGER.md](BUG_LEDGER.md) ·
 Recovery: [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md) ·
-Tests: [TEST_REPORT.md](TEST_REPORT.md)
+Tests: [TEST_REPORT.md](TEST_REPORT.md) ·
+Muse Secure VM: [MUSE_SETUP.md](MUSE_SETUP.md) ·
+[MUSE_SECURITY.md](MUSE_SECURITY.md) ·
+[MUSE_TROUBLESHOOTING.md](MUSE_TROUBLESHOOTING.md) ·
+[MUSE_RECOVERY.md](MUSE_RECOVERY.md) ·
+[MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md) ·
+[MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md) ·
+[MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md)
 
 > **Status — read this first**
 >
@@ -29,6 +36,20 @@ Tests: [TEST_REPORT.md](TEST_REPORT.md)
 >   operator review instead of being resent automatically. A reply can
 >   therefore be lost or duplicated. See
 >   [ARCHITECTURE.md](ARCHITECTURE.md#delivery-semantics).
+> - **Muse Secure VM deployment** (branch `feat/muse-secure-vm-runtime`):
+>   the 5-second Muse hook owns the daemon (no keepalive/cron), claims one
+>   request per wake (`MAX_WORKERS=1`, lease 900 s), and the token lives in
+>   `config.json` (0600) because hooks run without secrets — an accepted
+>   limitation, since a same-user worker can read it. A real worker wake,
+>   live Telegram end-to-end, PC-off operation and VM-restart recovery are
+>   **not yet verified**; only hook registration (disabled), dry-run
+>   (`silent`, no claim), workspace visibility, Telegram egress and
+>   detached-process survival were observed in a Secure VM on 2026-12-25.
+>   Test count on this branch: **294** unittest + 38 offline checks; CI for
+>   this branch has not run yet (CI #22/#23 green covers the pre-branch
+>   tree). Start with [MUSE_SETUP.md](MUSE_SETUP.md) and
+>   [MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md), and first-test only with a
+>   dedicated bot, never a production token.
 > - Deferred by design: no DPAPI token storage on Windows (env var/config
 >   are plaintext — see [SECURITY.md](SECURITY.md)), no queue TTL (media is
 >   deleted on delivery/cancel and undated entries expire instead),
@@ -95,8 +116,10 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
   `stopped_message_generation` update tombstones the request and suppresses
   any late draft/reply. The final answer is still sent as a normal
   (Rich or plain) message.
-- **Inline queries.** `inline_mode: "echo"` (default) answers allowlisted
-  users immediately by echoing the query; strangers get an empty answer.
+- **Inline queries.** `inline_mode` defaults to `"disabled"` (empty
+  answers; inline text typed in any chat never reaches a worker unless
+  you opt in). `"echo"` answers allowlisted users immediately by echoing
+  the query; strangers get an empty answer in every mode.
   `inline_mode: "queue"` queues the query for a worker but waits at most
   `inline_answer_timeout_seconds` (default 8) before answering with a
   fallback, so the inline UI never hangs; a late worker answer is discarded,
@@ -155,6 +178,26 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
    Telegram. (This live flow is exactly the part not yet verified in the
    development environment — see Status above.)
 
+## Muse Secure VM
+
+Running inside a Muse Secure VM is a distinct deployment: the Muse hook
+(inline Bash, `poll_interval_secs=5`, `script_timeout_secs=60`, registered
+through chat — UI registration is not documented) runs
+`hooks/muse-hook.sh`, which revives the daemon and claims one request per
+wake (`MAX_WORKERS=1`, `LEASE=900`); idle polls end `silent` and wake
+nobody, so no keepalive/cron layer is used. The worker follows the fixed
+prompt in `hooks/muse-worker-prompt.md`; install with
+`scripts/muse/install-muse.sh`. Hooks run without secrets, so the token
+lives in `config.json` (0600, folder 0700) — a same-user worker can read
+it, an explicitly accepted limitation bounded by using a dedicated bot,
+the attachment denylist, outgoing scrubbing and `actor_trust` marking.
+`inline_mode` defaults to `"disabled"`. Full procedure, evidence labels
+and honest NOT TESTED list: [MUSE_SETUP.md](MUSE_SETUP.md),
+[MUSE_RUNTIME_COMPATIBILITY.md](MUSE_RUNTIME_COMPATIBILITY.md),
+[MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md),
+[MUSE_LIMITATIONS.md](MUSE_LIMITATIONS.md). Tests on this branch: 294
+unittest + 38 offline checks; branch CI not yet run.
+
 ## Configuration
 
 All keys live in `config.json` (see `config.example.json`); startup
@@ -174,10 +217,10 @@ or empty allowlist, or out-of-range values.
 | `media_retention_days` / `failed_retention_days` | `7` / `7` | Prune media / failed files (`0` = keep) |
 | `max_workers` | `2` | Max concurrently claimed requests |
 | `lease_seconds` | `300` | Claim lease from claim-file mtime |
-| `hook_interval_seconds` | `5` | Wake-hook poll interval |
+| `hook_interval_seconds` | `5` | Wake-hook poll interval (display-only in the Muse deployment; the hook's `poll_interval_secs` is authoritative there) |
 | `album_debounce_ms` / `album_max_items` | `1200` / `10` | Album aggregation wait / items per request |
 | `edited_message_mode` | `"ignore"` | `"ignore"` or `"queue"` |
-| `inline_mode` | `"echo"` | `"echo"`, `"queue"` or `"disabled"` |
+| `inline_mode` | `"disabled"` | `"disabled"` (default), `"echo"` or `"queue"` |
 | `inline_answer_timeout_seconds` | `8` | Max wait for a queued inline answer |
 | `streaming_enabled` | `true` | Allow `sendRichMessageDraft` streaming (private only) |
 | `draft_can_stop` | `true` | Send `can_stop` so the user can stop generation |

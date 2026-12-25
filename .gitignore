@@ -22,6 +22,9 @@ outbox/*
 !outbox/.gitkeep
 
 # Runtime state, history and logs (including rotations and atomic-write temps)
+status.json
+*.corrupt-*
+*.corrupt_marker
 state.json
 thinking.json
 history.jsonl

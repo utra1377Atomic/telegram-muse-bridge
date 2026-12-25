@@ -30,6 +30,19 @@ Exit codes: **78** = config/token/state/another-instance problem a
 supervisor must not restart-loop (fix the cause, start manually);
 **75** = transient startup failure worth a bounded retry; **0** = clean.
 
+> **Muse Secure VM:** the hook (5 s poll, `MAX_WORKERS=1`, lease 900 s)
+> owns the daemon — there is no keepalive/cron, and a fatal config will
+> be retried every poll until you disable the hook. Disable hook
+> `telegram-queue-wake` before hand-editing any state/queue file, then
+> `--check`, dry-run (read-only, claims nothing), re-enable. Muse
+> specifics (crash, VM restart/replacement, network, corrupt state,
+> stuck claim/lock, token compromise) are in
+> [MUSE_RECOVERY.md](MUSE_RECOVERY.md); symptoms in
+> [MUSE_TROUBLESHOOTING.md](MUSE_TROUBLESHOOTING.md). VM-restart, logout,
+> sleep and PC-off behaviour are UNVERIFIED — do not assume recovery
+> happened; verify hook state, `status.json` freshness and a test
+> message to the dedicated bot.
+
 ---
 
 ## 1. Corrupt `state.json` (daemon exits 78, quarantined)
@@ -250,8 +263,8 @@ both with the same token.
 ## 9. Preventing duplicates
 
 - One poller per token; one daemon per folder (instance lock); register
-  exactly one wake hook and one keepalive path — never both wake paths
-  (JSON-stdout hook **and** `WAKE_CMD`) at once.
+  exactly one wake hook and one keepalive path — never two wake paths
+  at once (there is no `WAKE_CMD` mode).
 - Workers: touch `queue/claims/<id>.claim` immediately and at least every
   60 s; write replies atomically; write nothing if the request file has
   vanished (cancelled). An expired lease + a late reply is the classic
@@ -365,7 +378,8 @@ it yourself, never use the production bot/token for experiments:
 API entirely and need no network or real token:
 
 ```bash
-python3 -m unittest discover -s tests   # 278 tests
+python3 -m unittest discover -s tests   # 294 tests on this branch
+                                        # (278 pre-branch + 16 Muse runtime)
 python3 tests/test_offline.py           # 38 checks, ALL PASS expected
 ```
 

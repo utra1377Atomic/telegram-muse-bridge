@@ -15,12 +15,12 @@ Calls made outside a delivery/update scope are not journaled. This includes best
 
 ## Crash-state contract
 - `PREPARED` is fsynced before `IN_FLIGHT`; after restart it may be resumed because the sender was not entered.
-- `IN_FLIGHT` found on restart is durably changed to `AMBIGUOUS`; it is not automatically sent again.
+- `IN_FLIGHT` found on restart is durably changed to `AMBIGUOUS`; it is not automatically sent again. A transport exception is also recorded as `AMBIGUOUS`, and a subsequent attempt against an unresolved in-process `IN_FLIGHT` key is parked rather than resent.
 - `CONFIRMED` suppresses a duplicate send for the same stable operation key.
 - `AMBIGUOUS` is parked and requires manual reconciliation. This can produce a missing message if the crash happened after IN_FLIGHT but before the socket write; that is the deliberate safety tradeoff.
 - This is neither Exactly Once nor At Least Once delivery.
 
-Tests on the PR branch include crash after PREPARED, crash after possible acceptance before CONFIRMED, restart recovery of IN_FLIGHT, confirmed suppression, retryable known pre-send failure, changed fingerprint fail-closed, chunk-slot stability, immediate inline update identity, draft stable identity/restart, and compaction interruption/retention of terminal states. These remain subject to the full CI result on the final commit.
+Tests on the PR branch include crash after PREPARED, crash after possible acceptance before CONFIRMED, restart recovery of IN_FLIGHT, transport exception parking/no retry, confirmed suppression, retryable known pre-send failure, changed fingerprint fail-closed, chunk-slot stability, immediate inline update identity, draft stable identity/restart, encrypted journal migration/wrong-key/tamper rejection, and compaction interruption/retention of terminal states. These remain subject to the full CI result on the final commit.
 
 ## Journal compaction and retention policy
 - Implemented: `delivery_intent.compact()` writes one latest event per operation to a same-directory temporary file, fsyncs it, atomically replaces the journal, and fsyncs the directory on POSIX. It preserves encrypted encoding when enabled. A failed replace leaves the original journal intact. Regression tests verify the compaction result and interrupted-replace behavior.

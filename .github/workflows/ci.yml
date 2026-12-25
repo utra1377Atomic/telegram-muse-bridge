@@ -49,7 +49,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cp config.example.json config.json
-          scripts/linux/install.sh --render-units /tmp/bridge-units
+          bash scripts/linux/install.sh --render-units /tmp/bridge-units
           systemd-analyze verify /tmp/bridge-units/telegram-muse-bridge.service /tmp/bridge-units/telegram-muse-bridge-keepalive.service /tmp/bridge-units/telegram-muse-bridge-keepalive.timer 2>&1 | tee /tmp/systemd-verify.log
           if grep -q "telegram-muse-bridge" /tmp/systemd-verify.log; then
             echo "systemd-analyze reported problems with bridge units" >&2

@@ -99,6 +99,14 @@ test("AI: thinking on by default and off only when explicit", async () => {
   assert.equal(seen[1].chat_template_kwargs.enable_thinking, false);
   assert.equal(seen[0].max_tokens, 4096);
 });
+test("AI: Worker credentials are never forwarded to the model binding", async () => {
+  let payload;
+  const env = mockEnv({ AI: { async run(model, input) { payload = JSON.stringify(input); return { response: "safe" }; } } });
+  await handleRequest(req(good), env);
+  assert.ok(!payload.includes(env.AI_SHARED_SECRET));
+  assert.ok(!payload.includes(env.TG_SHARED_SECRET));
+  assert.ok(!payload.includes(env.TELEGRAM_BOT_TOKEN));
+});
 test("secretMatches uses digest comparison", async () => {
   assert.ok(await secretMatches("abc", "abc"));
   assert.ok(!(await secretMatches("abc", "abd")));
@@ -236,6 +244,40 @@ test("TG: unauthorized file IDs and target chats are denied before upstream", as
   const badChat = await tgReq("/tg/api/sendMessage", env, { body: JSON.stringify({ chat_id: -200, text: "no" }) });
   assert.equal((await handleRequest(badChat, env, new Date(), async () => { calls++; return new Response("{}"); })).status, 403);
   assert.equal(calls, 0);
+});
+test("TG: multipart upload enforces the same chat allowlist", async () => {
+  const env = tgEnv();
+  const boundary = "test-boundary";
+  const body = [
+    `--${boundary}\\r\\nContent-Disposition: form-data; name="chat_id"\\r\\n\\r\\n1\\r\\n`,
+    `--${boundary}\\r\\nContent-Disposition: form-data; name="document"; filename="a.txt"\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\nhello\\r\\n`,
+    `--${boundary}--\\r\\n`,
+  ].join("");
+  const request = await tgReq("/tg/api/sendDocument", env, {
+    contentType: `multipart/form-data; boundary=${boundary}`, body,
+  });
+  const result = await handleRequest(request, env, new Date(), async () => new Response('{"ok":true}', { status: 200 }));
+  assert.equal(result.status, 200);
+});
+test("TG: inline and callback answer IDs must come from an allowlisted update", async () => {
+  const env = tgEnv();
+  const now = new Date();
+  const updates = await tgReq("/tg/api/getUpdates", env, { now });
+  await handleRequest(updates, env, now, async () => new Response(JSON.stringify({
+    ok: true, result: [
+      { update_id: 1, inline_query: { id: "inline-1", from: { id: 1 }, query: "x" } },
+      { update_id: 2, callback_query: { id: "callback-1", from: { id: 1 }, data: "x" } },
+    ],
+  }), { status: 200, headers: { "Content-Type": "application/json" } }));
+  for (const [method, body] of [
+    ["answerInlineQuery", { inline_query_id: "inline-1", results: [] }],
+    ["answerCallbackQuery", { callback_query_id: "callback-1" }],
+  ]) {
+    const req = await tgReq(`/tg/api/${method}`, env, { now, body: JSON.stringify(body) });
+    assert.equal((await handleRequest(req, env, now, async () => new Response('{"ok":true}', { status: 200 }))).status, 200);
+  }
+  const unknown = await tgReq("/tg/api/answerCallbackQuery", env, { now, body: JSON.stringify({ callback_query_id: "not-seen" }) });
+  assert.equal((await handleRequest(unknown, env, now, async () => new Response("{}"))).status, 403);
 });
 test("TG: missing or malformed allowlist fails closed", async () => {
   const env = tgEnv({ TG_ALLOWED_USER_IDS: "", TG_ALLOWED_CHAT_IDS: "" });

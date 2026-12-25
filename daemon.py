@@ -2806,6 +2806,7 @@ def _process_media_pending_claimed(rid, now=None):
         req = load_json(path, None)
         if not isinstance(req, dict) or not req.get("media_pending"):
             return "gone"
+        _purge_pending_plaintext_media(req)
         if is_cancelled(rid) or (QUEUE / "replies" / f"{rid}.json").exists():
             return "untouched"
         next_try = req.get("media_next_try")
@@ -2825,6 +2826,7 @@ def _process_media_pending_claimed(rid, now=None):
         # Already-resolved media with a stale pending flag: just clear it.
         if not is_album and isinstance(req.get("media"), dict) \
                 and req["media"].get("path"):
+            _materialize_media_for_muse([req["media"]])
             req["media_pending"] = False
             req["media_next_try"] = 0
             atomic_write(path, req)

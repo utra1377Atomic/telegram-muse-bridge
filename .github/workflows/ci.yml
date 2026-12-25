@@ -7,14 +7,17 @@ on:
 permissions:
   contents: read
 
+# Never cancel a matrix run because another push/PR event arrived.
+# Push and PR runs have separate groups; queued retries remain observable.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +78,7 @@ jobs:
   secret-scan:
     name: Gitleaks full Git history
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:

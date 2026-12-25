@@ -20,10 +20,12 @@ import uuid
 from unittest import mock
 
 try:
-    from test_bridge import BridgeTestCase, USER, GROUP, FAKE_TOKEN, load_daemon
+    from test_bridge import (BridgeTestCase, USER, GROUP, FAKE_TOKEN,
+                           load_daemon, read_text_retry)
 except ImportError:  # run as tests.test_input_recovery
     from tests.test_bridge import (BridgeTestCase, USER, GROUP,
-                                   FAKE_TOKEN, load_daemon)
+                                   FAKE_TOKEN, load_daemon,
+                                   read_text_retry)
 
 
 class RecoveryTestCase(BridgeTestCase):
@@ -54,8 +56,8 @@ class RecoveryTestCase(BridgeTestCase):
         return rid
 
     def read_request(self, rid):
-        return json.loads((self.d.QUEUE / "requests" / f"{rid}.json")
-                          .read_text(encoding="utf-8"))
+        return json.loads(read_text_retry(
+            self.d.QUEUE / "requests" / f"{rid}.json"))
 
     def fake_download_ok(self, calls=None):
         def fake(msg, rid):
@@ -832,6 +834,68 @@ class AtomicWriteTests(RecoveryTestCase):
             status, value = self.d.load_json_status(path, None)
         self.assertEqual(status, "ok")
         self.assertFalse(value["media_pending"])
+
+    def test_persistent_permission_error_raises_not_corrupt(self):
+        # CI run #19 (Windows 3.11/3.12): read-side sharing violation.
+        # A PermissionError that survives the bounded retry is a real
+        # ACL problem: it must raise (and be logged), never be
+        # reported as "corrupt" -- that would quarantine valid state.
+        path = self.tmp / "state.json"
+        path.write_text('{"offset": 5}', encoding="utf-8")
+        real_read = pathlib.Path.read_text
+
+        def denied(self_path, *a, **kw):
+            if self_path == path:
+                raise PermissionError(13, "access denied")
+            return real_read(self_path, *a, **kw)
+        with mock.patch.object(self.d, "_REPLACE_RETRY_DELAYS",
+                               (0, 0)), \
+                mock.patch.object(pathlib.Path, "read_text", denied):
+            with self.assertRaises(PermissionError):
+                self.d.load_json_status(path, None)
+        self.assertTrue(any("permission denied" in m
+                            for m in self.logs), self.logs)
+        # The valid file is untouched (not quarantined/rebuilt).
+        self.assertEqual(json.loads(path.read_text()), {"offset": 5})
+
+    def test_history_read_survives_transient_sharing_violation(self):
+        self.d.history_add("user", "hello", USER, None)
+        real_open = open
+        calls = {"n": 0}
+
+        def flaky_open(file, *a, **kw):
+            if pathlib.Path(file) == self.d.HISTORY and a[:1] == ("rb",):
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    raise PermissionError(13, "sharing violation")
+            return real_open(file, *a, **kw)
+        with mock.patch.object(self.d, "_REPLACE_RETRY_DELAYS",
+                               (0, 0, 0)), \
+                mock.patch("builtins.open", flaky_open):
+            tail = self.d.history_tail(chat_id=USER, thread=None)
+        self.assertEqual([e["text"] for e in tail], ["hello"])
+        self.assertEqual(calls["n"], 3)
+
+    def test_test_helper_read_survives_transient_sharing_violation(self):
+        # settled_requests()/requests() read queue JSON the daemon may
+        # be replacing; on Windows that raised PermissionError and
+        # flaked CI. The helper retries; content is still asserted.
+        rid, _path = self.write_queue("requests",
+                                     {"id": "r1", "media_pending": False})
+        real_read = pathlib.Path.read_text
+        calls = {"n": 0}
+
+        def flaky(self_path, *a, **kw):
+            if self_path.name == f"{rid}.json":
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    raise PermissionError(13, "sharing violation")
+            return real_read(self_path, *a, **kw)
+        with mock.patch.object(pathlib.Path, "read_text", flaky):
+            (req,) = self.requests()
+        self.assertEqual(req["id"], "r1")
+        self.assertFalse(req["media_pending"])
+        self.assertEqual(calls["n"], 3)
 
     def test_failed_write_leaks_no_tmp_and_keeps_original(self):
         path = self.tmp / "x.json"

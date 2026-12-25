@@ -40,6 +40,22 @@ _BASE_CONFIG = {
 }
 
 
+def read_text_retry(path):
+    """Read a queue/state file the daemon may be atomically replacing.
+
+    On Windows that instant raises PermissionError (sharing
+    violation); retry briefly instead of flaking the test. A real
+    permission error still raises after the bounded delays, and no
+    assertion is weakened -- the content read is checked as before.
+    """
+    for delay in (0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5):
+        try:
+            return pathlib.Path(path).read_text(encoding="utf-8")
+        except PermissionError:
+            time.sleep(delay)
+    return pathlib.Path(path).read_text(encoding="utf-8")
+
+
 def load_daemon(tmp, overrides=None):
     """Copy daemon.py into *tmp*, write config, import it isolated."""
     tmp = pathlib.Path(tmp)
@@ -130,7 +146,7 @@ class BridgeTestCase(unittest.TestCase):
         return sorted((self.d.QUEUE / sub).glob("*.json"))
 
     def requests(self):
-        return [json.loads(p.read_text(encoding="utf-8"))
+        return [json.loads(read_text_retry(p))
                 for p in self.queue_files("requests")]
 
     def write_queue(self, sub, data, rid=None):

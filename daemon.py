@@ -7,15 +7,40 @@ Architecture:
     and wakes an agent worker only when a request exists
   worker -> queue/replies/<uuid>.json (atomic rename)
   daemon polls replies/outbound every 500ms, delivers, cleans up;
-  a 15s sweeper clears orphan thinking indicators and writes heartbeat.
+  a sweeper clears orphan thinking indicators, recovers media and
+  atomically writes status.json with per-thread heartbeats.
 Token comes from TELEGRAM_BOT_TOKEN or config.json (gitignored).
 Token is injected via TELEGRAM_BOT_TOKEN (preferred, from a secret store)
 or config.json. It is never logged.
 Idle cost is zero agent tokens: no AI API is called by this daemon.
 """
-import html, json, os, re, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+import hashlib, html, json, os, queue as _queue_mod, random, re, stat, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from datetime import datetime, timezone
 from pathlib import Path
+
+__version__ = "1.1.0"
+MIN_PYTHON = (3, 11)
+if sys.version_info < MIN_PYTHON:
+    raise SystemExit(
+        f"FATAL: telegram-muse-bridge requires Python "
+        f"{MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer, got "
+        f"{sys.version_info[0]}.{sys.version_info[1]} "
+        f"({sys.executable}). Install a newer Python and restart.")
+
+
+class _FatalExit(SystemExit):
+    """Fatal startup/runtime error with a supervisor exit code.
+
+    78 (EX_CONFIG): config/token/state/another-instance problems a
+    supervisor must NOT restart-loop on (systemd
+    RestartPreventExitStatus=78; run-daemon.ps1 maps it to success so
+    Task Scheduler does not restart either). 75 (EX_TEMPFAIL):
+    transient startup failure worth a bounded supervisor retry.
+    Subclasses SystemExit so existing callers/tests still see one."""
+
+    def __init__(self, message, exit_code=78):
+        super().__init__(message)
+        self.exit_code = exit_code
 
 BRIDGE = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("BRIDGE_CONFIG", BRIDGE / "config.json"))
@@ -34,6 +59,21 @@ DEFAULTS = {
     "inline_answer_timeout_seconds": 8,
     "streaming_enabled": True, "draft_can_stop": True,
     "store_raw_updates": False,
+    # Transient delivery failures (Telegram 5xx, DNS/refused/unreachable
+    # before the request could be sent) retry with backoff+jitter up to
+    # this many attempts / this long, instead of dying at the generic
+    # 8-attempt cap during an internet outage.
+    "delivery_transient_max_attempts": 60,
+    "delivery_transient_max_seconds": 86400,
+    # Hardlinked attachments are refused by default (a hardlink can
+    # alias config/state into the outbox); opt in only if you really
+    # share files into the outbox via hardlinks. Hardlinks to bridge
+    # state/config are refused regardless.
+    "allow_hardlinked_attachments": False,
+    # Optional https URL of your Telegram game; callback queries with
+    # game_short_name are answered with this URL (answerCallbackQuery
+    # url). Empty = games are answered "not configured", never queued.
+    "game_url": "",
     "bot_commands": [
         {"command": "start", "description": "Start"},
         {"command": "help", "description": "Help"},
@@ -43,6 +83,10 @@ DEFAULTS = {
 }
 KNOWN_CONFIG_KEYS = set(DEFAULTS)
 _TOKEN_RE = re.compile(r"\d+:[\w-]{30,}")
+# File-queue protocol version, stamped into every request and wake
+# payload. Replies/outbound may carry it; a higher version is parked
+# (this daemon cannot know its semantics), a missing one is legacy v1.
+PROTOCOL_VERSION = 1
 
 
 def load_config(path=CONFIG_PATH):
@@ -103,6 +147,8 @@ def validate_config(cfg):
                         ("failed_retention_days",0,3650),
                         ("album_debounce_ms",0,60000),
                         ("album_max_items",1,50),
+                        ("delivery_transient_max_attempts",1,1000),
+                        ("delivery_transient_max_seconds",60,604800),
                         ("inline_answer_timeout_seconds",1,60)):
         v=cfg.get(key)
         if not isinstance(v,int) or isinstance(v,bool) or not (lo<=v<=hi):
@@ -111,9 +157,15 @@ def validate_config(cfg):
         errs.append("edited_message_mode must be 'ignore' or 'queue'")
     if cfg.get("inline_mode") not in ("echo","queue","disabled"):
         errs.append("inline_mode must be 'echo', 'queue' or 'disabled'")
-    for key in ("streaming_enabled","draft_can_stop","store_raw_updates"):
+    for key in ("streaming_enabled","draft_can_stop","store_raw_updates",
+                "allow_hardlinked_attachments"):
         if not isinstance(cfg.get(key), bool):
             errs.append(f"{key} must be true or false")
+    gu = cfg.get("game_url")
+    if not isinstance(gu, str) or (gu and not (
+            gu.startswith("https://") and len(gu) <= 2048
+            and not any(c.isspace() or ord(c) < 0x20 for c in gu))):
+        errs.append("game_url must be empty or an https:// URL")
     bc = cfg.get("bot_commands")
     if not isinstance(bc, list) or any(
             not isinstance(c, dict)
@@ -131,6 +183,16 @@ if not QUEUE.is_absolute():
     QUEUE = BRIDGE / QUEUE
 for d in ("requests", "replies", "claims", "outbound", "failed", "media", "drafts"):
     (QUEUE / d).mkdir(parents=True, exist_ok=True)
+if os.name != "nt":
+    # Queue contents are private conversation data: 0700 however the
+    # daemon was started (umask of a scheduler must not widen it).
+    for _d in [QUEUE] + [QUEUE / d for d in
+                         ("requests", "replies", "claims", "outbound",
+                          "failed", "media", "drafts")]:
+        try:
+            os.chmod(_d, 0o700)
+        except Exception:
+            pass
 STATE = BRIDGE / "state.json"
 HISTORY = BRIDGE / "history.jsonl"
 THINKING = BRIDGE / "thinking.json"
@@ -139,6 +201,7 @@ ALLOW_CHATS = set(CFG["allowed_chat_ids"]) if isinstance(CFG.get("allowed_chat_i
 lock = threading.RLock()
 thinking_lock = threading.RLock()
 _log_lock = threading.Lock()
+_history_lock = threading.RLock()
 attempts = {}  # legacy in-memory mirror; authoritative state is in-file
 _att = CFG.get("attachment_root") if isinstance(CFG.get("attachment_root"), str) else "outbox"
 ATTACHMENT_ROOT = Path(_att).expanduser()
@@ -147,11 +210,25 @@ if not ATTACHMENT_ROOT.is_absolute():
 ATTACHMENT_ROOT = ATTACHMENT_ROOT.resolve()
 try:
     ATTACHMENT_ROOT.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(ATTACHMENT_ROOT, 0o700)
 except Exception:
     pass
 TOKEN = CFG["bot_token"] if isinstance(CFG.get("bot_token"), str) else ""
 LOG_PATH = BRIDGE / "daemon.log"
+STATUS_PATH = BRIDGE / "status.json"
 CANCELLED_PATH = BRIDGE / "cancelled.json"
+if os.name != "nt":
+    # The bridge folder holds config/queue/history plaintext: 0700 on
+    # POSIX however the daemon was started. (Windows has no chmod ACL
+    # equivalent; install-task.ps1 restricts the folder ACL instead --
+    # see SECURITY.md. A same-user or root/admin attacker is outside
+    # the threat model either way.)
+    try:
+        if stat.S_IMODE(BRIDGE.stat().st_mode) & 0o077:
+            os.chmod(BRIDGE, 0o700)
+    except Exception:
+        pass
 
 
 
@@ -174,34 +251,94 @@ def scrub(text):
     if TOKEN:
         t = t.replace(TOKEN, "<redacted>").replace(f"bot{TOKEN}", "bot<redacted>")
     t = re.sub(r"bot\d{5,}:[\w-]{20,}", "bot<redacted>", t)
+    # A bare bot token of ANY bot (not only ours, not only bot-prefixed).
+    t = re.sub(r"\b\d{5,}:[\w-]{30,}\b", "<redacted>", t)
+    # JSON key-value secrets: {"bot_token": "...", "password": "..."}.
+    t = re.sub(r'(?i)("(?:bot_token|password|passwd|token|api[_-]?key|'
+               r'secret|authorization)"\s*:\s*")[^"]*(")',
+               r"\1<redacted>\2", t)
+    t = re.sub(r"(?i)('(?:bot_token|password|passwd|token|api[_-]?key|"
+               r"secret|authorization)'\s*:\s*')[^']*(')",
+               r"\1<redacted>\2", t)
     t = re.sub(r"hsurr:[^\s\"']+", "<redacted>", t)
     t = re.sub(r"(?i)(authorization\s*[:=]\s*bearer\s+)\S+", r"\1<redacted>", t)
-    t = re.sub(r"(?i)\b(token|api[_-]?key|password|passwd|secret)\b(\s*[:=]\s*|\s+)\S+",
+    t = re.sub(r"(?i)\b(bot_token|token|api[_-]?key|password|passwd|secret)\b(\s*[:=]\s*|\s+)\S+",
                r"\1\2<redacted>", t)
     t = re.sub(r"(https?://)[^/@\s:]+:[^/@\s]+@", r"\1<redacted>@", t)
     return t
 
 
+_LOG_MAX_BYTES = 2 * 1024 * 1024
+_LOG_KEEP = 3  # daemon.log.1 .. daemon.log.3
+_log_state = {"fh": None, "inode": None, "writes": 0, "checked_at": 0.0}
+
+
+def _rotate_log_locked():
+    """Standard size rotation: daemon.log -> .1 -> .2 -> .3 (0600).
+    Caller holds _log_lock and has closed the cached handle."""
+    for i in range(_LOG_KEEP - 1, 0, -1):
+        src = LOG_PATH.with_name(f"{LOG_PATH.name}.{i}")
+        dst = LOG_PATH.with_name(f"{LOG_PATH.name}.{i + 1}")
+        try:
+            os.replace(src, dst)
+        except OSError:
+            pass
+    try:
+        os.replace(LOG_PATH, LOG_PATH.with_name(f"{LOG_PATH.name}.1"))
+    except OSError:
+        pass
+
+
 def log(msg):
     line = f"{datetime.now(timezone.utc).isoformat()} {scrub(msg)}".replace("\r", " ").replace("\n", " ")
     print(line, flush=True)
-    # Daemon writes its own log (0600) however it was started.
+    # Daemon writes its own log (0600) however it was started. The
+    # handle is cached: no open/chmod/stat per line; size/inode are
+    # rechecked at most every 100 writes or 60s (external rotation or
+    # truncation is picked up then, and rotation is size-based).
     try:
         with _log_lock:
-            fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
-            try:
-                os.chmod(LOG_PATH, 0o600)
-                if LOG_PATH.stat().st_size > 2 * 1024 * 1024:  # rotate tail
-                    tail = LOG_PATH.read_bytes()[-512 * 1024:]
-                    fd = os.open(LOG_PATH, os.O_WRONLY | os.O_TRUNC, 0o600)
-                    with os.fdopen(fd, "wb") as f:
-                        f.write(tail[tail.find(b"\n") + 1:])
-            except Exception:
-                pass
+            st = _log_state
+            now = time.monotonic()
+            if st["fh"] is not None and (
+                    st["writes"] >= 100 or now - st["checked_at"] >= 60):
+                st["writes"] = 0
+                st["checked_at"] = now
+                try:
+                    cur = LOG_PATH.stat()
+                    if cur.st_ino != st["inode"] \
+                            or cur.st_size > _LOG_MAX_BYTES:
+                        st["fh"].close()
+                        st["fh"] = None
+                        if cur.st_size > _LOG_MAX_BYTES \
+                                and cur.st_ino == st["inode"]:
+                            _rotate_log_locked()
+                except OSError:
+                    try:
+                        st["fh"].close()
+                    except Exception:
+                        pass
+                    st["fh"] = None
+            if st["fh"] is None:
+                fd = os.open(LOG_PATH,
+                             os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                st["fh"] = os.fdopen(fd, "a", encoding="utf-8")
+                try:
+                    os.chmod(LOG_PATH, 0o600)
+                    st["inode"] = os.fstat(fd).st_ino
+                except Exception:
+                    st["inode"] = None
+                st["checked_at"] = now
+            st["fh"].write(line + "\n")
+            st["fh"].flush()
+            st["writes"] += 1
     except Exception:
-        pass
+        try:
+            if _log_state["fh"] is not None:
+                _log_state["fh"].close()
+        except Exception:
+            pass
+        _log_state["fh"] = None
 
 
 _API_MAX_BYTES = 10 * 1024 * 1024
@@ -214,6 +351,59 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 _OPENER = urllib.request.build_opener(_NoRedirect())
 
+
+
+def _normalize_api_result(out, http_code=None):
+    """api() ALWAYS returns a dict with a boolean "ok".
+
+    A list/string/garbage body, a non-boolean ok, or an unparseable
+    response must never crash a caller (r["result"]["message_id"] and
+    friends). Such outcomes are AMBIGUOUS: Telegram may have processed
+    the request, so the delivery layer parks the unit instead of
+    auto-retrying it into a duplicate. Delivery semantics are
+    at-least-once, never exactly-once."""
+    if not isinstance(out, dict) or not isinstance(out.get("ok"), bool):
+        return {"ok": False, "ambiguous": True,
+                "description": "unparseable telegram response; "
+                               "the request may have been delivered",
+                **({"error_code": http_code} if http_code else {})}
+    if out.get("description") is not None:
+        out["description"] = scrub(str(out["description"]))[:300]
+    code = out.get("error_code")
+    if not isinstance(code, int) or isinstance(code, bool):
+        if http_code:
+            out["error_code"] = http_code
+        else:
+            out.pop("error_code", None)
+    if out["ok"] and "result" not in out:
+        out["result"] = {}
+    if not out["ok"] and isinstance(out.get("error_code"), int) \
+            and out["error_code"] >= 500:
+        # A 5xx is flagged ambiguous (processing state unknown) but
+        # classified transient by the delivery layer: Telegram
+        # answered with an error, and an outage must not kill a reply
+        # after a handful of attempts. See _error_kind().
+        out["ambiguous"] = True
+    return out
+
+
+# Network failures that prove the request never reached Telegram
+# (DNS, refused, unreachable): safe to retry for a long time.
+# Timeouts/resets mid-flight are ambiguous instead.
+_PRE_SEND_ERRNOS = None  # built lazily; errno values are platform data
+
+
+def _is_pre_send_failure(exc):
+    import errno as _errno
+    global _PRE_SEND_ERRNOS
+    if _PRE_SEND_ERRNOS is None:
+        _PRE_SEND_ERRNOS = {_errno.ECONNREFUSED, _errno.EHOSTUNREACH,
+                            _errno.ENETUNREACH, _errno.EADDRNOTAVAIL}
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, OSError) and reason.errno in _PRE_SEND_ERRNOS:
+        return True
+    # DNS resolution failure: nothing was sent.
+    return type(reason).__name__ == "gaierror"
 
 
 def api(method, payload=None, timeout=35, multipart=None):
@@ -229,41 +419,148 @@ def api(method, payload=None, timeout=35, multipart=None):
         with _OPENER.open(req, timeout=timeout) as r:
             body = r.read(_API_MAX_BYTES + 1)
             if len(body) > _API_MAX_BYTES:
-                return {"ok": False, "description": "telegram response too large"}
-            return json.loads(body.decode())
+                return {"ok": False, "ambiguous": True,
+                        "description": "telegram response too large; "
+                                       "the request may have been delivered"}
+            try:
+                out = json.loads(body.decode())
+            except Exception:
+                return {"ok": False, "ambiguous": True,
+                        "description": "unparseable telegram response; "
+                                       "the request may have been delivered"}
+            return _normalize_api_result(out)
     except urllib.error.HTTPError as e:
         try:
             body = e.read(_API_MAX_BYTES + 1)
+            if len(body) > _API_MAX_BYTES:
+                raise ValueError("response too large")
             out = json.loads(body.decode())
-            if isinstance(out, dict) and out.get("description"):
-                out["description"] = scrub(out["description"])[:300]
-            return out
+            return _normalize_api_result(out, http_code=e.code)
         except Exception:
+            # An HTTP error status with an unreadable body: 5xx stays
+            # ambiguous/transient, 4xx is a definite rejection.
             return {"ok": False, "description": f"HTTP {e.code}",
-                    "error_code": e.code}
+                    "error_code": e.code,
+                    **({"ambiguous": True} if e.code >= 500 else {})}
     except Exception as e:
-        return {"ok": False, "description": scrub(str(e))[:200]}
+        if _is_pre_send_failure(e):
+            return {"ok": False, "transient": True,
+                    "description": scrub(str(e))[:200]}
+        # Timeout / reset / TLS failure after (possibly) sending:
+        # ambiguous -- may have been delivered, do not auto-retry.
+        return {"ok": False, "ambiguous": True,
+                "description": scrub(str(e))[:200]}
+
+
+def _fsync_dir(dir_path):
+    """fsync a directory so a rename inside it survives a crash (POSIX).
+    Windows has no directory fsync; silently skip there."""
+    if os.name == "nt":
+        return
+    fd = os.open(dir_path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def atomic_write(path, obj):
-    """Atomic JSON write, 0600 (queue/state may hold private content)."""
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False)
-        f.flush(); os.fsync(f.fileno())
-    os.replace(tmp, path)
+    """Atomic JSON write, 0600 (queue/state may hold private content).
+    The tmp file lives in the same directory, is fsynced before the
+    rename, and the directory is fsynced after it, so neither the file
+    nor the rename is lost to a crash. A tmp-name collision retries
+    with a fresh name; a failed write never leaks its tmp file (and
+    never deletes a pre-existing file it did not create)."""
+    path = Path(path)
+    tmp = None
     try:
-        os.chmod(path, 0o600)
+        for _ in range(10):
+            candidate = path.with_name(
+                f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                fd = os.open(candidate,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                continue  # name collision: retry, touch nothing
+            tmp = candidate
+            break
+        if tmp is None:
+            raise FileExistsError(f"cannot allocate tmp name for {path}")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None  # rename consumed it; nothing left to clean up
+        try:
+            _fsync_dir(path.parent)
+        except Exception:
+            pass  # durability best-effort on exotic filesystems
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def load_json_status(path, default=None):
+    """Three-state JSON load: ("missing"|"ok"|"corrupt", value).
+    Callers that must not confuse "no file yet" with "file is broken"
+    (state, cancelled, thinking, drafts) use this instead of load_json,
+    whose silent default once turned corruption into data loss."""
+    path = Path(path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "missing", default
     except Exception:
-        pass
+        return "corrupt", default
+    try:
+        return "ok", json.loads(text)
+    except Exception:
+        return "corrupt", default
 
 
 def load_json(path, default):
+    return load_json_status(path, default)[1]
+
+
+def _quarantine_file(path, label):
+    """Move a corrupt file aside as <name>.corrupt-<ts> (never delete
+    the evidence) and log loudly. Returns the quarantine path or None."""
+    path = Path(path)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    dest = path.with_name(f"{path.name}.corrupt-{ts}")
+    n = 1
+    while dest.exists():
+        n += 1
+        dest = path.with_name(f"{path.name}.corrupt-{ts}-{n}")
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        os.replace(path, dest)
+    except FileNotFoundError:
+        return None
+    try:
+        _fsync_dir(path.parent)
     except Exception:
-        return default
+        pass
+    log(f"WARNING: {label} {path.name} was corrupt; quarantined to "
+        f"{dest.name} and rebuilt empty. Inspect it before deleting.")
+    return dest
+
+
+def _load_critical_dict(path, label):
+    """Load a critical {..} state file. Missing -> {}. Corrupt or
+    non-object -> quarantine + loud log, then {} (so the next write
+    rebuilds a clean file instead of silently overwriting evidence)."""
+    with lock:
+        status, value = load_json_status(path, {})
+        if status == "ok" and isinstance(value, dict):
+            return value
+        if status == "missing":
+            return {}
+        _quarantine_file(path, label)
+        return {}
 
 
 def now_iso():
@@ -295,22 +592,24 @@ def _chunk_text(text, limit=3900, rich=False):
     blocks: a fence is never split, and an over-limit table splits only
     between rows with its header repeated in the next chunk."""
     if not rich:
-        chunks, current = [], ""
-        for line in text.splitlines():
+        # current=None sentinel: blank lines (leading, consecutive,
+        # trailing) are content and must survive chunking.
+        chunks, current = [], None
+        for line in text.split("\n"):
             if _utf16_len(line) > limit:
-                if current:
-                    chunks.append(current); current = ""
+                if current is not None:
+                    chunks.append(current); current = None
                 chunks.extend(_split_utf16(line, limit))
                 continue
-            candidate = f"{current}\n{line}" if current else line
-            if _utf16_len(candidate) > limit and current:
+            candidate = line if current is None else f"{current}\n{line}"
+            if _utf16_len(candidate) > limit and current is not None:
                 chunks.append(current); current = line
             else:
                 current = candidate
-        if current or not chunks:
-            chunks.append(current)
+        if current is not None or not chunks:
+            chunks.append(current if current is not None else "")
         return chunks
-    blocks, lines, i = [], text.splitlines(), 0
+    blocks, lines, i = [], text.split("\n"), 0
     while i < len(lines):
         line = lines[i]
         if line.strip().startswith("```"):
@@ -327,20 +626,51 @@ def _chunk_text(text, limit=3900, rich=False):
             blocks.append(block)
         else:
             blocks.append([line]); i += 1
-    chunks, current = [], ""
+    chunks, current = [], None  # None sentinel keeps blank lines
     def flush():
         nonlocal current
-        if current:
-            chunks.append(current); current = ""
+        if current is not None:
+            chunks.append(current); current = None
     for block in blocks:
         piece = "\n".join(block)
         if _utf16_len(piece) > limit and block[0].lstrip().startswith("|") \
                 and len(block) > 2:
             header = "\n".join(block[:2])
+            if current is None:
+                current = header
+            elif current != header:
+                base = f"{current}\n{header}"
+                if _utf16_len(base) > limit:
+                    flush(); current = header
+                else:
+                    current = base
             for row in block[2:]:
+                if _utf16_len(header) + 1 + _utf16_len(row) > limit:
+                    # A single oversized row must still respect the
+                    # limit: split the row itself, header repeated
+                    # on every piece (or plain-split if even the
+                    # header leaves no room).
+                    if current is not None and current != header:
+                        flush()
+                    elif current == header:
+                        current = None
+                    room = limit - _utf16_len(header) - 1
+                    if room < 1:
+                        flush()
+                        chunks.extend(_split_utf16(row, limit))
+                    else:
+                        for part in _split_utf16(row, room):
+                            chunks.append(f"{header}\n{part}")
+                    continue
                 candidate = f"{current}\n{row}" if current else f"{header}\n{row}"
-                if _utf16_len(candidate) > limit and current not in ("", header):
-                    flush(); current = f"{header}\n{row}"
+                if _utf16_len(candidate) > limit and current not in (None, "", header):
+                    if current.endswith("\n" + header):
+                        # Don't strand a header with no rows.
+                        chunks.append(current[:-(len(header) + 1)])
+                        current = None
+                    else:
+                        flush()
+                    current = f"{header}\n{row}"
                 else:
                     current = candidate
             continue
@@ -348,8 +678,8 @@ def _chunk_text(text, limit=3900, rich=False):
             flush()
             chunks.extend(_split_utf16(piece, limit))
             continue
-        candidate = f"{current}\n{piece}" if current else piece
-        if _utf16_len(candidate) > limit and current:
+        candidate = piece if current is None else f"{current}\n{piece}"
+        if _utf16_len(candidate) > limit and current is not None:
             flush(); current = piece
         else:
             current = candidate
@@ -361,12 +691,21 @@ _BUTTON_STYLES = {"primary", "success", "danger", "link"}
 
 
 def _valid_button_url(url):
-    if not isinstance(url, str):
+    if not isinstance(url, str) or not url or len(url) > 2048:
         return False
-    u = urllib.parse.urlparse(url)
-    # https only (t.me links are https); no javascript:/data:/http: etc.
-    return u.scheme == "https" and bool(u.netloc) and not any(
-        c in url for c in ' \t\r\n<>"\'`')
+    # No whitespace/control characters anywhere (header/markup
+    # injection, confusable URLs), no userinfo (https://user:pass@host
+    # or https://trusted@evil), https only.
+    if any(ord(c) < 0x20 or ord(c) == 0x7F or c in ' <>"\'`\\'
+           for c in url):
+        return False
+    try:
+        u = urllib.parse.urlparse(url)
+        _ = u.port  # raises on a malformed port
+    except Exception:
+        return False
+    return (u.scheme == "https" and bool(u.hostname)
+            and u.username is None and u.password is None)
 
 
 def rich_buttons_markup(buttons):
@@ -378,18 +717,18 @@ def rich_buttons_markup(buttons):
     callback buttons. All attributes/text are HTML-escaped; style is an
     enum; urls https-only. Invalid buttons are skipped, never raw."""
     rows = []
-    for row in buttons or []:
+    for row in (buttons or [])[:20]:  # row/cell/text caps
         if not isinstance(row, list):
             continue
         cells = []
-        for b in row:
+        for b in row[:8]:
             if not isinstance(b, dict) or not isinstance(b.get("text"), str) \
                     or not b["text"]:
                 continue
             style = b.get("style", "primary")
             if style not in _BUTTON_STYLES:
                 style = "primary"
-            text = html.escape(b["text"], quote=True)
+            text = html.escape(b["text"][:64], quote=True)
             if b.get("url"):
                 if not _valid_button_url(b["url"]):
                     continue
@@ -398,7 +737,8 @@ def rich_buttons_markup(buttons):
                 cells.append(f'<tg-button type="url" style="{style}" '
                              f'url="{html.escape(b["url"], quote=True)}">{text}</tg-button>')
             elif b.get("copy_text"):
-                if not isinstance(b["copy_text"], str):
+                if not isinstance(b["copy_text"], str) \
+                        or len(b["copy_text"]) > 256:
                     continue
                 if style == "link":
                     style = "primary"
@@ -416,9 +756,25 @@ def rich_buttons_markup(buttons):
 
 
 def _strip_button_markup(text):
-    """Plain fallback must not show raw <tg-button> markup."""
-    text = re.sub(r"<tg-button(?=[\s>])[^>]*>(.*?)</tg-button>", r"\1", text, flags=re.S)
-    return re.sub(r"</?tg-button-row>", "", text)
+    """Plain fallback must not show raw <tg-button> markup, but a
+    link's URL is content: keep it as "text (url)"."""
+    def _button(m):
+        attrs, label = m.group(1), m.group(2)
+        url_m = re.search(r'url="([^"]*)"', attrs)
+        if url_m:
+            url = html.unescape(url_m.group(1))
+            if _valid_button_url(url) and url not in label:
+                return f"{label} ({url})"
+        return label
+    text = re.sub(r"<tg-button(?=[\s>])([^>]*)>(.*?)</tg-button>",
+                  _button, text, flags=re.S)
+    text = re.sub(r"</?tg-button-row>", "", text)
+    # Markdown links keep their target in plain fallback too.
+    def _md_link(m):
+        label, url = m.group(1), m.group(2)
+        return f"{label} ({url})" if _valid_button_url(url) \
+            and url not in label else label
+    return re.sub(r"\[([^\]]+)\]\((https://[^)\s]+)\)", _md_link, text)
 
 
 def _html_to_plain(markup):
@@ -431,6 +787,15 @@ def _html_to_plain(markup):
     text = re.sub(r"(?i)</(p|div|h[1-6]|li|tr|blockquote|pre|details|"
                   r"tg-button-row|table|ul|ol)>", "\n", text)
     text = re.sub(r"(?i)</t[dh]>", " ", text)
+    # <a href="...">label</a> -> "label (url)": the href is content.
+    def _anchor(m):
+        url = html.unescape(m.group(1))
+        label = re.sub(r"<[^>]+>", "", m.group(2)).strip()
+        if _valid_button_url(url) and url not in label:
+            return f"{label} ({url})" if label else url
+        return label
+    text = re.sub(r'(?is)<a\s[^>]*href="([^"]*)"[^>]*>(.*?)</a>',
+                  _anchor, text)
     text = _strip_button_markup(text)
     text = re.sub(r"<[^>]+>", "", text)
     text = html.unescape(text)
@@ -442,22 +807,24 @@ def _blocks_to_plain(value):
     """Best-effort plain text from Rich blocks: recursively collect the
     text-bearing fields (text/title/caption/expression/code) in order."""
     parts = []
-    def walk(v):
+    def walk(v, depth=0):
+        if depth > 20:
+            return
         if isinstance(v, str):
             if v.strip():
                 parts.append(v.strip())
         elif isinstance(v, list):
             for item in v:
-                walk(item)
+                walk(item, depth + 1)
         elif isinstance(v, dict):
             for key in ("text", "title", "caption", "expression", "code",
                         "summary", "label"):
                 if key in v:
-                    walk(v[key])
+                    walk(v[key], depth + 1)
             for key in ("blocks", "items", "rows", "cells", "children",
                         "buttons"):
                 if key in v:
-                    walk(v[key])
+                    walk(v[key], depth + 1)
     walk(value)
     # De-duplicate consecutive repeats (nested text fields repeat content).
     out = []
@@ -488,13 +855,44 @@ def _safe_inline_keyboard(buttons):
     return rows[:20]
 
 
+def _cancelled_result():
+    return {"ok": False, "cancelled": True, "description": "cancelled"}
+
+
+def _is_definite_format_error(result):
+    """True only for a definite format rejection (HTTP 400), the one
+    case where an immediate plain fallback / retry-without-reply_to
+    cannot duplicate a delivered message. 429, 5xx and ambiguous
+    outcomes go back to the caller's retry/park logic untouched.
+    A result with no error_code and no ambiguous flag (legacy/test
+    doubles; real api() always sets one of them) is a definite
+    rejection."""
+    if not isinstance(result, dict) or result.get("ok"):
+        return False
+    if result.get("ambiguous") or result.get("transient"):
+        return False
+    code = result.get("error_code")
+    return code == 400 or code is None
+
+
 def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=None,
               rich_buttons=None, progress=None, on_progress=None,
-              rich_html=None, rich_blocks=None):
-    """Send (chunked) text. progress={"chunks_sent": n} is mutated and
-    on_progress() called after each chunk so retries resume mid-text
-    instead of duplicating already-delivered chunks. Stops at the first
-    failed chunk and returns that result (incl. 429 retry_after)."""
+              rich_html=None, rich_blocks=None, should_cancel=None,
+              business_connection_id=None):
+    """Send (chunked) text. progress={"chunks_sent": n,
+    "fallback_pieces_sent": m, "fallback_active": bool} is mutated and
+    on_progress() called after each chunk AND each Rich-fallback piece
+    so retries resume exactly where delivery stopped (a retry after a
+    partial fallback continues the fallback; it never re-attempts the
+    Rich send). should_cancel() is checked before EVERY api() call --
+    chunk, fallback piece, and retry-without-reply_to -- so /cancel
+    stops a multi-chunk send between units. Stops at the first failed
+    unit and returns that result (incl. 429 retry_after)."""
+    if buttons and (rich_html or rich_blocks or rich_buttons):
+        # Never silently drop one of the two: explicit validation error.
+        raise ValueError("buttons cannot be combined with rich_html/"
+                         "rich_blocks/rich_buttons; use rich_buttons "
+                         "for Rich messages")
     if not isinstance(text, str):
         text = "" if text is None else str(text)
     if not text.strip() and not (rich_html or rich_blocks):
@@ -512,12 +910,34 @@ def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=Non
                 chunks.append(markup)
     sent = 0
     if isinstance(progress, dict):
-        sent = min(int(progress.get("chunks_sent") or 0), len(chunks))
+        raw_sent = progress.get("chunks_sent")
+        sent = min(raw_sent if isinstance(raw_sent, int)
+                   and not isinstance(raw_sent, bool) and raw_sent > 0 else 0,
+                   len(chunks))
+    def _save():
+        if isinstance(progress, dict) and on_progress:
+            on_progress()
+    def _cancelled():
+        try:
+            return bool(should_cancel and should_cancel())
+        except Exception:
+            return False
     last = {"ok": True, "result": {}}
     for idx in range(sent, len(chunks)):
         chunk = chunks[idx]
-        if use_rich:
+        # Resume an interrupted Rich fallback for this chunk: do not
+        # re-attempt Rich (it already failed definitively) and do not
+        # resend fallback pieces already delivered.
+        resume_fallback = bool(
+            use_rich and (rich_html or rich_blocks)
+            and isinstance(progress, dict)
+            and progress.get("fallback_active") is True)
+        if use_rich and not resume_fallback:
+            if _cancelled():
+                return _cancelled_result()
             rich_payload = {"chat_id": chat_id,
+                    **({"business_connection_id": business_connection_id}
+                       if business_connection_id else {}),
                     **({"message_thread_id": thread} if thread else {}),
                     "rich_message": ({"html": rich_html, "is_rtl": bool(CFG.get("rich_rtl"))}
                                      if rich_html else
@@ -531,40 +951,76 @@ def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=Non
                 last = r
                 if isinstance(progress, dict):
                     progress["chunks_sent"] = idx + 1
-                    if on_progress: on_progress()
+                    progress["fallback_active"] = False
+                    progress["fallback_pieces_sent"] = 0
+                    _save()
                 continue
-            # Plain fallback for this chunk only, markup stripped. For
-            # rich_html/rich_blocks with no accompanying text, derive the
-            # fallback from the HTML/blocks themselves; never send "…"
-            # in place of real content -- fail so the caller can park it.
-            if rich_html or rich_blocks:
-                plain = text.strip() or (_html_to_plain(rich_html)
-                                         if rich_html
-                                         else _blocks_to_plain(rich_blocks))
-                if not plain:
-                    return {"ok": False,
-                            "description": "rich send failed and no "
-                            "plain-text fallback could be extracted: "
-                            + str(r.get("description") or "")[:150]}
-                chunk = _strip_button_markup(plain)
-                # Fallback may exceed one message: send it chunked here
-                # and count the whole thing as this chunk's delivery.
-                last = {"ok": True, "result": {}}
-                for piece_idx, piece in enumerate(_chunk_text(chunk)):
-                    p = {"chat_id": chat_id, "text": piece,
-                         "link_preview_options": {"is_disabled": True}}
-                    if thread: p["message_thread_id"] = thread
-                    if reply_to and idx == 0 and piece_idx == 0:
-                        p["reply_parameters"] = {"message_id": reply_to}
-                    last = api("sendMessage", p)
+            if not _is_definite_format_error(r):
+                # 429 / 5xx / ambiguous / permanent: no immediate
+                # fallback (it could duplicate or ignore retry_after).
+                return r
+            if not (rich_html or rich_blocks):
+                chunk = _strip_button_markup(chunk)
+                # fall through to the plain send below
+            else:
+                resume_fallback = True
+                if isinstance(progress, dict):
+                    progress["fallback_active"] = True
+                    progress.setdefault("fallback_pieces_sent", 0)
+                    _save()  # record fallback mode BEFORE piece 1
+        if use_rich and (rich_html or rich_blocks) and resume_fallback:
+            # Plain fallback, markup stripped. With no accompanying
+            # text, derive it from the HTML/blocks; never send "…"
+            # in place of real content -- fail so the caller parks it.
+            plain = text.strip() or (_html_to_plain(rich_html)
+                                     if rich_html
+                                     else _blocks_to_plain(rich_blocks))
+            if not plain:
+                return {"ok": False,
+                        "description": "rich send failed and no "
+                        "plain-text fallback could be extracted"}
+            pieces = _chunk_text(_strip_button_markup(plain))
+            done = 0
+            if isinstance(progress, dict):
+                raw_done = progress.get("fallback_pieces_sent")
+                done = min(raw_done if isinstance(raw_done, int)
+                           and not isinstance(raw_done, bool)
+                           and raw_done > 0 else 0, len(pieces))
+            last = {"ok": True, "result": {}}
+            for piece_idx in range(done, len(pieces)):
+                if _cancelled():
+                    return _cancelled_result()
+                p = {"chat_id": chat_id, "text": pieces[piece_idx],
+                     **({"business_connection_id": business_connection_id}
+                        if business_connection_id else {}),
+                     "link_preview_options": {"is_disabled": True}}
+                if thread: p["message_thread_id"] = thread
+                if reply_to and idx == 0 and piece_idx == 0:
+                    p["reply_parameters"] = {"message_id": reply_to}
+                last = api("sendMessage", p)
+                if not last.get("ok"):
+                    if reply_to and idx == 0 and piece_idx == 0 \
+                            and _is_definite_format_error(last):
+                        if _cancelled():
+                            return _cancelled_result()
+                        p.pop("reply_parameters", None)
+                        last = api("sendMessage", p)
                     if not last.get("ok"):
                         return last
                 if isinstance(progress, dict):
-                    progress["chunks_sent"] = idx + 1
-                    if on_progress: on_progress()
-                continue
-            chunk = _strip_button_markup(chunk)
+                    progress["fallback_pieces_sent"] = piece_idx + 1
+                    _save()
+            if isinstance(progress, dict):
+                progress["chunks_sent"] = idx + 1
+                progress["fallback_active"] = False
+                progress["fallback_pieces_sent"] = 0
+                _save()
+            continue
+        if _cancelled():
+            return _cancelled_result()
         payload = {"chat_id": chat_id, "text": chunk,
+                   **({"business_connection_id": business_connection_id}
+                      if business_connection_id else {}),
                    "link_preview_options": {"is_disabled": True}}
         if thread: payload["message_thread_id"] = thread
         if reply_to and idx == 0:  # reply_parameters on first chunk only
@@ -574,69 +1030,225 @@ def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=Non
             if safe:
                 payload["reply_markup"] = {"inline_keyboard": safe}
         last = api("sendMessage", payload)
-        if not last.get("ok") and reply_to and idx == 0:
+        if not last.get("ok") and reply_to and idx == 0 \
+                and _is_definite_format_error(last):
+            # Only a definite rejection (e.g. reply target deleted)
+            # may retry immediately without reply_to; 429/5xx/
+            # ambiguous must not (duplicate / retry_after).
+            if _cancelled():
+                return _cancelled_result()
             payload.pop("reply_parameters", None)
             last = api("sendMessage", payload)
         if not last.get("ok"):
             return last
         if isinstance(progress, dict):
             progress["chunks_sent"] = idx + 1
-            if on_progress: on_progress()
+            _save()
     return last
 
 
 _DENIED_BASENAMES = {"config.json", ".env", "history.jsonl", "state.json",
                      "thinking.json", "daemon.log", "cancelled.json",
-                     "daemon.instance.lock", "heartbeat"}
+                     "drafts.json", "daemon.py", "queue_wake.py",
+                     "daemon.instance.lock", "daemon.pid", "heartbeat",
+                     "status.json", "keepalive.log",
+                     "cancelled.json.corrupt_marker", "claims.lock"}
+_DENIED_SUFFIXES = {".log", ".key", ".pem", ".p12", ".pfx", ".lock"}
+_WINDOWS_RESERVED = {"con", "prn", "aux", "nul"} | \
+    {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
+_CAPTION_PARSE_MODES = {"HTML", "MarkdownV2", "Markdown"}
+
+
+def _windows_path_hazard(raw):
+    """Windows-only path tricks, rejected on every platform so a
+    reply written on Linux cannot exfiltrate on a Windows daemon:
+    ADS (file.txt:stream), trailing dot/space (config.json. / "x "),
+    reserved device names (CON, NUL.txt), control characters.
+    A drive-letter colon (C:\\...) is the one legal colon."""
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
+        return True
+    parts = re.split(r"[\\/]+", raw)
+    for i, part in enumerate(parts):
+        if not part or part in (".", ".."):
+            continue
+        if i == 0 and re.fullmatch(r"[A-Za-z]:", part):
+            continue  # drive letter
+        if ":" in part:  # ADS or stray drive syntax
+            return True
+        if part != part.rstrip(". "):
+            return True  # trailing dot/space: Windows strips them
+        if part.split(".")[0].casefold() in _WINDOWS_RESERVED:
+            return True
+    return False
+
+
+def _attachment_denied(path):
+    """Denylist on the RESOLVED path, case-insensitively (Windows
+    filesystems fold case: CONFIG.JSON is config.json there)."""
+    name = path.name.casefold()
+    if name in _DENIED_BASENAMES or name.startswith(".env") \
+            or name.startswith("cancelled.json.corrupt") \
+            or Path(name).suffix in _DENIED_SUFFIXES:
+        return True
+    return any(part.casefold() in ("queue", ".git") for part in path.parts)
+
+
+def _protected_inodes():
+    """(st_dev, st_ino) of bridge state/config files, so a hardlink
+    aliasing one of them into the outbox is refused by identity,
+    not by name."""
+    out = set()
+    for name in ("config.json", ".env", "history.jsonl", "state.json",
+                 "thinking.json", "cancelled.json", "drafts.json",
+                 "daemon.py", "daemon.log"):
+        try:
+            st = (BRIDGE / name).stat()
+            out.add((st.st_dev, st.st_ino))
+        except Exception:
+            pass
+    try:
+        st = CONFIG_PATH.stat()
+        out.add((st.st_dev, st.st_ino))
+    except Exception:
+        pass
+    return out
+
+
+def _check_attachment_stat(st):
+    """Identity checks on a stat result (validate-time and, crucially,
+    again on the opened fd). Returns an error string or None."""
+    if not stat.S_ISREG(st.st_mode):
+        return "attachment is not a regular file; blocked"
+    if (st.st_dev, st.st_ino) in _protected_inodes():
+        return "attachment is a hardlink to a protected bridge file; blocked"
+    if st.st_nlink > 1 and not CFG.get("allow_hardlinked_attachments"):
+        return ("attachment has multiple hardlinks; blocked "
+                "(set allow_hardlinked_attachments to permit)")
+    if st.st_size > CFG["max_upload_mb"] * 1024 * 1024:
+        return "file over upload limit"
+    return None
 
 
 def validate_attachment_path(file_path):
-    """Return (resolved_path, None) or (None, error). Symlink-resolved path
-    must stay under attachment_root; bridge state/config/queue files are
-    hard-denied even if a user points attachment_root at the bridge dir."""
-    if not isinstance(file_path, str) or not file_path:
+    """Return (resolved_path, None) or (None, error). Symlink-resolved
+    path must stay under attachment_root; a RELATIVE path is resolved
+    against attachment_root (never the daemon CWD). Bridge
+    state/config/queue files, key material and Windows path tricks
+    are hard-denied even if attachment_root points at the bridge dir.
+    NOTE: this is only the first gate -- send_file re-checks identity
+    on the opened fd, so swapping the file after validation (TOCTOU)
+    does not help."""
+    if not isinstance(file_path, str) or not file_path.strip():
         return None, "attachment file_path missing"
+    if _windows_path_hazard(file_path):
+        return None, "attachment path uses a blocked Windows path form"
     try:
-        p = Path(file_path).expanduser().resolve()
         root = ATTACHMENT_ROOT.resolve()
+        raw = Path(file_path).expanduser()
+        if not raw.is_absolute():
+            raw = root / raw
+        p = raw.resolve()
         p.relative_to(root)
     except Exception:
         return None, "attachment outside attachment_root blocked"
-    if p.name in _DENIED_BASENAMES or p.name.startswith(".env") \
-            or p.suffix == ".log" or "queue" in p.parts:
+    if _attachment_denied(p):
         return None, "attachment is a protected bridge file; blocked"
-    if not p.is_file():
-        return None, "file not found"
     try:
-        if p.stat().st_size > CFG["max_upload_mb"] * 1024 * 1024:
-            return None, "file over upload limit"
-    except Exception as e:
-        return None, scrub(str(e))[:150]
+        st = p.stat()
+    except Exception:
+        return None, "file not found"
+    err = _check_attachment_stat(st)
+    if err:
+        return None, err
     return p, None
 
 
+def _open_attachment(p):
+    """Open a validated attachment path SAFELY and return (fh, size).
+
+    Closes the validate->open TOCTOU window: POSIX opens with
+    O_NOFOLLOW (a symlink swapped in after validation fails) and
+    O_NONBLOCK (a FIFO swapped in cannot block the daemon), then
+    identity is re-checked from the fd itself -- regular file, size,
+    hardlink/protected-inode -- and on Linux the fd's final path
+    (/proc/self/fd) must still live under attachment_root and off
+    the denylist. On Windows the reparse-point attribute is checked
+    and the final path compared case-insensitively."""
+    flags = os.O_RDONLY
+    if os.name != "nt":
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(p, flags)
+    try:
+        st = os.fstat(fd)
+        err = _check_attachment_stat(st)
+        if err:
+            raise ValueError(err)
+        if os.name == "nt":
+            attrs = getattr(st, "st_file_attributes", 0)
+            if attrs & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+                raise ValueError("attachment is a reparse point; blocked")
+            final = Path(os.path.realpath(p))
+            root = ATTACHMENT_ROOT.resolve()
+            if not str(final).casefold().startswith(
+                    str(root).casefold() + os.sep) \
+                    and str(final).casefold() != str(root).casefold():
+                raise ValueError("attachment outside attachment_root blocked")
+            if _attachment_denied(final):
+                raise ValueError(
+                    "attachment is a protected bridge file; blocked")
+        elif os.path.isdir("/proc/self/fd"):
+            final_raw = os.readlink(f"/proc/self/fd/{fd}")
+            if final_raw.endswith(" (deleted)"):
+                raise ValueError("attachment vanished before upload")
+            final = Path(final_raw)
+            try:
+                final.relative_to(ATTACHMENT_ROOT.resolve())
+            except Exception:
+                raise ValueError(
+                    "attachment outside attachment_root blocked")
+            if _attachment_denied(final):
+                raise ValueError(
+                    "attachment is a protected bridge file; blocked")
+        return os.fdopen(fd, "rb"), st.st_size
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _truncate_caption(caption, limit=1024):
-    if not caption or len(caption) <= limit:
+    """Caption cap is in UTF-16 units (Telegram's measure)."""
+    if not caption or _utf16_len(caption) <= limit:
         return caption
-    cut = caption[:limit]
+    cut = _split_utf16(caption, limit)[0]
     cut = re.sub(r"&[#A-Za-z0-9]*$", "", cut)  # partial HTML entity
     return cut.rstrip()
 
 
-def send_file(chat_id, kind, file_path, caption=None, thread=None, caption_parse_mode=None):
+def send_file(chat_id, kind, file_path, caption=None, thread=None,
+              caption_parse_mode=None, should_cancel=None,
+              business_connection_id=None):
+    if caption is not None and not isinstance(caption, str):
+        return {"ok": False, "description": "caption must be a string"}
+    if caption_parse_mode is not None \
+            and caption_parse_mode not in _CAPTION_PARSE_MODES:
+        return {"ok": False,
+                "description": f"invalid caption_parse_mode "
+                               f"{caption_parse_mode!r}"}
     p, err = validate_attachment_path(file_path)
     if err:
         return {"ok": False, "description": err}
-    # Open first, then size from the fd; stream at most that many bytes so
-    # a growing/swapped file cannot break Content-Length or the cap.
+    if should_cancel and should_cancel():
+        return _cancelled_result()
+    # Safe-open (fd identity re-checked), then size from the fd;
+    # stream at most that many bytes so a growing/swapped file cannot
+    # break Content-Length or the cap.
     try:
-        fh = open(p, "rb")
-        size = os.fstat(fh.fileno()).st_size
+        fh, size = _open_attachment(p)
     except Exception as e:
         return {"ok": False, "description": scrub(str(e))[:150]}
-    if size > CFG["max_upload_mb"] * 1024 * 1024:  # size recheck
+    if should_cancel and should_cancel():
         fh.close()
-        return {"ok": False, "description": "file over upload limit"}
+        return _cancelled_result()
     method = {"photo": "sendPhoto", "video": "sendVideo", "voice": "sendVoice",
               "audio": "sendAudio", "animation": "sendAnimation",
               "sticker": "sendSticker", "video_note": "sendVideoNote"}.get(kind, "sendDocument")
@@ -650,6 +1262,8 @@ def send_file(chat_id, kind, file_path, caption=None, thread=None, caption_parse
         parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
                      f'name="{name}"\r\n\r\n{value}\r\n'.encode())
     add("chat_id", str(chat_id))
+    if business_connection_id:
+        add("business_connection_id", str(business_connection_id))
     if thread: add("message_thread_id", str(thread))
     caption = _truncate_caption(caption) if isinstance(caption, str) else None
     if caption: add("caption", caption)
@@ -693,7 +1307,8 @@ def send_file(chat_id, kind, file_path, caption=None, thread=None, caption_parse
 ACTION_TYPES = {"photo","video","voice","audio","document","animation",
                 "sticker","video_note","text","location","venue","contact",
                 "poll","dice","reaction","edit","edit_caption","delete",
-                "copy","forward","pin","unpin","chat_action","rich_draft","message_draft","media_group"}
+                "copy","forward","pin","unpin","chat_action","rich_draft","message_draft","media_group",
+                "approve_join","decline_join","edit_reply_markup"}
 
 
 def _req(act, field):
@@ -717,7 +1332,41 @@ def _req_num(act, field):
     return v
 
 
-def do_action(chat_id, thread, req, act):
+def _valid_file_id(v):
+    return (isinstance(v, str) and 1 <= len(v) <= 512
+            and not any(c.isspace() or ord(c) < 0x20 for c in v))
+
+
+def _validate_caption_entities(v, label="caption_entities"):
+    if v is None:
+        return
+    if not isinstance(v, list) or len(v) > 100:
+        raise ValueError(f"{label} must be a list of at most 100 entities")
+    for e in v:
+        if not isinstance(e, dict) or not isinstance(e.get("type"), str) \
+                or not e["type"]:
+            raise ValueError(f"{label} entries need a string type")
+        for k in ("offset", "length"):
+            if not isinstance(e.get(k), int) or isinstance(e.get(k), bool) \
+                    or e[k] < 0:
+                raise ValueError(f"{label}.{k} must be a non-negative integer")
+
+
+def _validate_poll_options(opts):
+    if not isinstance(opts, list) or not (2 <= len(opts) <= 12):
+        raise ValueError("poll 'options' must be a list of 2-12 options")
+    out = []
+    for o in opts:
+        text = o if isinstance(o, str) else \
+            o.get("text") if isinstance(o, dict) else None
+        if not isinstance(text, str) or not text or len(text) > 100:
+            raise ValueError("poll options need text of 1-100 chars")
+        out.append(o if isinstance(o, dict) else {"text": o})
+    return out
+
+
+def do_action(chat_id, thread, req, act, should_cancel=None,
+              business_connection_id=None):
     """All Telegram output types worker can request via reply/outbound actions.
     Missing/invalid fields raise ValueError (caught per-file by the delivery
     loop); a target chat outside the allowlist is refused, never sent."""
@@ -727,111 +1376,208 @@ def do_action(chat_id, thread, req, act):
     if t not in ACTION_TYPES:
         raise ValueError(f"unknown action {t!r}")
     target = act.get("chat_id") if act.get("chat_id") is not None else chat_id
-    if not chat_allowed(target):
+    inline_mid = act.get("inline_message_id")
+    if inline_mid is not None and not (
+            isinstance(inline_mid, str) and 1 <= len(inline_mid) <= 512
+            and not any(c.isspace() or ord(c) < 0x20 for c in inline_mid)):
+        raise ValueError("inline_message_id must be a non-empty string")
+    # Inline-message edits address the message by inline_message_id
+    # alone (no chat exists to allowlist; the callback that produced
+    # it was already gated on an allowlisted user). Join approve/
+    # decline may target the chat_join_request's own chat even when
+    # that group is not (yet) in allowed_chat_ids -- the request was
+    # queued only for an allowlisted user/chat, and approving joins
+    # to it is the whole point of queueing it.
+    join_own_chat = t in ("approve_join", "decline_join") and req \
+        and target is not None and target == req.get("chat_id") \
+        and req.get("kind") == "chat_join_request"
+    if not (inline_mid and t in ("edit", "edit_caption",
+                                  "edit_reply_markup")) \
+            and not join_own_chat and not chat_allowed(target):
         return {"ok": False, "description": f"chat {target} not in outbound allowlist; blocked"}
     base = {"chat_id": target}
+    bcid = act.get("business_connection_id") or business_connection_id \
+        or (req or {}).get("business_connection_id")
+    if bcid:
+        if not isinstance(bcid, str) or len(bcid) > 512:
+            raise ValueError("business_connection_id must be a string")
+        base["business_connection_id"] = bcid
+    def _api(method, payload=None, **kw):
+        # /cancel is honoured before EVERY action api() call.
+        if should_cancel and should_cancel():
+            return _cancelled_result()
+        return api(method, payload, **kw)
     if thread and t not in ("reaction", "edit", "delete", "pin", "unpin"):
         base["message_thread_id"] = thread
     if t in ("photo","video","voice","audio","document","animation","sticker","video_note"):
         if act.get("file_id"):
+            if not _valid_file_id(act["file_id"]):
+                raise ValueError("file_id must be a non-empty string")
+            if act.get("caption") is not None \
+                    and not isinstance(act["caption"], str):
+                raise ValueError("caption must be a string")
+            if act.get("caption_parse_mode") is not None \
+                    and act["caption_parse_mode"] not in _CAPTION_PARSE_MODES:
+                raise ValueError("invalid caption_parse_mode")
+            _validate_caption_entities(act.get("caption_entities"))
             m = {"photo":"sendPhoto","video":"sendVideo","voice":"sendVoice","audio":"sendAudio",
                  "document":"sendDocument","animation":"sendAnimation","sticker":"sendSticker",
                  "video_note":"sendVideoNote"}[t]
             payload = {**base, t: act["file_id"]}
             if act.get("caption"):
-                payload["caption"] = _truncate_caption(str(act["caption"]))
-            return api(m, payload)
+                payload["caption"] = _truncate_caption(act["caption"])
+                if act.get("caption_parse_mode"):
+                    payload["parse_mode"] = act["caption_parse_mode"]
+                if act.get("caption_entities"):
+                    payload["caption_entities"] = act["caption_entities"]
+            return _api(m, payload)
         return send_file(base["chat_id"], t, _req(act, "file_path") if not act.get("path") else act["path"],
-                         act.get("caption"), thread, act.get("caption_parse_mode"))
+                         act.get("caption"), thread, act.get("caption_parse_mode"),
+                         should_cancel=should_cancel,
+                         business_connection_id=base.get("business_connection_id"))
     if t == "text":
         if not isinstance(act.get("text", ""), str):
             raise ValueError("text action 'text' must be a string")
+        if len(act.get("text", "")) > 30000:
+            raise ValueError("text action text over 30000 chars; split it")
         return send_text(base["chat_id"], act.get("text",""), thread,
                          act.get("reply_to"), rich=bool(act.get("rich")),
                          buttons=act.get("buttons"),
                          rich_buttons=act.get("rich_buttons"),
                          rich_html=act.get("rich_html"),
-                         rich_blocks=act.get("rich_blocks"))
-    if t == "location":
-        return api("sendLocation", {**base, "latitude": _req_num(act, "latitude"),
-                                    "longitude": _req_num(act, "longitude")})
-    if t == "venue":
-        return api("sendVenue", {**base, "latitude": _req_num(act, "latitude"),
-                                 "longitude": _req_num(act, "longitude"),
-                                 "title": str(_req(act, "title")),
-                                 "address": str(_req(act, "address"))})
+                         rich_blocks=act.get("rich_blocks"),
+                         should_cancel=should_cancel,
+                         business_connection_id=base.get("business_connection_id"))
+    if t in ("location", "venue"):
+        lat, lon = _req_num(act, "latitude"), _req_num(act, "longitude")
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise ValueError("latitude/longitude out of range")
+        if t == "location":
+            return _api("sendLocation", {**base, "latitude": lat,
+                                        "longitude": lon})
+        return _api("sendVenue", {**base, "latitude": lat, "longitude": lon,
+                                 "title": str(_req(act, "title"))[:256],
+                                 "address": str(_req(act, "address"))[:256]})
     if t == "contact":
-        return api("sendContact", {**base, "phone_number": str(_req(act, "phone_number")),
+        return _api("sendContact", {**base, "phone_number": str(_req(act, "phone_number")),
                                    "first_name": str(_req(act, "first_name")),
                                    **({"last_name": act["last_name"]} if act.get("last_name") else {})})
     if t == "poll":
-        opts = _req(act, "options")
-        if not isinstance(opts, list) or not (2 <= len(opts) <= 12):
-            raise ValueError("poll 'options' must be a list of 2-12 options")
-        return api("sendPoll", {**base, "question": str(_req(act, "question")),
+        opts = _validate_poll_options(_req(act, "options"))
+        question = str(_req(act, "question"))
+        if len(question) > 300:
+            raise ValueError("poll question over 300 chars")
+        return _api("sendPoll", {**base, "question": question,
                                 "options": opts,
                                 "is_anonymous": bool(act.get("is_anonymous", False)),
                                 "allows_multiple_answers": bool(act.get("allows_multiple_answers", False))})
     if t == "dice":
-        return api("sendDice", {**base, "emoji": act.get("emoji", "🎲")})
+        if act.get("emoji", "🎲") not in ("🎲", "🎯", "🏀", "⚽", "🎳", "🎰"):
+            raise ValueError("unsupported dice emoji")
+        return _api("sendDice", {**base, "emoji": act.get("emoji", "🎲")})
     if t == "reaction":
         mid = act.get("message_id") or (req or {}).get("message_id")
-        if not isinstance(mid, int):
+        if not isinstance(mid, int) or isinstance(mid, bool):
             raise ValueError("reaction needs an integer message_id")
-        return api("setMessageReaction", {"chat_id": base["chat_id"], "message_id": mid,
+        return _api("setMessageReaction", {**base, "message_id": mid,
                    "reaction": [{"type": "emoji", "emoji": act.get("emoji","👍")}]})
-    if t == "edit":
+    if t in ("edit", "edit_caption", "edit_reply_markup"):
+        # Address either chat_id+message_id or inline_message_id
+        # (inline-mode message the bot cannot otherwise reach).
+        addr = {"inline_message_id": inline_mid} if inline_mid else {
+            "chat_id": base["chat_id"],
+            "message_id": _req_int(act, "message_id"),
+            **({"business_connection_id": base["business_connection_id"]}
+               if base.get("business_connection_id") else {})}
+        markup = None
+        if act.get("buttons") is not None:
+            _validate_buttons(act.get("buttons"), "action.buttons")
+            markup = {"inline_keyboard":
+                      _safe_inline_keyboard(act.get("buttons"))}
+        if t == "edit_reply_markup":
+            return _api("editMessageReplyMarkup",
+                        {**addr, **({"reply_markup": markup}
+                                    if markup else {})})
+        if t == "edit_caption":
+            _validate_caption_entities(act.get("caption_entities"))
+            return _api("editMessageCaption", {
+                **addr,
+                "caption": _truncate_caption(str(act.get("caption", ""))),
+                **({"caption_entities": act["caption_entities"]}
+                   if act.get("caption_entities") else {}),
+                **({"reply_markup": markup} if markup else {})})
         if act.get("rich_html") or act.get("rich_blocks") or act.get("rich"):
             rm = ({"html": act["rich_html"]} if act.get("rich_html") else
                   {"blocks": act["rich_blocks"]} if act.get("rich_blocks") else
                   {"markdown": str(_req(act, "text"))})
             rm["is_rtl"] = bool(CFG.get("rich_rtl"))
-            return api("editMessageText", {"chat_id": base["chat_id"],
-                       "message_id": _req_int(act, "message_id"), "rich_message": rm})
-        payload = {"chat_id": base["chat_id"], "message_id": _req_int(act, "message_id"),
-                   "text": str(_req(act, "text"))}
+            return _api("editMessageText", {
+                **addr, "rich_message": rm,
+                **({"reply_markup": markup} if markup else {})})
+        if len(str(act.get("text", ""))) > 30000:
+            raise ValueError("edit text over 30000 chars")
+        payload = {**addr, "text": str(_req(act, "text"))}
         if act.get("parse_mode") in ("HTML", "MarkdownV2", "Markdown"):
             payload["parse_mode"] = act["parse_mode"]
-        return api("editMessageText", payload)
-    if t == "edit_caption":
-        return api("editMessageCaption", {"chat_id": base["chat_id"],
-                   "message_id": _req_int(act, "message_id"),
-                   "caption": _truncate_caption(str(act.get("caption",""))),
-                   **({"caption_entities": act["caption_entities"]} if act.get("caption_entities") else {})})
+        if markup:
+            payload["reply_markup"] = markup
+        return _api("editMessageText", payload)
+    if t in ("approve_join", "decline_join"):
+        # chat_join_request answer: user_id defaults to the queued
+        # request's user; query_id (when present) is preserved in the
+        # request payload for the worker, the API needs chat+user.
+        uid = act.get("user_id") or (req or {}).get("join_user_id") \
+            or (req or {}).get("user_id")
+        if not isinstance(uid, int) or isinstance(uid, bool):
+            raise ValueError(f"{t} needs an integer user_id")
+        method = ("approveChatJoinRequest" if t == "approve_join"
+                  else "declineChatJoinRequest")
+        return _api(method, {"chat_id": target, "user_id": uid})
     if t in ("copy", "forward"):
         from_chat = act.get("from_chat_id") if act.get("from_chat_id") is not None else chat_id
         if not chat_allowed(from_chat):
             return {"ok": False, "description": f"from_chat {from_chat} not in outbound allowlist; blocked"}
         method = "copyMessage" if t == "copy" else "forwardMessage"
-        return api(method, {**base, "from_chat_id": from_chat,
+        return _api(method, {**base, "from_chat_id": from_chat,
                             "message_id": _req_int(act, "message_id")})
     if t == "delete":
-        return api("deleteMessage", {"chat_id": base["chat_id"],
+        return _api("deleteMessage", {"chat_id": base["chat_id"],
                                      "message_id": _req_int(act, "message_id")})
     if t == "pin":
-        return api("pinChatMessage", {"chat_id": base["chat_id"],
+        return _api("pinChatMessage", {"chat_id": base["chat_id"],
                                       "message_id": _req_int(act, "message_id")})
     if t == "unpin":
-        return api("unpinChatMessage", {"chat_id": base["chat_id"],
+        return _api("unpinChatMessage", {"chat_id": base["chat_id"],
                                         "message_id": act.get("message_id")})
     if t in ("rich_draft", "message_draft"):
         rid = (req or {}).get("id") or str(uuid.uuid4())
         return send_rich_draft(base["chat_id"], thread, rid,
                                str(act.get("text", "")), rich_html=act.get("rich_html"),
-                               rich_blocks=act.get("rich_blocks"))
+                               rich_blocks=act.get("rich_blocks"),
+                               should_cancel=should_cancel)
     if t == "media_group":
         items = act.get("items") or act.get("attachments") or []
         if not isinstance(items, list) or not (2 <= len(items) <= 10):
             raise ValueError("media_group needs 2-10 items")
         media = []
         for it in items:
-            if not isinstance(it, dict) or not it.get("file_id"):
+            if not isinstance(it, dict) or not _valid_file_id(it.get("file_id")):
                 raise ValueError("media_group items need file_id (upload via attachments first for local files)")
+            if it.get("type", "photo") not in ("photo", "video", "audio", "document"):
+                raise ValueError("media_group item type unsupported")
+            _validate_caption_entities(it.get("caption_entities"))
             media.append({"type": it.get("type", "photo"), "media": it["file_id"],
-                          **({"caption": _truncate_caption(str(it["caption"]))} if it.get("caption") else {})})
-        return api("sendMediaGroup", {**base, "media": media})
+                          **({"caption": _truncate_caption(str(it["caption"]))} if it.get("caption") else {}),
+                          **({"caption_entities": it["caption_entities"]} if it.get("caption_entities") else {})})
+        return _api("sendMediaGroup", {**base, "media": media})
     if t == "chat_action":
-        return api("sendChatAction", {**base, "action": act.get("action","typing")})
+        if act.get("action", "typing") not in (
+                "typing", "upload_photo", "record_video", "upload_video",
+                "record_voice", "upload_voice", "upload_document",
+                "choose_sticker", "find_location", "record_video_note",
+                "upload_video_note"):
+            raise ValueError("unsupported chat_action")
+        return _api("sendChatAction", {**base, "action": act.get("action","typing")})
     raise ValueError(f"unknown action {t!r}")  # unreachable; ACTION_TYPES gate
 
 
@@ -841,10 +1587,10 @@ _DRAFT_MAX_AGE = 3600  # draft previews live ~30s; mappings older than
 
 
 def _draft_id_for(rid):
-    try:
-        return int(str(rid).replace("-", "")[:8], 16) or 1
-    except Exception:
-        return 1
+    """31-bit draft id from a full SHA-256 of the rid (the old
+    8-hex-digit UUID prefix collided far too easily)."""
+    digest = hashlib.sha256(str(rid).encode()).digest()
+    return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF or 1
 
 
 def _draft_key(chat_id, draft_id):
@@ -854,8 +1600,7 @@ def _draft_key(chat_id, draft_id):
 
 
 def _load_drafts():
-    m = load_json(DRAFTS_PATH, {})
-    return m if isinstance(m, dict) else {}
+    return _load_critical_dict(DRAFTS_PATH, "drafts state")
 
 
 def _draft_entry_rid(entry):
@@ -894,7 +1639,10 @@ def cleanup_drafts(max_age=_DRAFT_MAX_AGE):
         kept = {}
         for k, v in m.items():
             ts = v.get("ts") if isinstance(v, dict) else None
-            if isinstance(ts, (int, float)) and now - ts > max_age:
+            # No/invalid ts = unknown age = expired (retention must
+            # not keep undated state forever).
+            if not isinstance(ts, (int, float)) or isinstance(ts, bool) \
+                    or now - ts > max_age:
                 continue
             kept[k] = v
         if len(kept) != len(m):
@@ -902,7 +1650,8 @@ def cleanup_drafts(max_age=_DRAFT_MAX_AGE):
         return len(m) - len(kept)
 
 
-def send_rich_draft(chat_id, thread, rid, text, rich_html=None, rich_blocks=None):
+def send_rich_draft(chat_id, thread, rid, text, rich_html=None, rich_blocks=None,
+                    should_cancel=None):
     """sendRichMessageDraft: private chats only, ephemeral 30s preview.
     Final answer must still be sent with sendRichMessage. can_stop shows
     Telegram's native Stop button -> stopped_message_generation update."""
@@ -910,8 +1659,8 @@ def send_rich_draft(chat_id, thread, rid, text, rich_html=None, rich_blocks=None
         return {"ok": False, "description": "streaming disabled in config"}
     if not chat_allowed(chat_id) or chat_id not in ALLOW_USERS:
         return {"ok": False, "description": "rich drafts are private-chat only and chat not allowlisted"}
-    if is_cancelled(rid):
-        return {"ok": False, "description": "cancelled"}
+    if is_cancelled(rid) or (should_cancel and should_cancel()):
+        return _cancelled_result()
     draft_id = _draft_id_for(rid)
     rm = ({"html": rich_html} if rich_html else
           {"blocks": rich_blocks} if rich_blocks else
@@ -921,9 +1670,16 @@ def send_rich_draft(chat_id, thread, rid, text, rich_html=None, rich_blocks=None
                "can_stop": bool(CFG.get("draft_can_stop", True))}
     if thread:
         payload["message_thread_id"] = thread
+    # Register BEFORE the api() call: a Stop pressed the instant the
+    # draft appears must find its mapping. On failure the mapping is
+    # removed again (no draft was shown, nothing to stop).
+    register_draft(chat_id, draft_id, rid)
+    if should_cancel and should_cancel():
+        clear_draft_for_request(rid)
+        return _cancelled_result()
     r = api("sendRichMessageDraft", payload, timeout=20)
-    if r.get("ok"):
-        register_draft(chat_id, draft_id, rid)
+    if not r.get("ok"):
+        clear_draft_for_request(rid)
     return r
 
 
@@ -936,18 +1692,25 @@ def handle_stopped_generation(obj):
     draft_id = obj.get("draft_id")
     with lock:
         m = _load_drafts()
-        entry = m.pop(_draft_key(chat.get("id"), draft_id), None)
+        entry = m.get(_draft_key(chat.get("id"), draft_id))
         if entry is None:
-            entry = m.pop(str(draft_id), None)  # legacy pre-composite key
+            entry = m.get(str(draft_id))  # legacy pre-composite key
         rid = _draft_entry_rid(entry)
-        atomic_write(DRAFTS_PATH, m)
     if not rid:
         log(f"stopped generation for unknown draft {draft_id}")
         return False
+    # Tombstone FIRST, delete second: a reply landing between the
+    # two must already see the cancellation.
     add_cancelled([rid])
+    with lock:
+        m = _load_drafts()
+        m.pop(_draft_key(chat.get("id"), draft_id), None)
+        m.pop(str(draft_id), None)
+        atomic_write(DRAFTS_PATH, m)
     for sub, name in (("requests", f"{rid}.json"), ("replies", f"{rid}.json"),
                       ("claims", f"{rid}.claim"), ("drafts", f"{rid}.json")):
         (QUEUE / sub / name).unlink(missing_ok=True)
+    _delete_request_media(rid)
     clear_thinking(rid)
     log(f"generation stopped by user; cancelled {rid}")
     return True
@@ -955,42 +1718,81 @@ def handle_stopped_generation(obj):
 
 def deliver_draft(path):
     rid = path.stem
-    data = load_json(path, None)
+    status, data = _load_delivery_file(path)
+    if status == "fresh":
+        return False  # half-written draft; grace by mtime, then drop
     path.unlink(missing_ok=True)  # drafts are ephemeral; never retry-loop
-    if is_cancelled(rid) or not isinstance(data, dict):
+    if status != "ok" or is_cancelled(rid) or not isinstance(data, dict):
+        if status in ("corrupt", "too_large"):
+            log(f"draft dropped {rid}: {status}")
+        return False
+    pv = data.get("protocol_version")
+    if pv is not None and (not isinstance(pv, int)
+                           or isinstance(pv, bool)
+                           or pv > PROTOCOL_VERSION):
+        log(f"draft dropped {rid}: unsupported protocol_version {pv!r}")
         return False
     req = load_json(QUEUE / "requests" / f"{rid}.json", {})
-    chat_id = data.get("chat_id") or (req.get("chat_id") if isinstance(req, dict) else None)
-    thread = data.get("message_thread_id", req.get("message_thread_id") if isinstance(req, dict) else None)
-    r = send_rich_draft(chat_id, thread, rid, str(data.get("text", "")),
-                        rich_html=data.get("rich_html"), rich_blocks=data.get("rich_blocks"))
+    if not isinstance(req, dict):
+        req = {}
+    if req.get("chat_id") is not None and data.get("chat_id") is not None \
+            and data["chat_id"] != req["chat_id"]:
+        log(f"draft dropped {rid}: chat_id differs from request chat")
+        return False
+    chat_id = data.get("chat_id") or req.get("chat_id")
+    thread = data.get("message_thread_id", req.get("message_thread_id"))
+    text = data.get("text", "")
+    if not isinstance(text, str) or len(text) > 30000:
+        log(f"draft dropped {rid}: invalid/oversized text")
+        return False
+    try:
+        _validate_rich_payload(data, "draft")
+    except ValueError as e:
+        log(f"draft dropped {rid}: {e}")
+        return False
+    r = send_rich_draft(chat_id, thread, rid, text,
+                        rich_html=data.get("rich_html"),
+                        rich_blocks=data.get("rich_blocks"),
+                        should_cancel=lambda: is_cancelled(rid))
     if not r.get("ok"):
         log(f"draft failed {rid}: {scrub(str(r.get('description')))[:160]}")
     return bool(r.get("ok"))
 
 
 def thinking_map():
-    m = load_json(THINKING, {})
-    return m if isinstance(m, dict) else {}
+    return _load_critical_dict(THINKING, "thinking state")
 
 
-def set_thinking(rid, chat_id, msg_id, thread=None):
+def set_thinking(rid, chat_id, msg_id, thread=None,
+                 business_connection_id=None):
     with thinking_lock, lock:
-        m = thinking_map(); m[rid] = {"chat_id": chat_id, "message_id": msg_id,
-                                      "thread": thread}
+        m = thinking_map()
+        m[rid] = {"chat_id": chat_id, "message_id": msg_id,
+                  "thread": thread,
+                  **({"business_connection_id": business_connection_id}
+                     if business_connection_id else {})}
         atomic_write(THINKING, m)
 
-def send_thinking(rid, chat_id, thread=None):
-    # One shared Thinking... per chat+thread; the whole check-send-record
-    # sequence holds thinking_lock so concurrent requests cannot double-post.
+def send_thinking(rid, chat_id, thread=None, business_connection_id=None):
+    # One shared Thinking... per chat+thread+business connection; the
+    # whole check-send-record sequence holds thinking_lock so
+    # concurrent requests cannot double-post. Only conversational
+    # kinds call this (message/album/business/edited/callback-with-
+    # chat); notifications never post a thinking indicator.
     with thinking_lock:
         for info in thinking_map().values():
-            if info.get("chat_id") == chat_id and info.get("thread") == thread:
-                set_thinking(rid, chat_id, info["message_id"], thread)
+            if info.get("chat_id") == chat_id and info.get("thread") == thread \
+                    and info.get("business_connection_id") == business_connection_id:
+                set_thinking(rid, chat_id, info["message_id"], thread,
+                             business_connection_id)
                 return
-        r = send_text(chat_id, CFG["thinking_text"], thread)
-        if r and r.get("ok"):
-            set_thinking(rid, chat_id, r["result"]["message_id"], thread)
+        r = send_text(chat_id, CFG["thinking_text"], thread,
+                      business_connection_id=business_connection_id)
+        result = r.get("result") if isinstance(r, dict) else None
+        if r and r.get("ok") and isinstance(result, dict) \
+                and isinstance(result.get("message_id"), int):
+            set_thinking(rid, chat_id, result["message_id"], thread,
+                         business_connection_id)
 
 
 def clear_thinking(rid):
@@ -1002,10 +1804,50 @@ def clear_thinking(rid):
         atomic_write(THINKING, m)
     if info and not shared:
         api("deleteMessage", {"chat_id": info["chat_id"],
-                              "message_id": info["message_id"]}, timeout=15)
+                              "message_id": info["message_id"],
+                              **({"business_connection_id":
+                                  info["business_connection_id"]}
+                                 if info.get("business_connection_id")
+                                 else {})}, timeout=15)
 
 
 _HISTORY_MAX_LINES = 5000
+
+
+def _history_tail_lines(n, chat_id, thread):
+    """Read only the END of history.jsonl: start with a 64KiB window
+    and double it until *n* matching (chat, thread) entries are in
+    view or the whole file has been read. The common case (recent
+    conversation) never parses the full file. Caller holds
+    _history_lock. Returns raw lines oldest-first."""
+    try:
+        size = HISTORY.stat().st_size
+    except OSError:
+        return []
+    window = 65536
+    while True:
+        start = max(0, size - window)
+        with open(HISTORY, "rb") as f:
+            f.seek(start)
+            raw = f.read()
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        if start > 0 and lines:
+            lines = lines[1:]  # first line may be cut in half
+        if start == 0:
+            return lines
+        matches = 0
+        for x in lines:
+            try:
+                e = json.loads(x)
+            except Exception:
+                continue
+            if isinstance(e, dict) and e.get("chat_id") == chat_id \
+                    and e.get("thread") == thread:
+                matches += 1
+        if matches >= n:
+            return lines
+        window *= 4
 
 
 def history_tail(n=None, chat_id=None, thread=None):
@@ -1015,16 +1857,19 @@ def history_tail(n=None, chat_id=None, thread=None):
     means NO history. history_limit 0 means NO history."""
     if n is None:
         n = CFG.get("history_limit", 4)
-    if not isinstance(n, int) or n <= 0 or chat_id is None:
+    if not isinstance(n, int) or isinstance(n, bool) or n <= 0 or chat_id is None:
         return []
     try:
         out = []
-        for x in HISTORY.read_text(encoding="utf-8").splitlines():
+        with _history_lock:
+            lines = _history_tail_lines(n, chat_id, thread)
+        for x in lines:
             if not x.strip(): continue
             try:
                 e = json.loads(x)
             except Exception:
                 continue
+            if not isinstance(e, dict): continue  # one bad line, not all
             if e.get("chat_id") != chat_id: continue
             if e.get("thread") != thread: continue
             out.append({"role": e.get("role"), "text": e.get("text")})
@@ -1033,11 +1878,50 @@ def history_tail(n=None, chat_id=None, thread=None):
         return []
 
 
+def _rewrite_history(lines):
+    """Replace history.jsonl with *lines* via tmp+fsync+replace in the
+    same directory (never O_TRUNC in place: a crash mid-rotation must
+    not destroy the whole history). Caller holds _history_lock."""
+    tmp = None
+    try:
+        candidate = HISTORY.with_name(f".history.{uuid.uuid4().hex[:8]}.tmp")
+        fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        tmp = candidate
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + ("\n" if lines else ""))
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, HISTORY)
+        tmp = None
+        try:
+            _fsync_dir(HISTORY.parent)
+        except Exception:
+            pass
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def history_add(role, text, chat_id=None, thread=None):
     try:
+        with _history_lock:
+            _history_add_locked(role, text, chat_id, thread)
+    except Exception:
+        pass
+
+
+def _history_add_locked(role, text, chat_id=None, thread=None):
+    try:
         cap = CFG.get("history_char_cap", 600)
+        # history_limit=0 or history_char_cap=0 means store NOTHING
+        # (not "store it but never show it").
+        if CFG.get("history_limit", 4) == 0 or cap == 0:
+            return
+        if not isinstance(cap, int) or isinstance(cap, bool) or cap < 0:
+            cap = 600
+        # Scrub BEFORE truncating: truncating first can cut a secret
+        # in half so the scrub patterns no longer match it.
         line = json.dumps({"ts": int(time.time()), "role": role,
-                           "text": scrub((text or "")[:cap] if isinstance(cap, int) and cap >= 0 else ""),
+                           "text": scrub(text or "")[:cap],
                            "chat_id": chat_id, "thread": thread},
                           ensure_ascii=False) + "\n"
         fd = os.open(HISTORY, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -1048,15 +1932,18 @@ def history_add(role, text, chat_id=None, thread=None):
         if HISTORY.stat().st_size > 1024 * 1024:
             lines = HISTORY.read_text(encoding="utf-8", errors="replace").splitlines()
             if len(lines) > _HISTORY_MAX_LINES:
-                fd = os.open(HISTORY, os.O_WRONLY | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write("\n".join(lines[-(_HISTORY_MAX_LINES // 2):]) + "\n")
+                _rewrite_history(lines[-(_HISTORY_MAX_LINES // 2):])
     except Exception:
         pass
 
 
 def cleanup_history():
     """Apply retention days + total-char cap to history.jsonl atomically."""
+    with _history_lock:
+        return _cleanup_history_locked()
+
+
+def _cleanup_history_locked():
     try:
         if not HISTORY.exists():
             return 0
@@ -1067,8 +1954,15 @@ def cleanup_history():
                 e = json.loads(x)
             except Exception:
                 continue
-            if CFG.get("history_retention_days", 30) and isinstance(e.get("ts"), (int, float)) and e["ts"] < cutoff:
+            if not isinstance(e, dict):
                 continue
+            if CFG.get("history_retention_days", 30):
+                ts = e.get("ts")
+                # Undated/invalid-ts entries expire too: retention
+                # must not keep them forever.
+                if not isinstance(ts, (int, float)) \
+                        or isinstance(ts, bool) or ts < cutoff:
+                    continue
             keep.append(x)
         cap = int(CFG.get("history_max_total_chars", 20000) or 0)
         if cap:
@@ -1079,12 +1973,7 @@ def cleanup_history():
                     break
                 trimmed.append(x)
             keep = list(reversed(trimmed))
-        tmp = HISTORY.with_name(f".history.{uuid.uuid4().hex[:8]}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(keep) + ("\n" if keep else ""))
-            f.flush(); os.fsync(f.fileno())
-        os.replace(tmp, HISTORY)
+        _rewrite_history(keep)
         return len(keep)
     except Exception:
         return 0
@@ -1094,6 +1983,69 @@ _MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".mov",
                ".webm", ".mp3", ".m4a", ".ogg", ".oga", ".opus", ".wav",
                ".pdf", ".txt", ".zip", ".tgs", ".bin"}
 _media_sem = threading.BoundedSemaphore(3)
+# Bounded media work queue: at most _MEDIA_QUEUE_MAX requests wait
+# for the 3 download workers, however many media messages arrive at
+# once. Overflow stays media_pending on disk and the sweeper's
+# recover_media_pending() resubmits it -- threads never pile up.
+_MEDIA_WORKERS = 3
+_MEDIA_QUEUE_MAX = 64
+_MEDIA_DOWNLOAD_DEADLINE = 180  # overall seconds per file (slow-drip cap)
+_media_queue = _queue_mod.Queue(maxsize=_MEDIA_QUEUE_MAX)
+_media_queued = set()
+_media_workers_started = False
+_media_queue_lock = threading.Lock()
+_MEDIA_KINDS = ("photo", "document", "voice", "audio", "video",
+                "animation", "sticker", "video_note")
+_MEDIA_MAX_ATTEMPTS = 5
+_media_inflight = set()
+_media_inflight_lock = threading.Lock()
+
+
+def _media_source(msg):
+    """Durable download descriptor {kind, file_id, file_size} for the
+    first attachment in *msg*, or None. Stored in the placeholder
+    request BEFORE the offset is acked, so a crash during the download
+    can be recovered from disk alone (the in-memory message is gone)."""
+    if not isinstance(msg, dict):
+        return None
+    for kind in _MEDIA_KINDS:
+        obj = msg.get(kind)
+        if not obj:
+            continue
+        if kind == "photo":
+            obj = obj[-1] if isinstance(obj, list) and obj else {}
+        if not isinstance(obj, dict):
+            return {"kind": kind, "file_id": None, "file_size": None}
+        size = obj.get("file_size")
+        return {"kind": kind, "file_id": obj.get("file_id"),
+                "file_size": size if isinstance(size, int)
+                and not isinstance(size, bool) else None}
+    return None
+
+
+def _msg_from_media_source(source):
+    """Rebuild a minimal message dict download_media() can consume
+    from a stored media_source descriptor."""
+    kind = source.get("kind")
+    obj = {"file_id": source.get("file_id"),
+           "file_size": source.get("file_size")}
+    return {kind: [obj] if kind == "photo" else obj}
+
+
+def _claim_media(rid):
+    """In-flight guard: exactly one downloader per request, however
+    many of {download thread, album timer, startup/sweeper recovery}
+    race for it."""
+    with _media_inflight_lock:
+        if rid in _media_inflight:
+            return False
+        _media_inflight.add(rid)
+        return True
+
+
+def _release_media(rid):
+    with _media_inflight_lock:
+        _media_inflight.discard(rid)
 
 
 def download_media(msg, rid):
@@ -1101,9 +2053,9 @@ def download_media(msg, rid):
     Bytes are capped while streaming (declared file_size is not trusted),
     partials are deleted, extension is allowlisted, errors are scrubbed
     (the download URL contains the bot token)."""
-    kinds = ("photo", "document", "voice", "audio", "video", "animation",
-             "sticker", "video_note")
+    kinds = _MEDIA_KINDS
     cap = CFG["max_download_mb"] * 1024 * 1024
+    deadline = time.monotonic() + _MEDIA_DOWNLOAD_DEADLINE
     for kind in kinds:
         obj = msg.get(kind)
         if not obj:
@@ -1116,7 +2068,8 @@ def download_media(msg, rid):
         size = obj.get("file_size") if isinstance(obj.get("file_size"), int) else 0
         if not fid or size > cap:
             return {"kind": kind, "file_id": fid, "too_big": bool(size > cap)}
-        r = api("getFile", {"file_id": fid}, timeout=20)
+        r = api("getFile", {"file_id": fid},
+                timeout=max(1, min(20, int(deadline - time.monotonic()))))
         if not r.get("ok"):
             return {"kind": kind, "file_id": fid,
                     "error": scrub(r.get("description") or "getFile failed")[:150]}
@@ -1131,22 +2084,406 @@ def download_media(msg, rid):
         dest = QUEUE / "media" / f"{rid}{ext}"
         url = f"https://api.telegram.org/file/bot{TOKEN}/{fp}"
         total = 0
+        # Stream to a tmp file in the SAME directory, fsync, then
+        # os.replace: a crash mid-download never leaves a partial file
+        # at the final path, and a retry never truncates a good copy.
+        tmp = None
         try:
-            with _OPENER.open(url, timeout=60) as resp:
-                fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"kind": kind, "file_id": fid,
+                        "error": "media download deadline exceeded"}
+            with _OPENER.open(url, timeout=min(60, remaining)) as resp:
+                # Tighten the socket timeout as the deadline nears so
+                # a slow-drip sender cannot hold a download slot past
+                # the overall deadline one tiny chunk at a time.
+                try:
+                    sock = resp.fp.raw._sock
+                except Exception:
+                    sock = None
+                candidate = dest.with_name(
+                    f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
+                fd = os.open(candidate,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                tmp = candidate
                 with os.fdopen(fd, "wb") as f:
                     while True:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            raise TimeoutError(
+                                "media download deadline exceeded")
+                        if sock is not None:
+                            try:
+                                sock.settimeout(min(60, left))
+                            except Exception:
+                                pass
                         chunk = resp.read(65536)
                         if not chunk: break
                         total += len(chunk)
                         if total > cap:
                             raise ValueError("media exceeds download cap")
                         f.write(chunk)
+                    f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, dest)
+            tmp = None
+            try:
+                _fsync_dir(dest.parent)
+            except Exception:
+                pass
             return {"kind": kind, "file_id": fid, "path": str(dest)}
         except Exception as e:
-            dest.unlink(missing_ok=True)  # never keep partials
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)  # never keep partials
             return {"kind": kind, "file_id": fid, "error": scrub(str(e))[:150]}
     return None
+
+
+def _media_backoff(attempts):
+    return min(300, 5 * 2 ** max(0, attempts - 1))
+
+
+def _valid_media_source(source):
+    return (isinstance(source, dict)
+            and source.get("kind") in _MEDIA_KINDS
+            and isinstance(source.get("file_id"), str)
+            and bool(source.get("file_id")))
+
+
+def _media_worker(rid):
+    try:
+        return _process_media_pending(rid)
+    except Exception as e:
+        log(f"media processing error {rid}: {scrub(str(e))[:160]}")
+        return "error"
+
+
+def _media_queue_worker():
+    while True:
+        rid = _media_queue.get()
+        try:
+            _media_worker(rid)
+        finally:
+            with _media_queue_lock:
+                _media_queued.discard(rid)
+            _media_queue.task_done()
+
+
+def submit_media(rid):
+    """Schedule a media download on the bounded worker pool. Returns
+    True if scheduled (or already scheduled), False if the waiting
+    queue is full -- the request then stays media_pending on disk
+    for the sweeper to resubmit, instead of spawning a thread."""
+    global _media_workers_started
+    with _media_queue_lock:
+        if rid in _media_queued:
+            return True
+        if not _media_workers_started:
+            _media_workers_started = True
+            for i in range(_MEDIA_WORKERS):
+                threading.Thread(target=_media_queue_worker, daemon=True,
+                                 name=f"media-worker-{i}").start()
+        try:
+            _media_queue.put_nowait(rid)
+        except _queue_mod.Full:
+            log(f"media queue full ({_MEDIA_QUEUE_MAX} waiting); "
+                f"{rid} stays media_pending for the sweeper")
+            return False
+        _media_queued.add(rid)
+        return True
+
+
+def _process_media_pending(rid, now=None):
+    """Download/recover one media_pending request from its durable
+    manifest (media_source / album_items[].media_source).
+
+    Exactly one downloader runs per rid (in-flight claim). Cancelled
+    requests and requests that already have a reply are left untouched.
+    Attempts are persisted BEFORE downloading, so a crash mid-download
+    still counts; after _MEDIA_MAX_ATTEMPTS the request reaches a
+    terminal media-error state (media_pending=False) instead of
+    pending forever. A legacy placeholder without a file_id is
+    terminal immediately. One failed album member records its own
+    error and never discards the members that succeeded."""
+    if not _claim_media(rid):
+        return "inflight"
+    try:
+        return _process_media_pending_claimed(rid, now)
+    finally:
+        _release_media(rid)
+
+
+def _process_media_pending_claimed(rid, now=None):
+    now = time.time() if now is None else now
+    path = QUEUE / "requests" / f"{rid}.json"
+    with lock:
+        req = load_json(path, None)
+        if not isinstance(req, dict) or not req.get("media_pending"):
+            return "gone"
+        if is_cancelled(rid) or (QUEUE / "replies" / f"{rid}.json").exists():
+            return "untouched"
+        next_try = req.get("media_next_try")
+        if isinstance(next_try, (int, float)) and next_try > now:
+            return "backoff"
+        attempts = req.get("media_attempts")
+        attempts = attempts if isinstance(attempts, int) \
+            and not isinstance(attempts, bool) and attempts >= 0 else 0
+        album_items = req.get("album_items")
+        is_album = isinstance(album_items, list) and bool(album_items)
+        if is_album:
+            album_items = sorted(
+                [a for a in album_items if isinstance(a, dict)],
+                key=lambda a: a.get("message_id")
+                if isinstance(a.get("message_id"), int) else 1 << 62)
+        source = req.get("media_source")
+        # Already-resolved media with a stale pending flag: just clear it.
+        if not is_album and isinstance(req.get("media"), dict) \
+                and req["media"].get("path"):
+            req["media_pending"] = False
+            req["media_next_try"] = 0
+            atomic_write(path, req)
+            return "done"
+        if attempts >= _MEDIA_MAX_ATTEMPTS:
+            err = f"media download failed after {attempts} attempts"
+            if is_album:
+                existing = {it.get("message_id"): it
+                            for it in req.get("media_items") or []
+                            if isinstance(it, dict)}
+                items = []
+                for a in album_items:
+                    it = existing.get(a.get("message_id"))
+                    if not (isinstance(it, dict)
+                            and (it.get("path") or it.get("too_big"))):
+                        src = a.get("media_source") or {}
+                        it = {"kind": src.get("kind") or "media",
+                              "file_id": src.get("file_id"),
+                              "message_id": a.get("message_id"),
+                              "caption": a.get("caption") or "",
+                              "error": err}
+                    items.append(it)
+                req["media_items"] = items
+                req["media"] = items[0] if items else None
+                req["album_items"] = album_items
+            else:
+                src = source if isinstance(source, dict) else {}
+                req["media"] = {"kind": src.get("kind") or "media",
+                                "file_id": src.get("file_id"),
+                                "error": err}
+            req["media_pending"] = False
+            req["media_next_try"] = 0
+            req["media_error"] = err
+            atomic_write(path, req)
+            log(f"media terminal error {rid}: {err}")
+            return "terminal"
+        if not is_album and not _valid_media_source(source):
+            err = ("media source missing (legacy placeholder without "
+                   "file_id); cannot recover download")
+            src = source if isinstance(source, dict) else {}
+            req["media"] = {"kind": src.get("kind") or "media",
+                            "file_id": src.get("file_id"), "error": err}
+            req["media_pending"] = False
+            req["media_next_try"] = 0
+            req["media_error"] = err
+            atomic_write(path, req)
+            log(f"media terminal error {rid}: {err}")
+            return "terminal"
+        attempts += 1
+        req["media_attempts"] = attempts
+        # Crash guard: if we die during the download, recovery waits
+        # out this backoff instead of crash-looping on the same file.
+        req["media_next_try"] = now + _media_backoff(attempts)
+        if is_album:
+            req["album_items"] = album_items
+        atomic_write(path, req)
+        snapshot = dict(req)
+    # Download outside the lock; the in-flight claim excludes rivals.
+    if is_album:
+        existing = {}
+        for it in snapshot.get("media_items") or []:
+            if isinstance(it, dict) and isinstance(it.get("message_id"), int):
+                existing[it["message_id"]] = it
+        items = []
+        with _media_sem:
+            for i, a in enumerate(album_items):
+                src = a.get("media_source")
+                prev = existing.get(a.get("message_id"))
+                if isinstance(prev, dict) and prev.get("too_big"):
+                    items.append(prev)
+                    continue
+                if isinstance(prev, dict) and prev.get("path") \
+                        and Path(prev["path"]).exists():
+                    items.append(prev)  # keep earlier successes
+                    continue
+                if not _valid_media_source(src):
+                    items.append({
+                        "kind": (src or {}).get("kind") or "media",
+                        "file_id": (src or {}).get("file_id"),
+                        "message_id": a.get("message_id"),
+                        "caption": a.get("caption") or "",
+                        "error": "media source missing (legacy album "
+                                 "item without file_id); cannot recover",
+                        "terminal": True})
+                    continue
+                try:
+                    item = download_media(_msg_from_media_source(src),
+                                          f"{rid}-{i}")
+                except Exception as e:
+                    item = {"kind": src.get("kind"),
+                            "file_id": src.get("file_id"),
+                            "error": scrub(str(e))[:150]}
+                if not isinstance(item, dict):
+                    item = {"kind": src.get("kind"),
+                            "file_id": src.get("file_id"),
+                            "error": "download returned no result"}
+                item = dict(item)
+                item["message_id"] = a.get("message_id")
+                item["caption"] = a.get("caption") or ""
+                items.append(item)
+    else:
+        with _media_sem:
+            try:
+                item = download_media(_msg_from_media_source(source), rid)
+            except Exception as e:
+                item = {"kind": source.get("kind"),
+                        "file_id": source.get("file_id"),
+                        "error": scrub(str(e))[:150]}
+        if not isinstance(item, dict):
+            item = {"kind": source.get("kind"),
+                    "file_id": source.get("file_id"),
+                    "error": "download returned no result"}
+        items = [item]
+    with lock:
+        latest = load_json(path, None)
+        if not isinstance(latest, dict) or not latest.get("media_pending"):
+            return "gone"
+        if is_cancelled(rid) or (QUEUE / "replies" / f"{rid}.json").exists():
+            return "untouched"
+        latest["media_attempts"] = attempts
+        if is_album:
+            latest_items = latest.get("album_items")
+            processed_ids = {a.get("message_id") for a in album_items}
+            grew = isinstance(latest_items, list) and any(
+                isinstance(a, dict)
+                and a.get("message_id") not in processed_ids
+                for a in latest_items)
+            if not grew:
+                latest["album_items"] = album_items
+            latest["media_items"] = items
+            latest["media"] = items[0] if items else None
+            captions = [a.get("caption") for a in album_items
+                        if a.get("caption")]
+            if captions:
+                latest["text"] = "\n".join(captions)
+        else:
+            grew = False
+            latest["media"] = items[0]
+        retryable = [it for it in items
+                     if it.get("error") and not it.get("terminal")]
+        errors = [it for it in items if it.get("error")]
+        if grew:
+            # New album members arrived during the download; stay
+            # pending so the timer/sweeper processes the full album.
+            latest["media_pending"] = True
+            latest["media_next_try"] = now
+            status = "pending"
+        elif retryable and attempts < _MEDIA_MAX_ATTEMPTS:
+            latest["media_pending"] = True
+            latest["media_next_try"] = now + _media_backoff(attempts)
+            status = "pending"
+        else:
+            latest["media_pending"] = False
+            latest["media_next_try"] = 0
+            status = "terminal" if errors else "done"
+        if errors:
+            latest["media_error"] = scrub(
+                str(errors[0].get("error")))[:200]
+        else:
+            latest.pop("media_error", None)
+        atomic_write(path, latest)
+    log(f"media {status} {rid} attempt={attempts}")
+    return status
+
+
+def recover_media_pending(now=None, inline=False):
+    """Scan requests/ for media_pending placeholders and resume their
+    downloads from the durable manifest. Called at startup (after the
+    instance lock) and periodically from the reply_loop sweeper, so a
+    crash during a download or during album collection is recovered
+    instead of pending forever. Albums still collecting in memory are
+    left to their debounce timer; a recovered album is re-registered
+    with a fresh debounce timer so members redelivered after a restart
+    can still join it. Returns how many were scheduled/processed."""
+    now = time.time() if now is None else now
+    scheduled = 0
+    try:
+        paths = sorted((QUEUE / "requests").glob("*.json"))
+    except Exception:
+        return 0
+    for path in paths:
+        rid = path.stem
+        req = load_json(path, None)
+        if not isinstance(req, dict) or not req.get("media_pending"):
+            continue
+        if is_cancelled(rid) or (QUEUE / "replies" / f"{rid}.json").exists():
+            continue
+        next_try = req.get("media_next_try")
+        if isinstance(next_try, (int, float)) and next_try > now:
+            continue
+        album_items = req.get("album_items")
+        is_album = isinstance(album_items, list) and bool(album_items)
+        if is_album and not inline:
+            with _albums_lock:
+                active = any(alb.get("rid") == rid
+                             for alb in _albums.values())
+                key = (req.get("chat_id"), req.get("message_thread_id"),
+                       req.get("media_group_id"))
+                key_busy = key in _albums and not active
+                if not active and not key_busy:
+                    alb = {"rid": rid, "generation": 1, "timer": None,
+                           "msgs": [{"message_id": a.get("message_id"),
+                                     "caption": a.get("caption") or "",
+                                     "media_group_id":
+                                         req.get("media_group_id"),
+                                     "media_source": a.get("media_source"),
+                                     "update_id": a.get("update_id")}
+                                    for a in album_items
+                                    if isinstance(a, dict)]}
+                    timer = threading.Timer(
+                        CFG.get("album_debounce_ms", 1200) / 1000,
+                        _flush_album, args=(key, 1),
+                        kwargs={"wait": False})
+                    timer.daemon = True
+                    alb["timer"] = timer
+                    _albums[key] = alb
+            if active:
+                continue
+            if not key_busy:
+                timer.start()
+                scheduled += 1
+                continue
+        if inline:
+            scheduled += 1
+            _media_worker(rid)
+        elif submit_media(rid):
+            scheduled += 1
+    return scheduled
+
+
+def _delete_request_media(rid):
+    """Delete a request's downloaded media (delivery/cancel/stop):
+    conversation attachments must not linger until the TTL sweep.
+    Matches <rid>.<ext> and album members <rid>-<i>.<ext> only."""
+    if not rid:
+        return 0
+    removed = 0
+    try:
+        for f in (QUEUE / "media").glob(f"{rid}*"):
+            rest = f.name[len(str(rid)):]
+            if rest[:1] in (".", "-"):
+                f.unlink(missing_ok=True)
+                removed += 1
+    except Exception:
+        pass
+    return removed
 
 
 def cleanup_media(ttl_days=7):
@@ -1192,14 +2529,46 @@ def cleanup_failed(ttl_days=7):
 
 # --- /cancel tombstones: persisted so in-flight workers/media threads
 # cannot resurrect cancelled work after a restart. ---------------------
+_CANCELLED_MARKER = BRIDGE / "cancelled.json.corrupt_marker"
+_CANCELLED_KEEP = 500
+_CANCELLED_MIN_AGE = 86400  # a tombstone younger than 24h is never evicted
+
+
 def _load_cancelled():
-    m = load_json(CANCELLED_PATH, {})
-    return m if isinstance(m, dict) else {}
+    """Load tombstones. A corrupt file is quarantined AND a marker is
+    left behind: while the marker exists is_cancelled() fails CLOSED
+    (everything counts as cancelled) instead of silently forgetting
+    every cancellation. The operator inspects the quarantined file,
+    restores what they can into cancelled.json, then deletes
+    cancelled.json.corrupt_marker to resume delivery."""
+    with lock:
+        status, value = load_json_status(CANCELLED_PATH, {})
+        if status == "ok" and isinstance(value, dict):
+            return value
+        if status == "missing":
+            return {}
+        _quarantine_file(CANCELLED_PATH, "cancelled state")
+        try:
+            fd = os.open(_CANCELLED_MARKER,
+                         os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("cancelled.json was corrupt and quarantined; "
+                        "delivery is fail-closed until the operator "
+                        "inspects it and deletes this marker.\n")
+        except Exception:
+            pass
+        log("WARNING: cancelled state corrupt; FAIL-CLOSED (all "
+            "delivery suppressed) until cancelled.json.corrupt_marker "
+            "is removed by the operator")
+        return {}
 
 
 def is_cancelled(rid):
     with lock:
-        return rid in _load_cancelled()
+        cancelled = _load_cancelled()  # quarantines + marks corruption
+        if _CANCELLED_MARKER.exists():
+            return True  # fail closed until the operator clears it
+        return rid in cancelled
 
 
 def add_cancelled(rids):
@@ -1211,42 +2580,54 @@ def add_cancelled(rids):
         now = int(time.time())
         for r in rids:
             m[r] = now
-        if len(m) > 500:  # capped: keep newest 500
-            m = dict(sorted(m.items(), key=lambda kv: kv[1])[-500:])
+        if len(m) > _CANCELLED_KEEP:
+            # Evict ONLY tombstones older than 24h (or undated legacy
+            # entries), oldest first. If everything is fresh the cap
+            # is exceeded temporarily -- evicting a live tombstone
+            # would resurrect cancelled work, which is worse.
+            def _ts(kv):
+                v = kv[1]
+                return v if isinstance(v, (int, float)) \
+                    and not isinstance(v, bool) else 0
+            for k, v in sorted(m.items(), key=_ts):
+                if len(m) <= _CANCELLED_KEEP:
+                    break
+                if now - _ts((k, v)) > _CANCELLED_MIN_AGE:
+                    del m[k]
         atomic_write(CANCELLED_PATH, m)
 
 
-
-
 def cancel_all(chat_id, thread=None):
-    """Hard stop for a chat (or one thread): tombstone request ids, remove
-    requests/replies/claims AND outbound files for the chat."""
+    """Hard stop for a chat (or one thread): collect ids, tombstone
+    them FIRST, only then delete requests/replies/claims/outbound --
+    a reply landing mid-cancel must already see the tombstone."""
     n, ids = 0, []
     def matches(data):
         return (isinstance(data, dict) and data.get("chat_id") == chat_id
                 and (thread is None or data.get("message_thread_id") == thread))
+    request_ids, reply_ids, outbound_ids = [], [], []
     for req in list((QUEUE / "requests").glob("*.json")):
         if matches(load_json(req, {})):
-            ids.append(req.stem)
-            req.unlink(missing_ok=True)
-            (QUEUE / "replies" / f"{req.stem}.json").unlink(missing_ok=True)
-            (QUEUE / "claims" / f"{req.stem}.claim").unlink(missing_ok=True)
-            clear_thinking(req.stem)
-            n += 1
+            request_ids.append(req.stem)
     for rep in list((QUEUE / "replies").glob("*.json")):  # orphan replies
         if matches(load_json(rep, {})):
-            ids.append(rep.stem)
-            rep.unlink(missing_ok=True)
-            (QUEUE / "claims" / f"{rep.stem}.claim").unlink(missing_ok=True)
-            clear_thinking(rep.stem)
+            reply_ids.append(rep.stem)
     for out in list((QUEUE / "outbound").glob("*.json")):
         if matches(load_json(out, {})):
-            ids.append(out.stem)
-            out.unlink(missing_ok=True)
-            n += 1
-    add_cancelled(ids)
+            outbound_ids.append(out.stem)
+    ids = list(dict.fromkeys(request_ids + reply_ids + outbound_ids))
+    n = len(request_ids) + len(outbound_ids)
+    add_cancelled(ids)  # tombstones before any deletion (race-free)
     for rid in ids:
+        for sub, name in (("requests", f"{rid}.json"),
+                          ("replies", f"{rid}.json"),
+                          ("claims", f"{rid}.claim"),
+                          ("drafts", f"{rid}.json"),
+                          ("outbound", f"{rid}.json")):
+            (QUEUE / sub / name).unlink(missing_ok=True)
+        clear_thinking(rid)
         clear_draft_for_request(rid)
+        _delete_request_media(rid)
     with _albums_lock:
         for key in [k for k, v in _albums.items() if v["rid"] in ids]:
             if _albums[key].get("timer"):
@@ -1294,23 +2675,75 @@ def register_commands():
 
 
 def status_text():
+    """Human /status, read from status.json (the same file the hook /
+    keepalive judge staleness by). Stale is reported as stale, never
+    dressed up as healthy. Falls back to the legacy heartbeat file
+    when no status.json exists yet."""
     def count(d, pat="*.json"):
         try: return len(list((QUEUE / d).glob(pat)))
         except Exception: return 0
+    now = time.time()
+    snap = _read_status()
+    if snap is not None:
+        beats = snap.get("heartbeats") or {}
+        thresholds = snap.get("heartbeat_thresholds") or _HEARTBEAT_THRESHOLDS
+        stale = [name for name, th in thresholds.items()
+                 if not isinstance(beats.get(name), (int, float))
+                 or now - beats[name] > th]
+        ages = ", ".join(
+            f"{name} {int(now - beats[name])}s ago"
+            if isinstance(beats.get(name), (int, float))
+            else f"{name} unknown"
+            for name in ("poller", "delivery", "sweeper"))
+        state = snap.get("state") or ("stale" if stale else "healthy")
+        if stale and state == "healthy":
+            state = "stale"
+        counts = snap.get("counts") or {}
+        lines = ["Bridge status",
+                 f"state: {state}"
+                 + (f" (stale: {', '.join(stale)})" if stale else ""),
+                 f"daemon heartbeat: {ages}",
+                 f"version: {snap.get('version')} pid: {snap.get('pid')} "
+                 f"uptime: {snap.get('uptime_s')}s offset: {snap.get('offset')}"]
+        last_ok = snap.get("last_poll_ok_at")
+        lines.append("last successful poll: "
+                     + (f"{int(now - last_ok)}s ago"
+                        if isinstance(last_ok, (int, float)) else "never"))
+        err = snap.get("last_poll_error")
+        if isinstance(err, dict) and err.get("description"):
+            lines.append(f"last poll error: {scrub(str(err['description']))[:120]}")
+        if snap.get("fatal_error"):
+            lines.append(f"fatal error: {scrub(str(snap['fatal_error']))[:160]}")
+        lines += [
+            f"queued requests: {counts.get('pending', count('requests'))}",
+            f"active claims/workers: {counts.get('processing', count('claims', '*.claim'))}/{CFG.get('max_workers', 2)}",
+            f"replies pending: {counts.get('replies', count('replies'))}",
+            f"outbound pending: {counts.get('outbound', count('outbound'))}",
+            f"media pending: {counts.get('media_pending', 0)} "
+            f"(albums: {counts.get('album_pending', 0)}), "
+            f"retrying: {counts.get('retry', 0)}",
+            f"oldest queued request: "
+            + (f"{counts['oldest_request_age_s']}s old"
+               if counts.get("oldest_request_age_s") is not None else "none"),
+            f"failed: {counts.get('failed', count('failed'))}",
+            f"dead-letter updates: {counts.get('dead_letter', count('failed', 'update-*.json'))}",
+            f"lease: {CFG.get('lease_seconds', 300)}s, hook: {CFG.get('hook_interval_seconds', 5)}s"]
+        return "\n".join(lines)
     hb = None
     try: hb = int((BRIDGE / "heartbeat").read_text().strip())
     except Exception: pass
-    age = max(0, int(time.time()) - hb) if hb else None
+    age = max(0, int(now) - hb) if hb else None
     claims = count("claims", "*.claim")
     return ("Bridge status\n"
+            f"state: {'unknown (no status.json yet)' if age is None else 'unknown (legacy heartbeat only)'}\n"
             f"daemon heartbeat: {'%ss ago' % age if age is not None else 'unknown'}\n"
             f"queued requests: {count('requests')}\n"
             f"active claims/workers: {claims}/{CFG.get('max_workers', 2)}\n"
             f"replies pending: {count('replies')}\n"
             f"outbound pending: {count('outbound')}\n"
             f"failed: {count('failed')}\n"
+            f"dead-letter updates: {count('failed', 'update-*.json')}\n"
             f"lease: {CFG.get('lease_seconds', 300)}s, hook: {CFG.get('hook_interval_seconds', 5)}s")
-
 
 RICH_FORMAT_INSTRUCTION = (
     "This is a /rich request: rewrite only the formatting and structure of "
@@ -1353,7 +2786,43 @@ def _rich_source(msg, text, cap=12000):
     return (src[:cap] if truncated else src), truncated
 
 
-def handle_message(msg):
+def _valid_update_id(uid):
+    return isinstance(uid, int) and not isinstance(uid, bool) and uid >= 0
+
+
+def _rid_for_update(uid):
+    """Deterministic request id for an update-derived request. A crash
+    between writing the request and persisting the offset makes
+    Telegram redeliver the update; the same rid lets dedup recognise
+    it instead of queueing a duplicate. Albums use the first item's
+    update_id."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL,
+                          f"telegram-muse-bridge:update:{uid}"))
+
+
+def _request_seen(rid):
+    """True if this rid already exists anywhere in the queue lifecycle
+    or was cancelled: a redelivered update must not resurrect it."""
+    if is_cancelled(rid):
+        return True
+    return any((QUEUE / sub / name).exists() for sub, name in
+               (("requests", f"{rid}.json"), ("replies", f"{rid}.json"),
+                ("claims", f"{rid}.claim"), ("failed", f"{rid}.json")))
+
+
+def _new_rid(update_id):
+    return _rid_for_update(update_id) if _valid_update_id(update_id) \
+        else str(uuid.uuid4())
+
+
+def handle_message(msg, update_id=None, business_connection_id=None):
+    """Handle one message. Request-creating paths dedup by the
+    deterministic rid for update_id. Commands that create no request
+    (/start, /help, /status, /cancel) cannot dedup that way: in the
+    crash window between answering and persisting the offset, a
+    redelivered command simply runs again (a repeated greeting/status,
+    or /cancel finding an already-empty queue). /rich queues a
+    request, so it dedups like any other request."""
     chat = msg.get("chat") or {}
     sender = msg.get("from") or {}
     chat_id, user_id = chat.get("id"), sender.get("id")
@@ -1373,10 +2842,12 @@ def handle_message(msg):
     if cmd == "/cancel":
         n = cancel_all(chat_id, thread)
         send_text(chat_id, _t("cancelled", n=n) if n else _t("queue_empty"),
-                  thread, msg.get("message_id"))
+                  thread, msg.get("message_id"),
+                  business_connection_id=business_connection_id)
         return
     if cmd == "/start":
-        send_text(chat_id, _t("start"), thread)
+        send_text(chat_id, _t("start"), thread,
+                  business_connection_id=business_connection_id)
         return
     if cmd == "/help":
         lines = ["Hi \U0001f44b",
@@ -1384,10 +2855,12 @@ def handle_message(msg):
                  "/status bridge status",
                  "/cancel cancel the queue",
                  "/rich reformat text as Rich (text after it, or reply)"]
-        send_text(chat_id, chr(10).join(lines), thread)
+        send_text(chat_id, chr(10).join(lines), thread,
+                  business_connection_id=business_connection_id)
         return
     if cmd == "/status":
-        send_text(chat_id, status_text(), thread)
+        send_text(chat_id, status_text(), thread,
+                  business_connection_id=business_connection_id)
         return
     if cmd == "/rich":
         # Actually rich-format from the content itself,
@@ -1396,9 +2869,10 @@ def handle_message(msg):
         # only when the command is tapped.
         src, truncated = _rich_source(msg, text)
         if not src:
-            send_text(chat_id, _t("rich_hint"), thread, msg.get("message_id"))
+            send_text(chat_id, _t("rich_hint"), thread, msg.get("message_id"),
+                      business_connection_id=business_connection_id)
             return
-        rid = str(uuid.uuid4())
+        rid = _new_rid(update_id)
         note = ("\n\n[Note: the source text was truncated to 12000 characters.]"
                 if truncated else "")
         req_text = ("Rewrite this text in formatting and structure only, in the "
@@ -1407,141 +2881,247 @@ def handle_message(msg):
         _queue_request(msg, rid, None, extra_instruction=RICH_FORMAT_INSTRUCTION,
                        text_override=req_text, kind="rich_format",
                        extra_fields={"rich_format": True,
-                                     "source_truncated": truncated})
+                                     "source_truncated": truncated,
+                                     **({"business_connection_id":
+                                         business_connection_id}
+                                        if business_connection_id else {})},
+                       update_id=update_id)
         return
     if has_media and msg.get("media_group_id"):
-        handle_album_message(msg)
+        handle_album_message(msg, update_id=update_id,
+                             business_connection_id=business_connection_id)
         return
-    rid = str(uuid.uuid4())
+    rid = _new_rid(update_id)
     if has_media:
         # Durable placeholder FIRST (offset is acked only after this write),
         # then a bounded download thread updates the same request file.
         # media_pending tells the worker/hook the download is still running.
         if _queue_request(msg, rid, {"kind": "pending", "downloading": True},
-                          extra_fields={"media_pending": True}):
-            threading.Thread(target=_queue_with_media, args=(msg, rid),
-                             daemon=True).start()
+                          extra_fields={"media_pending": True,
+                                        "media_source": _media_source(msg),
+                                        "media_attempts": 0,
+                                        "media_next_try": 0,
+                                        **({"business_connection_id":
+                                            business_connection_id}
+                                           if business_connection_id
+                                           else {})},
+                          update_id=update_id):
+            _queue_with_media(msg, rid)
         return
-    _queue_request(msg, rid, None)
+    _queue_request(msg, rid, None, update_id=update_id,
+                   extra_fields=({"business_connection_id":
+                                  business_connection_id}
+                                 if business_connection_id else None),
+                   kind="business_message" if business_connection_id
+                   else None)
 
 
 _albums = {}
 _albums_lock = threading.Lock()
+_album_manifest_lock = threading.Lock()
 
 
 def _album_summary(msg):
     kinds = [k for k in ("photo","video","voice","audio","document","animation",
              "sticker","video_note") if k in msg]
-    return {"message_id": msg.get("message_id"), "caption": msg.get("caption") or "",
-            "input_kinds": kinds, "media_group_id": msg.get("media_group_id")}
+    source = msg.get("media_source")
+    if not isinstance(source, dict):
+        source = _media_source(msg)
+    if not kinds and isinstance(source, dict) and source.get("kind"):
+        kinds = [source["kind"]]
+    return {"message_id": msg.get("message_id"),
+            "caption": msg.get("caption") or "",
+            "input_kinds": kinds,
+            "media_group_id": msg.get("media_group_id"),
+            "media_source": source,
+            "update_id": msg.get("_update_id", msg.get("update_id"))}
 
 
-def _flush_album(key):
-    with _albums_lock:
-        alb = _albums.pop(key, None)
-    if not alb:
-        return
-    rid, msgs = alb["rid"], alb["msgs"]
-    if is_cancelled(rid):
-        return
-    items = []
-    with _media_sem:
-        for i, m in enumerate(msgs):
-            try:
-                items.append(download_media(m, f"{rid}-{i}"))
-            except Exception as e:
-                items.append({"kind": "media", "error": scrub(str(e))[:150]})
-    path = QUEUE / "requests" / f"{rid}.json"
-    with lock:
-        if is_cancelled(rid) or not path.exists():
-            return
-        req = load_json(path, None)
-        if not isinstance(req, dict):
-            return
-        req["media_items"] = items
-        req["media"] = items[0] if items else None
-        req["media_pending"] = False
-        captions = [m.get("caption") for m in msgs if m.get("caption")]
-        if captions and not req.get("text"):
-            req["text"] = "\n".join(captions)
-        atomic_write(path, req)
-    log(f"album ready {rid} items={len(items)}")
-
-
-def handle_album_message(msg):
-    """Aggregate a media_group into ONE logical request. The placeholder
-    request is durable before the update offset is acked; a debounce timer
-    flushes after album_debounce_ms of quiet (or album_max_items)."""
-    chat = msg.get("chat") or {}
-    key = (chat.get("id"), msg.get("message_thread_id"), msg.get("media_group_id"))
+def _flush_album(key, generation=None, wait=True):
+    """Debounce-timer callback. The generation guard makes a timer
+    that was cancelled/replaced by a newer item harmless even if its
+    callback was already running: only the current generation may
+    pop and flush the album, so an album never flushes early and
+    splits into two requests."""
     with _albums_lock:
         alb = _albums.get(key)
         if alb is None:
-            rid = str(uuid.uuid4())
-            alb = {"rid": rid, "msgs": [msg], "timer": None}
-            _albums[key] = alb
-            first = True
-        else:
-            alb["msgs"].append(msg)
-            first = False
-        if alb.get("timer"):
-            alb["timer"].cancel()
-        full = len(alb["msgs"]) >= int(CFG.get("album_max_items", 10))
-        timer = threading.Timer(0 if full else CFG.get("album_debounce_ms", 1200) / 1000,
-                                _flush_album, args=(key,))
-        timer.daemon = True
-        alb["timer"] = timer
-        rid = alb["rid"]; summaries = [_album_summary(m) for m in alb["msgs"]]
-    if first:
-        _queue_request(msg, rid, {"kind": "album", "downloading": True},
-                       kind="album",
-                       extra_fields={"media_pending": True,
-                                     "album_items": summaries,
-                                     "media_items": []})
+            return
+        if generation is not None and alb.get("generation") != generation:
+            return
+        _albums.pop(key, None)
+        rid = alb["rid"]
+    if is_cancelled(rid):
+        return
+    # Timer callbacks submit to the bounded media pool (wait=False)
+    # so album timers never pile up waiting on downloads; direct
+    # callers may process synchronously.
+    if wait:
+        _media_worker(rid)
     else:
-        path = QUEUE / "requests" / f"{rid}.json"
-        with lock:
-            req = load_json(path, None)
-            if isinstance(req, dict) and not is_cancelled(rid):
+        submit_media(rid)
+
+
+def _find_album_request(chat_id, thread, group):
+    """Existing album request for this group, preferring a still-pending
+    one. Lets a restarted daemon adopt the durable manifest instead of
+    creating a second album request for redelivered/late members."""
+    candidates = []
+    try:
+        paths = sorted((QUEUE / "requests").glob("*.json"))
+    except Exception:
+        return None
+    for path in paths:
+        req = load_json(path, None)
+        if not isinstance(req, dict):
+            continue
+        if req.get("media_group_id") != group:
+            continue
+        if req.get("chat_id") != chat_id \
+                or req.get("message_thread_id") != thread:
+            continue
+        if not isinstance(req.get("album_items"), list):
+            continue
+        candidates.append((path.stem, req))
+    if not candidates:
+        return None
+    # A group split by album_max_items has several requests; a late or
+    # redelivered member belongs to the most recent pending one.
+    candidates.sort(key=lambda c: str(c[1].get("created_at") or ""))
+    for rid, req in reversed(candidates):
+        if req.get("media_pending"):
+            return rid, req
+    return candidates[-1]
+
+
+def handle_album_message(msg, update_id=None,
+                         business_connection_id=None):
+    """Aggregate a media_group into ONE logical request. The placeholder
+    manifest (album_items with each member's media_source and caption)
+    is durable before the update offset is acked, and is rewritten for
+    every member, so recovery can rebuild the album from disk alone.
+    Members dedup by message_id; a generation-guarded debounce timer
+    flushes after album_debounce_ms of quiet (or album_max_items)."""
+    chat = msg.get("chat") or {}
+    chat_id, thread = chat.get("id"), msg.get("message_thread_id")
+    group = msg.get("media_group_id")
+    key = (chat_id, thread, group)
+    message_id = msg.get("message_id")
+    with _album_manifest_lock:
+        with _albums_lock:
+            alb = _albums.get(key)
+        first = False
+        if alb is None:
+            found = _find_album_request(chat_id, thread, group)
+            if found is not None:
+                rid, req = found
+                known = {a.get("message_id") for a in req["album_items"]
+                         if isinstance(a, dict)}
+                if not req.get("media_pending"):
+                    if message_id in known:
+                        return rid  # redelivery of a finished album
+                    found = None  # genuinely new album, same group id
+                else:
+                    alb = {"rid": rid, "generation": 0, "timer": None,
+                           "msgs": [{"message_id": a.get("message_id"),
+                                     "caption": a.get("caption") or "",
+                                     "media_group_id": group,
+                                     "media_source": a.get("media_source"),
+                                     "update_id": a.get("update_id")}
+                                    for a in req["album_items"]
+                                    if isinstance(a, dict)]}
+                    with _albums_lock:
+                        _albums[key] = alb
+            if alb is None:
+                rid = _new_rid(update_id)
+                alb = {"rid": rid, "msgs": [], "timer": None,
+                       "generation": 0}
+                with _albums_lock:
+                    _albums[key] = alb
+                first = True
+        rid = alb["rid"]
+        if isinstance(message_id, int) and any(
+                m.get("message_id") == message_id for m in alb["msgs"]):
+            # Duplicate member: no manifest change, no timer reset.
+            # (An adopted album may still need its flush timer armed.)
+            if alb.get("timer") is None:
+                _arm_album_timer(key, alb)
+            return rid
+        entry = dict(msg)
+        entry["_update_id"] = update_id
+        alb["msgs"].append(entry)
+        summaries = sorted(
+            (_album_summary(m) for m in alb["msgs"]),
+            key=lambda a: a["message_id"]
+            if isinstance(a["message_id"], int) else 1 << 62)
+        if first:
+            ok = _queue_request(
+                msg, rid, {"kind": "album", "downloading": True},
+                kind="album",
+                extra_fields={"media_pending": True,
+                              "album_items": summaries,
+                              "media_items": [],
+                              "media_attempts": 0, "media_next_try": 0,
+                              **({"business_connection_id":
+                                  business_connection_id}
+                                 if business_connection_id else {})},
+                update_id=update_id)
+            if not ok:
+                with _albums_lock:
+                    _albums.pop(key, None)
+                return rid
+        else:
+            path = QUEUE / "requests" / f"{rid}.json"
+            with lock:
+                req = load_json(path, None)
+                if not isinstance(req, dict) or is_cancelled(rid):
+                    with _albums_lock:
+                        _albums.pop(key, None)
+                    return rid
                 req["album_items"] = summaries
                 atomic_write(path, req)
+        _arm_album_timer(key, alb)
+        return rid
+
+
+def _arm_album_timer(key, alb):
+    """(Re)arm the debounce timer under a fresh generation. The old
+    timer is cancelled, and even if its callback is already running
+    the generation mismatch makes it a no-op."""
+    with _albums_lock:
+        if _albums.get(key) is not alb:
+            return
+        if alb.get("timer"):
+            alb["timer"].cancel()
+        alb["generation"] = alb.get("generation", 0) + 1
+        full = len(alb["msgs"]) >= int(CFG.get("album_max_items", 10))
+        timer = threading.Timer(
+            0 if full else CFG.get("album_debounce_ms", 1200) / 1000,
+            _flush_album, args=(key, alb["generation"]),
+            kwargs={"wait": False})
+        timer.daemon = True
+        alb["timer"] = timer
     timer.start()
-    return rid
 
 
 def _queue_with_media(msg, rid):
-    """Download (bounded concurrency) and update the placeholder request.
-    Never recreates a request that was cancelled/delivered meanwhile."""
-    if is_cancelled(rid):
-        return
-    with _media_sem:
-        if is_cancelled(rid):
-            return
-        try:
-            media = download_media(msg, rid)
-        except Exception as e:
-            media = {"kind": "media", "error": scrub(str(e))[:150]}
-    if is_cancelled(rid):
-        return
-    path = QUEUE / "requests" / f"{rid}.json"
-    with lock:
-        if is_cancelled(rid) or not path.exists():
-            log(f"media update dropped (cancelled/gone) {rid}")
-            return
-        req = load_json(path, None)
-        if not isinstance(req, dict):
-            return
-        req["media"] = media
-        req["media_pending"] = False
-        atomic_write(path, req)
-    log(f"media ready {rid}")
+    """Download (bounded concurrency) and update the placeholder request
+    from its durable media_source. Never recreates a request that was
+    cancelled/delivered meanwhile; the in-flight claim in
+    _process_media_pending excludes recovery racing this thread."""
+    return submit_media(rid)
 
 
 def _queue_request(msg, rid, media, extra_instruction=None,
-                   text_override=None, kind=None, extra_fields=None):
-    """Write the request file durably. Returns False if cancelled."""
+                   text_override=None, kind=None, extra_fields=None,
+                   update_id=None):
+    """Write the request file durably. Returns False if cancelled or
+    if this update was already queued (deterministic-rid dedup)."""
     if is_cancelled(rid):
         log(f"queue suppressed by /cancel {rid}")
+        return False
+    if _valid_update_id(update_id) and _request_seen(rid):
+        log(f"duplicate update {update_id} skipped (request {rid} seen)")
         return False
     chat = msg.get("chat") or {}
     sender = msg.get("from") or {}
@@ -1557,22 +3137,32 @@ def _queue_request(msg, rid, media, extra_instruction=None,
              "sticker","video_note","location","venue","contact","poll","dice",
              "game","invoice","successful_payment","new_chat_members",
              "left_chat_member","pinned_message","forum_topic_created") if k in msg]
-    req = {"id": rid, "kind": kind or "message", "chat_id": chat_id, "user_id": user_id,
+    # Field minimization: optional message payloads (precise location,
+    # contact, forward_origin, ...) are included ONLY when the user
+    # actually sent them -- they are then the content the worker must
+    # answer about, so dropping them would break the capability --
+    # and never as null placeholders. See SECURITY.md.
+    optional = {k: msg[k] for k in ("forward_origin", "location",
+                                     "venue", "contact", "poll", "dice",
+                                     "sticker") if msg.get(k) is not None}
+    entities = msg.get("entities") or msg.get("caption_entities")
+    if entities:
+        optional["entities"] = entities
+    req = {"protocol_version": PROTOCOL_VERSION,
+           "id": rid, "kind": kind or "message", "chat_id": chat_id, "user_id": user_id,
            "message_id": msg.get("message_id"), "message_thread_id": thread,
            "text": text_override if text_override is not None else text,
            "history": history_tail(chat_id=chat_id, thread=thread) if chat_id is not None else [],
            "instruction": extra_instruction or "",
            "media": media, "reply_to": reply_ctx, "created_at": now_iso(),
            "input_kinds": kinds, "media_group_id": msg.get("media_group_id"),
-           "forward_origin": msg.get("forward_origin"),
-           "location": msg.get("location"), "venue": msg.get("venue"),
-           "contact": msg.get("contact"), "poll": msg.get("poll"),
-           "dice": msg.get("dice"), "sticker": msg.get("sticker"),
-           "entities": msg.get("entities") or msg.get("caption_entities"),
+           **optional,
+           **({"update_id": update_id} if _valid_update_id(update_id) else {}),
            **({"raw": msg} if CFG.get("store_raw_updates") else {}), **(extra_fields or {})}
     atomic_write(QUEUE / "requests" / f"{rid}.json", req)
     history_add("user", text or f"[{(media or {}).get('kind', 'media')}]", chat_id, thread)
-    send_thinking(rid, chat_id, thread)
+    send_thinking(rid, chat_id, thread,
+                  business_connection_id=req.get("business_connection_id"))
     log(f"queued {rid} chat={chat_id}")
     return True
 
@@ -1582,76 +3172,350 @@ def looks_rich(text):
 
 
 _MAX_ATTEMPTS = 8
+_DELIVERY_FILE_MAX_BYTES = 2 * 1024 * 1024
+_PARSE_GRACE_SECONDS = 5  # half-written (non-atomic) reply grace by mtime
+_KNOWN_DELIVERY_FIELDS = {
+    "protocol_version", "text", "rich", "rich_html", "rich_blocks",
+    "buttons", "rich_buttons", "actions", "attachments", "chat_id",
+    "message_thread_id", "reply_to_message_id", "reply_to",
+    "inline_results", "file_path", "path", "file_id", "type", "caption",
+    "caption_parse_mode", "caption_entities", "allow_chat_override",
+    "business_connection_id", "edit_inline", "_delivery"}
+_ATTACHMENT_TYPES = {"photo", "video", "voice", "audio", "document",
+                     "animation", "sticker", "video_note"}
 
 
-def _validate_delivery(data, label):
+def _validate_buttons(buttons, label):
+    if buttons is None:
+        return
+    if not isinstance(buttons, list) or len(buttons) > 20:
+        raise ValueError(f"{label} must be a list of at most 20 rows")
+    for row in buttons:
+        if not isinstance(row, list) or len(row) > 8:
+            raise ValueError(f"{label} rows must be lists of at most 8")
+        for b in row:
+            if not isinstance(b, dict) or not isinstance(b.get("text"), str) \
+                    or not b["text"] or len(b["text"]) > 64:
+                raise ValueError(f"{label} button text must be 1-64 chars")
+            # A bad button URL (non-https, userinfo, control chars)
+            # is dropped by the markup/keyboard sanitizers, never
+            # sent and never parks the whole message.
+            if b.get("copy_text") is not None and (
+                    not isinstance(b["copy_text"], str)
+                    or len(b["copy_text"]) > 256):
+                raise ValueError(f"{label} copy_text over 256 chars")
+            if b.get("callback_data") is not None and (
+                    not isinstance(b["callback_data"], str)
+                    or not 1 <= len(b["callback_data"].encode()) <= 64):
+                raise ValueError(f"{label} callback_data must be 1-64 bytes")
+
+
+def _validate_rich_payload(data, label):
+    html_v = data.get("rich_html")
+    if html_v is not None and (not isinstance(html_v, str)
+                               or len(html_v) > 30000):
+        raise ValueError(f"{label}.rich_html must be a string of "
+                         "at most 30000 chars")
+    blocks = data.get("rich_blocks")
+    if blocks is not None:
+        if not isinstance(blocks, list):
+            raise ValueError(f"{label}.rich_blocks must be a list")
+        # Depth/node/serialized-size caps (iterative: hostile nesting
+        # must not exhaust the stack during validation itself).
+        nodes, stack = 0, [(blocks, 0)]
+        while stack:
+            value, depth = stack.pop()
+            nodes += 1
+            if depth > 12 or nodes > 2000:
+                raise ValueError(f"{label}.rich_blocks too deep/large")
+            if isinstance(value, dict):
+                stack.extend((v, depth + 1) for v in value.values())
+            elif isinstance(value, list):
+                stack.extend((v, depth + 1) for v in value)
+            elif isinstance(value, str) and len(value) > 30000:
+                raise ValueError(f"{label}.rich_blocks text too large")
+        try:
+            if len(json.dumps(blocks)) > 120000:
+                raise ValueError(f"{label}.rich_blocks over 120000 chars")
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"{label}.rich_blocks not JSON-serializable: {e}")
+
+
+def _validate_caption_fields(obj, label):
+    cap = obj.get("caption")
+    if cap is not None and (not isinstance(cap, str) or len(cap) > 10000):
+        raise ValueError(f"{label}.caption must be a string of "
+                         "at most 10000 chars")
+    mode = obj.get("caption_parse_mode")
+    if mode is not None and mode not in _CAPTION_PARSE_MODES:
+        raise ValueError(f"{label}.caption_parse_mode invalid")
+    _validate_caption_entities(obj.get("caption_entities"),
+                               f"{label}.caption_entities")
+
+
+def _validate_delivery(data, label, allow_empty=False):
     """Schema-check a reply/outbound object. Raises ValueError on poison
-    shapes (non-string text, non-list actions/attachments, ...) so the
-    caller parks the file instead of crash-looping on it."""
+    shapes so the caller parks the file instead of crash-looping.
+    Unknown top-level fields warn (forward compatibility) but are
+    never acted on; a protocol_version above ours parks."""
     if not isinstance(data, dict):
         raise ValueError(f"{label} must be a JSON object")
+    pv = data.get("protocol_version")
+    if pv is not None:
+        if not isinstance(pv, int) or isinstance(pv, bool) or pv < 1:
+            raise ValueError(f"{label}.protocol_version must be a "
+                             "positive integer")
+        if pv > PROTOCOL_VERSION:
+            raise ValueError(f"{label}.protocol_version {pv} is newer "
+                             f"than supported {PROTOCOL_VERSION}; parked")
+    unknown = sorted(set(data) - _KNOWN_DELIVERY_FIELDS)
+    if unknown:
+        log(f"WARNING: {label} has unknown top-level fields {unknown}; "
+            "ignoring them")
     if data.get("text") is not None and not isinstance(data["text"], str):
         raise ValueError(f"{label}.text must be a string")
     if isinstance(data.get("text"), str) and len(data["text"]) > 30000:
         raise ValueError(f"{label}.text over 30000 chars; split it")
-    if len(data.get("actions") or []) > 20:
-        raise ValueError(f"{label}.actions over 20")
-    if len(data.get("attachments") or []) > 10:
-        raise ValueError(f"{label}.attachments over 10")
+    if isinstance(data.get("text"), str):
+        table_rows = [ln for ln in data["text"].splitlines()
+                      if ln.lstrip().startswith("|")]
+        if len(table_rows) > 500 or any(
+                ln.count("|") > 33 for ln in table_rows):
+            raise ValueError(f"{label}.text table over 500 rows / "
+                             "32 cells per row")
+    _validate_rich_payload(data, label)
+    if data.get("buttons") and (data.get("rich_html")
+                                 or data.get("rich_blocks")
+                                 or data.get("rich_buttons")):
+        raise ValueError(f"{label}: buttons cannot be combined with "
+                         "rich_html/rich_blocks/rich_buttons")
     for key in ("actions", "attachments"):
         v = data.get(key)
         if v is not None and (not isinstance(v, list)
                               or any(not isinstance(x, dict) for x in v)):
             raise ValueError(f"{label}.{key} must be a list of objects")
+    if len(data.get("actions") or []) > 20:
+        raise ValueError(f"{label}.actions over 20")
+    if len(data.get("attachments") or []) > 10:
+        raise ValueError(f"{label}.attachments over 10")
     for act in data.get("actions") or []:
         if act.get("type") not in ACTION_TYPES:
             raise ValueError(f"unknown action {act.get('type')!r}")
         target = act.get("chat_id")
-        if target is not None and not chat_allowed(target):
+        # Inline-message edits have no chat; join approve/decline is
+        # checked in do_action against the queued request's chat.
+        if target is not None and not chat_allowed(target) and not (
+                act.get("type") in ("approve_join", "decline_join")
+                or (act.get("inline_message_id") and act.get("type")
+                    in ("edit", "edit_caption", "edit_reply_markup"))):
             raise ValueError(f"action chat {target} not in outbound allowlist")
+        for _k in ("inline_message_id", "business_connection_id"):
+            _v = act.get(_k)
+            if _v is not None and not (isinstance(_v, str)
+                                       and 1 <= len(_v) <= 512):
+                raise ValueError(f"action {_k} must be a non-empty string")
         fc = act.get("from_chat_id")
         if fc is not None and not chat_allowed(fc):
             raise ValueError(f"action from_chat {fc} not in outbound allowlist")
-    for key in ("buttons", "rich_buttons"):
-        if data.get(key) is not None and not isinstance(data[key], list):
-            raise ValueError(f"{label}.{key} must be a list")
+        _validate_rich_payload(act, f"{label}.action")
+        _validate_caption_fields(act, f"{label}.action")
+        _validate_buttons(act.get("buttons"), f"{label}.action.buttons")
+        _validate_buttons(act.get("rich_buttons"),
+                          f"{label}.action.rich_buttons")
+        if act.get("buttons") and (act.get("rich_html")
+                                   or act.get("rich_blocks")
+                                   or act.get("rich_buttons")):
+            raise ValueError(f"{label}.action: buttons cannot be "
+                             "combined with rich payloads")
+        if act.get("type") == "text":
+            if not isinstance(act.get("text", ""), str) \
+                    or len(act.get("text", "")) > 30000:
+                raise ValueError(f"{label}.action text invalid/too large")
+            if not (act.get("text", "").strip() or act.get("rich_html")
+                    or act.get("rich_blocks")):
+                raise ValueError(f"{label}.action text action is empty")
+        if act.get("type") == "poll":
+            _validate_poll_options(act.get("options"))
+        if act.get("type") in _ATTACHMENT_TYPES and act.get("file_id") \
+                and not _valid_file_id(act["file_id"]):
+            raise ValueError(f"{label}.action file_id invalid")
+    _validate_buttons(data.get("buttons"), f"{label}.buttons")
+    _validate_buttons(data.get("rich_buttons"), f"{label}.rich_buttons")
+    if data.get("business_connection_id") is not None and not (
+            isinstance(data["business_connection_id"], str)
+            and 1 <= len(data["business_connection_id"]) <= 512):
+        raise ValueError(f"{label}.business_connection_id must be a string")
+    if data.get("edit_inline") is not None and not isinstance(
+            data["edit_inline"], bool):
+        raise ValueError(f"{label}.edit_inline must be true or false")
     for key in ("chat_id", "message_thread_id", "reply_to_message_id"):
         v = data.get(key)
         if v is not None and (not isinstance(v, int) or isinstance(v, bool)):
             raise ValueError(f"{label}.{key} must be an integer")
+    _validate_caption_fields(data, label)
+    results = data.get("inline_results")
+    if results is not None:
+        if not isinstance(results, list) or len(results) > 50:
+            raise ValueError(f"{label}.inline_results must be a list "
+                             "of at most 50")
+        for r in results:
+            if not isinstance(r, dict) or not isinstance(r.get("type"), str) \
+                    or not isinstance(r.get("id"), str) or not r["id"]:
+                raise ValueError(f"{label}.inline_results entries need "
+                                 "string type and id")
+            imc = r.get("input_message_content")
+            if imc is not None and (not isinstance(imc, dict)
+                    or not isinstance(imc.get("message_text"), str)
+                    or len(imc["message_text"]) > 4096):
+                raise ValueError(f"{label}.inline_results "
+                                 "input_message_content.message_text "
+                                 "must be a string of at most 4096 chars")
     for att in data.get("attachments") or []:
+        if att.get("type", "document") not in _ATTACHMENT_TYPES:
+            raise ValueError(f"{label}.attachments type unsupported")
+        _validate_caption_fields(att, f"{label}.attachment")
         if att.get("file_id"):
+            if not _valid_file_id(att["file_id"]):
+                raise ValueError(f"{label}.attachment file_id invalid")
             continue
         _, err = validate_attachment_path(att.get("file_path") or att.get("path"))
-        if err:
+        if err and err != "file not found":
             raise ValueError(f"attachment blocked: {err}")
+        # "file not found" is deferred: delivery retries it a few
+        # times (the file may still be copying into the outbox).
+    if data.get("file_id") and not _valid_file_id(data["file_id"]):
+        raise ValueError(f"{label}.file_id invalid")
+    # At least one real payload: an empty reply/outbound must park
+    # with a reason, never be deleted as a silent "success".
+    has_payload = bool(
+        (isinstance(data.get("text"), str) and data["text"].strip())
+        or data.get("rich_html") or data.get("rich_blocks")
+        or data.get("actions") or data.get("attachments")
+        or data.get("file_path") or data.get("path") or data.get("file_id")
+        or data.get("inline_results"))
+    if not has_payload and not allow_empty:
+        raise ValueError(f"{label} has no payload (text/rich/actions/"
+                         "attachments/file/inline_results); parked")
 
 
-def _delivery_state(data):
+def _delivery_content_hash(data):
+    """Hash of the delivery content (everything except _delivery).
+    Progress state is trusted only when bound to this exact content:
+    a copied/forged _delivery claiming text_sent on different (or
+    unhashed) content is discarded and the reply delivers in full.
+    This is integrity against stale/forged state, not a sandbox --
+    the worker already has filesystem access by design."""
+    content = {k: v for k, v in data.items() if k != "_delivery"}
+    canonical = json.dumps(content, sort_keys=True, ensure_ascii=False,
+                           default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _strict_int(v, lo=0, hi=100000):
+    return v if isinstance(v, int) and not isinstance(v, bool) \
+        and lo <= v <= hi else None
+
+
+def _delivery_state(data, rid=None):
+    """Strictly-typed delivery progress. Any mistyped field (bool
+    where an int belongs, "yes" for text_sent, ...) resets that
+    field; progress fields additionally require the content hash to
+    match, else they reset (full redelivery, at-least-once).
+    attempts/next_try from a legacy unhashed file are still honoured
+    so an in-flight retry keeps its backoff across the upgrade.
+    In-memory state (persist failures) is merged monotonically."""
     st = data.get("_delivery")
     if not isinstance(st, dict):
         st = {}
-        data["_delivery"] = st
-    if not isinstance(st.get("attempts"), int) or isinstance(st.get("attempts"), bool):
-        st["attempts"] = 0
-    if not isinstance(st.get("next_try"), (int, float)):
-        st["next_try"] = 0
-    if not isinstance(st.get("text_chunks_sent"), int):
-        st["text_chunks_sent"] = 0
-    for _k in ("attachments_sent", "actions_done"):
-        if not isinstance(st.get(_k), list):
-            st[_k] = []
-    st["attempts"] = min(max(st["attempts"], 0), _MAX_ATTEMPTS)
-    if not (0 <= st["next_try"] <= time.time() + 3600):
-        st["next_try"] = 0
-    st["text_chunks_sent"] = min(max(st["text_chunks_sent"], 0), 100)
-    st.setdefault("attempts", 0)
-    st.setdefault("next_try", 0)
-    st.setdefault("text_sent", False)
-    st.setdefault("text_chunks_sent", 0)
-    st.setdefault("attachments_sent", [])
-    st.setdefault("actions_done", [])
-    return st
+    content_hash = _delivery_content_hash(data)
+    trusted = st.get("content_hash") == content_hash
+    attempts_v = _strict_int(st.get("attempts"), 0, 100000)
+    next_try = st.get("next_try")
+    if not isinstance(next_try, (int, float)) or isinstance(next_try, bool) \
+            or not (0 <= next_try <= time.time() + 86400):
+        next_try = 0
+    clean = {
+        "attempts": attempts_v or 0,
+        "next_try": next_try,
+        "content_hash": content_hash,
+        "text_sent": st.get("text_sent") is True if trusted else False,
+        "text_chunks_sent": (_strict_int(st.get("text_chunks_sent"), 0, 100)
+                             or 0) if trusted else 0,
+        "fallback_pieces_sent": (_strict_int(
+            st.get("fallback_pieces_sent"), 0, 100) or 0) if trusted else 0,
+        "fallback_active": st.get("fallback_active") is True
+                           if trusted else False,
+        "attachments_sent": [], "actions_done": [],
+        "transient_attempts": _strict_int(
+            st.get("transient_attempts"), 0, 100000) or 0,
+        "rate_attempts": _strict_int(st.get("rate_attempts"), 0, 100000) or 0,
+        "first_failure_ts": st.get("first_failure_ts")
+            if isinstance(st.get("first_failure_ts"), (int, float))
+            and not isinstance(st.get("first_failure_ts"), bool) else 0,
+    }
+    if trusted:
+        for key in ("attachments_sent", "actions_done"):
+            v = st.get(key)
+            if isinstance(v, list) and all(
+                    _strict_int(x, 0, 1000) is not None for x in v):
+                clean[key] = sorted(set(v))
+    elif any(st.get(k) for k in ("text_sent", "text_chunks_sent",
+                                  "attachments_sent", "actions_done",
+                                  "fallback_pieces_sent")):
+        log("WARNING: untrusted _delivery progress (missing/mismatched "
+            "content hash) discarded; delivering in full")
+    if rid and rid in _mem_delivery:
+        mem = _mem_delivery[rid]
+        clean["attempts"] = max(clean["attempts"], mem.get("attempts", 0))
+        clean["next_try"] = max(clean["next_try"], mem.get("next_try", 0))
+        clean["text_sent"] = clean["text_sent"] or bool(mem.get("text_sent"))
+        clean["text_chunks_sent"] = max(clean["text_chunks_sent"],
+                                        mem.get("text_chunks_sent", 0))
+        clean["fallback_pieces_sent"] = max(
+            clean["fallback_pieces_sent"], mem.get("fallback_pieces_sent", 0))
+        clean["fallback_active"] = clean["fallback_active"] \
+            or bool(mem.get("fallback_active"))
+        for key in ("attachments_sent", "actions_done"):
+            clean[key] = sorted(set(clean[key]) | set(mem.get(key, [])))
+    data["_delivery"] = clean
+    return clean
+
+
+# In-memory delivery state for when persisting progress/attempts to
+# disk fails: prevents a hot retry loop and duplicate sends within
+# this process even though the file could not be updated.
+_mem_delivery = {}
+_mem_delivery_lock = threading.Lock()
+
+
+def _remember_delivery(rid, st):
+    if not rid:
+        return
+    with _mem_delivery_lock:
+        mem = _mem_delivery.setdefault(rid, {})
+        for key in ("attempts", "next_try", "text_chunks_sent",
+                    "fallback_pieces_sent"):
+            mem[key] = max(mem.get(key, 0), st.get(key, 0) or 0)
+        mem["text_sent"] = bool(mem.get("text_sent") or st.get("text_sent"))
+        mem["fallback_active"] = bool(mem.get("fallback_active")
+                                      or st.get("fallback_active"))
+        for key in ("attachments_sent", "actions_done"):
+            mem[key] = sorted(set(mem.get(key, [])) | set(st.get(key, [])))
+
+
+def _persist_delivery(path, data, rid):
+    """Persist delivery state; on failure remember it in memory so
+    the next poll neither hot-loops nor resends completed units."""
+    st = data.get("_delivery") or {}
+    try:
+        atomic_write(path, data)
+        _note_next_try(path, st.get("next_try"))
+        return True
+    except Exception as e:
+        _remember_delivery(rid, st)
+        log(f"could not persist delivery state {rid}: "
+            f"{scrub(str(e))[:120]}; keeping it in memory")
+        return False
 
 
 def _park_failed(path, rid, reason):
@@ -1659,31 +3523,98 @@ def _park_failed(path, rid, reason):
         path.replace(QUEUE / "failed" / path.name)
     except Exception:
         path.unlink(missing_ok=True)
+    with _mem_delivery_lock:
+        _mem_delivery.pop(rid, None)
+    attempts.pop(rid, None)
     clear_thinking(rid)
     clear_draft_for_request(rid)
     log(f"parked in failed {path.name}: {scrub(reason)[:200]}")
 
 
-def _retry_or_park(path, data, st, rid, reason, retry_after=0):
-    """Persist attempt count + next-try time in the file itself (survives
-    restart, no sleep blocking the loop); park after _MAX_ATTEMPTS."""
+def _error_kind(result):
+    """Classify a failed api() result for retry policy:
+    ambiguous  -- may have been delivered; park, never auto-retry
+    rate       -- 429; retry_after honoured, separate from the cap
+    permanent  -- 400/401/403/404; park immediately
+    transient  -- 5xx / pre-send network failure; long backoff budget
+    generic    -- anything else; the classic 8-attempt cap"""
+    if not isinstance(result, dict):
+        return "generic"
+    code = result.get("error_code")
+    if code == 429:
+        return "rate"
+    if isinstance(code, int) and code >= 500:
+        return "transient"
+    if result.get("transient"):
+        return "transient"
+    if result.get("ambiguous"):
+        return "ambiguous"
+    if code in (400, 401, 403, 404):
+        return "permanent"
+    return "generic"
+
+
+def _retry_or_park(path, data, st, rid, reason, retry_after=0, result=None):
+    """Persist attempt count + next-try time in the file itself
+    (survives restart, no sleep blocking the loop) and park when the
+    budget for this error kind is exhausted. Ambiguous and permanent
+    failures park at once; 429 does not consume the generic cap;
+    transient failures get a long, configurable budget so an internet
+    outage does not kill a reply after 8 attempts."""
+    kind = _error_kind(result) if result is not None else "generic"
+    now = time.time()
     st["attempts"] = int(st.get("attempts") or 0) + 1
     attempts[rid] = st["attempts"]
-    if st["attempts"] >= _MAX_ATTEMPTS:
-        _park_failed(path, rid, f"{reason} (attempt {st['attempts']})")
+    if not st.get("first_failure_ts"):
+        st["first_failure_ts"] = now
+    park_reason = None
+    if kind == "ambiguous":
+        park_reason = (f"{reason} (ambiguous outcome: the message may "
+                       "already have been delivered; parked instead of "
+                       "auto-retrying into a duplicate)")
+    elif kind == "permanent":
+        park_reason = f"{reason} (permanent error; parked immediately)"
+    elif kind == "rate":
+        st["rate_attempts"] = int(st.get("rate_attempts") or 0) + 1
+        if now - st["first_failure_ts"] > CFG.get(
+                "delivery_transient_max_seconds", 86400):
+            park_reason = f"{reason} (rate-limited beyond the retry window)"
+    elif kind == "transient":
+        st["transient_attempts"] = int(st.get("transient_attempts") or 0) + 1
+        if st["transient_attempts"] > CFG.get(
+                "delivery_transient_max_attempts", 60) \
+                or now - st["first_failure_ts"] > CFG.get(
+                    "delivery_transient_max_seconds", 86400):
+            park_reason = f"{reason} (transient retry budget exhausted)"
+    elif st["attempts"] >= _MAX_ATTEMPTS:
+        park_reason = f"{reason} (attempt {st['attempts']})"
+    # Attachment-missing style failures get a few SHORT retries only:
+    # the file may still be being copied into the outbox.
+    if park_reason is None and "file not found" in str(reason) \
+            and st["attempts"] >= 3:
+        park_reason = f"{reason} (attachment still missing)"
+    if park_reason is not None:
+        _park_failed(path, rid, park_reason)
         (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
         (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
         return False
-    delay = min(2 ** st["attempts"], 60)
-    if retry_after:
-        delay = max(delay, min(int(retry_after) + 1, 3600))  # honor 429
-    st["next_try"] = time.time() + delay
-    try:
-        atomic_write(path, data)
-    except Exception as e:
-        log(f"could not persist delivery state {rid}: {scrub(str(e))[:120]}")
-    log(f"delivery failed {rid} attempt {st['attempts']} retry in {delay}s: "
-        f"{scrub(reason)[:160]}")
+    if kind == "rate":
+        delay = max(min(int(retry_after or 0) + 1, 3600), 1)
+    elif kind == "transient":
+        base = min(300, 5 * 2 ** min(st["transient_attempts"], 6))
+        delay = base + random.uniform(0, base * 0.25)  # jitter
+        if retry_after:
+            delay = max(delay, min(int(retry_after) + 1, 3600))
+    elif "file not found" in str(reason):
+        delay = 2
+    else:
+        delay = min(2 ** st["attempts"], 60)
+        if retry_after:
+            delay = max(delay, min(int(retry_after) + 1, 3600))
+    st["next_try"] = now + delay
+    _persist_delivery(path, data, rid)
+    log(f"delivery failed {rid} attempt {st['attempts']} ({kind}) "
+        f"retry in {int(delay)}s: {scrub(reason)[:160]}")
     return False
 
 
@@ -1692,6 +3623,32 @@ def _retry_after_of(result):
         return int((result or {}).get("parameters", {}).get("retry_after") or 0)
     except Exception:
         return 0
+
+
+def _load_delivery_file(path):
+    """Load a reply/outbound/draft file with a byte cap BEFORE parse
+    and an mtime grace for half-written files. Returns
+    (status, data): status is ok|missing|corrupt|too_large|fresh
+    ("fresh" = unparseable but younger than the grace window; the
+    writer may still be writing, so retry next poll, do not park)."""
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return "missing", None
+    except Exception:
+        return "corrupt", None
+    if size > _DELIVERY_FILE_MAX_BYTES:
+        return "too_large", None
+    status, data = load_json_status(path, None)
+    if status == "ok":
+        return "ok", data
+    if status == "missing":
+        return "missing", None
+    try:
+        age = time.time() - path.stat().st_mtime
+    except Exception:
+        age = _PARSE_GRACE_SECONDS + 1
+    return ("fresh", None) if age < _PARSE_GRACE_SECONDS else ("corrupt", None)
 
 
 def _inline_query_id_of(req):
@@ -1706,12 +3663,33 @@ def _inline_fallback_results(req):
              "input_message_content": {"message_text": query or "…"}}]
 
 
+# Inline-deadline hint set: rids known to be pending inline queries.
+# None = unknown (scan once, e.g. after restart); an empty set means
+# the 500ms sweep does no directory scan and no JSON parsing at all.
+_inline_pending_hint = None
+_inline_hint_lock = threading.Lock()
+
+
+def _inline_hint_add(rid):
+    with _inline_hint_lock:
+        if _inline_pending_hint is not None:
+            _inline_pending_hint.add(rid)
+
+
+def _inline_hint_discard(rid):
+    with _inline_hint_lock:
+        if _inline_pending_hint is not None:
+            _inline_pending_hint.discard(rid)
+
+
 def _finish_inline(rid):
     """Clean up after an inline query is answered or parked in failed/."""
+    _inline_hint_discard(rid)
     (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
     (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
     clear_thinking(rid)
     clear_draft_for_request(rid)
+    _delete_request_media(rid)
 
 
 def _send_inline_fallback(req_path, req):
@@ -1724,7 +3702,15 @@ def _send_inline_fallback(req_path, req):
     if not isinstance(st, dict):
         st = {"attempts": 0, "next_try": 0}
         req["_inline_delivery"] = st
+    if not isinstance(st.get("attempts"), int) \
+            or isinstance(st.get("attempts"), bool) or st["attempts"] < 0:
+        st["attempts"] = 0
+    if not isinstance(st.get("next_try"), (int, float)) \
+            or isinstance(st.get("next_try"), bool):
+        st["next_try"] = 0
     if st.get("next_try", 0) > time.time():
+        return False
+    if is_cancelled(rid):
         return False
     r = api("answerInlineQuery",
             {"inline_query_id": _inline_query_id_of(req),
@@ -1738,14 +3724,21 @@ def _send_inline_fallback(req_path, req):
         return True
     st["attempts"] = int(st.get("attempts") or 0) + 1
     reason = f"inline fallback answer failed: {r.get('description')}"
-    if st["attempts"] >= _MAX_ATTEMPTS:
+    kind = _error_kind(r)
+    if kind in ("ambiguous", "permanent"):
+        reason += f" ({kind}; parked, may already have been answered)" \
+            if kind == "ambiguous" else " (permanent; parked)"
+    if kind in ("ambiguous", "permanent") \
+            or (kind == "generic" and st["attempts"] >= _MAX_ATTEMPTS):
         req["inline_state"] = "failed"
         req["_failure"] = scrub(reason)[:300]
         atomic_write(req_path, req)
+        _inline_hint_discard(rid)
         _park_failed(req_path, rid, reason)
         (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
         return False
-    delay = min(2 ** st["attempts"], 60)
+    delay = min(300, 5 * 2 ** min(st["attempts"], 6)) \
+        if kind in ("transient", "rate") else min(2 ** st["attempts"], 60)
     retry_after = _retry_after_of(r)
     if retry_after:
         delay = max(delay, min(retry_after + 1, 3600))
@@ -1761,16 +3754,33 @@ def sweep_inline_deadlines(now=None):
     """Answer fallback for queued inline queries past their deadline.
     Called every reply-loop iteration; a reply file that arrived before
     the deadline is delivered by deliver_reply first (it runs earlier
-    in the loop), so only truly unanswered queries are swept."""
+    in the loop), so only truly unanswered queries are swept.
+
+    Idle cost: when no inline query is pending (the common case) this
+    returns without scanning or parsing the requests directory -- the
+    hint set is maintained by queue/finish paths and rebuilt with one
+    scan after a restart."""
+    global _inline_pending_hint
     now = time.time() if now is None else now
+    with _inline_hint_lock:
+        hint = None if _inline_pending_hint is None \
+            else set(_inline_pending_hint)
+    if hint is not None and not hint:
+        return 0
+    if hint is None:
+        paths = sorted((QUEUE / "requests").glob("*.json"))
+    else:
+        paths = [QUEUE / "requests" / f"{rid}.json" for rid in sorted(hint)]
     swept = 0
-    for p in sorted((QUEUE / "requests").glob("*.json")):
+    found = set()
+    for p in paths:
         try:
             req = load_json(p, None)
             if not isinstance(req, dict) or req.get("kind") != "inline_query":
                 continue
             if req.get("inline_state") not in ("pending", "fallback_retry"):
                 continue
+            found.add(p.stem)
             deadline = req.get("inline_deadline_ts")
             if not isinstance(deadline, (int, float)) or now < deadline:
                 continue
@@ -1782,25 +3792,220 @@ def sweep_inline_deadlines(now=None):
             swept += 1
         except Exception as e:
             log(f"inline sweep error {p.name}: {scrub(str(e))[:160]}")
+    with _inline_hint_lock:
+        # Rebuild from what actually exists; rids added concurrently
+        # during the scan survive via the union.
+        current = _inline_pending_hint or set()
+        _inline_pending_hint = found | (current - (hint or set()))
     return swept
+
+def _cleanup_cancelled(rid, path=None):
+    if path is not None:
+        path.unlink(missing_ok=True)
+    (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
+    (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
+    with _mem_delivery_lock:
+        _mem_delivery.pop(rid, None)
+    attempts.pop(rid, None)
+    clear_thinking(rid)
+    clear_draft_for_request(rid)
+    _delete_request_media(rid)
+
+
+def _deliver_text_part(path, data, st, rid, chat_id, thread, reply_to,
+                       business_connection_id=None):
+    """Send the text/rich part with progress persistence. Returns an
+    api-style result dict on failure/cancel, None on success."""
+    text = data.get("text") or ""
+    if not (text or data.get("rich_html") or data.get("rich_blocks")) \
+            or st["text_sent"]:
+        return None
+    if is_cancelled(rid):
+        return _cancelled_result()
+    progress = {"chunks_sent": st.get("text_chunks_sent", 0),
+                "fallback_pieces_sent": st.get("fallback_pieces_sent", 0),
+                "fallback_active": bool(st.get("fallback_active"))}
+    def _save():
+        st["text_chunks_sent"] = progress["chunks_sent"]
+        st["fallback_pieces_sent"] = progress.get("fallback_pieces_sent", 0)
+        st["fallback_active"] = bool(progress.get("fallback_active"))
+        _persist_delivery(path, data, rid)
+    r = send_text(chat_id, text, thread, reply_to,
+                  rich=bool(data.get("rich")) or looks_rich(text),
+                  buttons=data.get("buttons"),
+                  rich_buttons=data.get("rich_buttons"),
+                  progress=progress, on_progress=_save,
+                  rich_html=data.get("rich_html"),
+                  rich_blocks=data.get("rich_blocks"),
+                  should_cancel=lambda: is_cancelled(rid),
+                  business_connection_id=business_connection_id)
+    if not (r and r.get("ok")):
+        return r or {"ok": False, "description": "send failed"}
+    st["text_sent"] = True
+    st["fallback_active"] = False
+    st["fallback_pieces_sent"] = 0
+    _persist_delivery(path, data, rid)
+    return None
+
+
+def _deliver_actions_part(path, data, st, rid, chat_id, thread, req,
+                          business_connection_id=None):
+    for i, act in enumerate(data.get("actions") or []):
+        if i in st["actions_done"]:
+            continue
+        if is_cancelled(rid):
+            return _cancelled_result()
+        r = do_action(chat_id, thread, req, act,
+                      should_cancel=lambda: is_cancelled(rid),
+                      business_connection_id=business_connection_id)
+        if not r.get("ok"):
+            return {"ok": False,
+                    "description": f"action {act.get('type')}: "
+                                   f"{r.get('description')}",
+                    **{k: r[k] for k in ("error_code", "ambiguous",
+                                          "transient", "parameters",
+                                          "cancelled") if k in r}}
+        st["actions_done"] = sorted(set(st["actions_done"]) | {i})
+        _persist_delivery(path, data, rid)
+    return None
+
+
+def _deliver_attachments_part(path, data, st, rid, chat_id, thread, req,
+                              attachments, business_connection_id=None):
+    for i, att in enumerate(attachments):
+        if i in st["attachments_sent"]:
+            continue
+        if is_cancelled(rid):
+            return _cancelled_result()
+        if att.get("file_id"):
+            r = do_action(chat_id, thread, req,
+                          {"type": att.get("type", "document"),
+                           "file_id": att["file_id"],
+                           "caption": att.get("caption"),
+                           "caption_parse_mode":
+                               att.get("caption_parse_mode"),
+                           "caption_entities":
+                               att.get("caption_entities")},
+                          should_cancel=lambda: is_cancelled(rid),
+                          business_connection_id=business_connection_id)
+        else:
+            r = send_file(chat_id, att.get("type", "document"),
+                          att.get("file_path") or att.get("path", ""),
+                          att.get("caption"), thread,
+                          att.get("caption_parse_mode"),
+                          should_cancel=lambda: is_cancelled(rid),
+                          business_connection_id=business_connection_id)
+        if not r.get("ok"):
+            return {"ok": False,
+                    "description": f"attachment: {r.get('description')}",
+                    **{k: r[k] for k in ("error_code", "ambiguous",
+                                          "transient", "parameters",
+                                          "cancelled") if k in r}}
+        st["attachments_sent"] = sorted(set(st["attachments_sent"]) | {i})
+        _persist_delivery(path, data, rid)
+    return None
+
+
+def _handle_part_failure(path, data, st, rid, failure):
+    if failure.get("cancelled") or is_cancelled(rid):
+        _cleanup_cancelled(rid, path)
+        log(f"delivery suppressed by /cancel {rid}")
+        return True
+    return _retry_or_park(path, data, st, rid,
+                          failure.get("description", "send failed"),
+                          _retry_after_of(failure), result=failure)
+
+
+
+def _deliver_inline_edit(path, reply, st, rid, req):
+    """Reply to an inline-mode callback: editMessageText addressed by
+    inline_message_id (there is no chat to send to). Text over the
+    4096-char edit limit is truncated with an ellipsis and logged --
+    an edit cannot be chunked. Buttons become reply_markup; rich
+    payloads edit as rich_message. Actions still run (edit actions
+    may carry their own inline_message_id); attachments cannot be
+    delivered this way and park the reply with a clear reason."""
+    inline_mid = req.get("inline_message_id") or \
+        (req.get("payload") or {}).get("inline_message_id")
+    if reply.get("attachments"):
+        return _retry_or_park(
+            path, reply, st, rid,
+            "attachments cannot be delivered to an inline message; "
+            "reply with text/actions only")
+    if st.get("next_try", 0) > time.time():
+        _note_next_try(path, st["next_try"])
+        return False
+    try:
+        if not st["text_sent"] and (reply.get("text")
+                                    or reply.get("rich_html")
+                                    or reply.get("rich_blocks")):
+            if is_cancelled(rid):
+                _cleanup_cancelled(rid, path)
+                return True
+            act = {"type": "edit", "inline_message_id": inline_mid,
+                   "text": reply.get("text") or "",
+                   "rich": bool(reply.get("rich")),
+                   "rich_html": reply.get("rich_html"),
+                   "rich_blocks": reply.get("rich_blocks"),
+                   "buttons": reply.get("buttons")}
+            if len(act["text"]) > 4096 and not (act["rich_html"]
+                                                or act["rich_blocks"]):
+                log(f"inline edit text truncated to 4096 chars {rid}")
+                act["text"] = act["text"][:4095] + "…"
+            r = do_action(None, None, req, act,
+                          should_cancel=lambda: is_cancelled(rid))
+            if not r.get("ok"):
+                return _handle_part_failure(
+                    path, reply, st, rid,
+                    {"ok": False,
+                     "description": f"editMessageText (inline): "
+                                    f"{r.get('description')}",
+                     **{k: r[k] for k in ("error_code", "ambiguous",
+                                          "transient", "parameters",
+                                          "cancelled") if k in r}})
+            st["text_sent"] = True
+            _persist_delivery(path, reply, rid)
+        failure = _deliver_actions_part(path, reply, st, rid, None,
+                                        None, req)
+    except Exception as e:
+        return _retry_or_park(path, reply, st, rid,
+                              f"{type(e).__name__}: {e}")
+    if failure is not None:
+        return _handle_part_failure(path, reply, st, rid, failure)
+    attempts.pop(rid, None)
+    with _mem_delivery_lock:
+        _mem_delivery.pop(rid, None)
+    clear_thinking(rid)
+    clear_draft_for_request(rid)
+    path.unlink(missing_ok=True)
+    (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
+    (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
+    _delete_request_media(rid)
+    log(f"delivered inline-edit reply {rid}")
+    return True
 
 
 def deliver_reply(path):
     rid = path.stem
     if is_cancelled(rid):
-        path.unlink(missing_ok=True)
-        (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
-        (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
-        clear_thinking(rid)
-        clear_draft_for_request(rid)
+        _cleanup_cancelled(rid, path)
         log(f"reply suppressed by /cancel {rid}")
         return True
-    reply = load_json(path, None)
+    status, reply = _load_delivery_file(path)
+    if status == "missing":
+        return True
+    if status == "fresh":
+        return False  # half-written; retry next poll, do not park yet
     req = load_json(QUEUE / "requests" / f"{rid}.json", {})
     if not isinstance(req, dict):
         req = {}
     try:
-        _validate_delivery(reply, "reply")
+        if status == "too_large":
+            raise ValueError("reply file over size cap; parked unparsed")
+        if status == "corrupt":
+            raise ValueError("reply is not valid JSON")
+        _validate_delivery(reply, "reply",
+                           allow_empty=req.get("kind") == "inline_query")
     except ValueError as e:
         _park_failed(path, rid, str(e))
         (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
@@ -1809,8 +4014,6 @@ def deliver_reply(path):
     if req.get("kind") == "inline_query":
         payload = req.get("payload") or {}
         deadline = req.get("inline_deadline_ts")
-        # Late reply (written after the deadline): the fallback owns the
-        # answer now. Send it if the sweep has not, discard this reply.
         try:
             reply_mtime = path.stat().st_mtime
         except OSError:
@@ -1822,26 +4025,52 @@ def deliver_reply(path):
             _send_inline_fallback(QUEUE / "requests" / f"{rid}.json", req)
             return True
         results = reply.get("inline_results")
-        if not isinstance(results, list):
+        if not isinstance(results, list) or not results:
             results = [{"type": "article", "id": "1", "title": "Bridge",
                         "input_message_content": {"message_text": reply.get("text") or payload.get("query") or req.get("text") or "…"}}]
-        st = _delivery_state(reply)
+        st = _delivery_state(reply, rid)
         if st.get("next_try", 0) > time.time():
-            return False  # backing off after an API failure
+            return False
+        if is_cancelled(rid):
+            _cleanup_cancelled(rid, path)
+            return True
         r = api("answerInlineQuery", {"inline_query_id": _inline_query_id_of(req),
                 "cache_time": 0, "results": results[:50]}, timeout=15)
         if not r.get("ok"):
-            # Never delete an unanswered reply without a record: retry
-            # with backoff, then park in failed/ with the reason.
             return _retry_or_park(path, reply, st, rid,
                                   f"answerInlineQuery: {r.get('description')}",
-                                  _retry_after_of(r))
+                                  _retry_after_of(r), result=r)
         path.unlink(missing_ok=True)
         _finish_inline(rid)
         log(f"answered inline query {rid} ok=True")
         return True
+    # A reply is bound to its request's chat: redirecting it to a
+    # different (even allowlisted) chat needs the explicit opt-in.
+    if req.get("chat_id") is not None and reply.get("chat_id") is not None \
+            and reply["chat_id"] != req["chat_id"] \
+            and reply.get("allow_chat_override") is not True:
+        _park_failed(path, rid, "reply chat_id differs from the "
+                                "request chat (set allow_chat_override "
+                                "to permit); parked")
+        (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
+        (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
+        return False
     chat_id = reply.get("chat_id") if reply.get("chat_id") is not None else req.get("chat_id")
-    if not chat_allowed(chat_id):
+    bcid = reply.get("business_connection_id") or \
+        req.get("business_connection_id")
+    st = _delivery_state(reply, rid)
+    # Inline-mode callback reply: no chat, edit the inline message.
+    if req.get("kind") == "callback_query" and (
+            chat_id is None or reply.get("edit_inline") is True) and (
+            req.get("inline_message_id")
+            or (req.get("payload") or {}).get("inline_message_id")):
+        return _deliver_inline_edit(path, reply, st, rid, req)
+    # A chat_join_request reply may address its own (not yet
+    # allowlisted) chat: approve/decline actions, optionally a
+    # welcome text after approval. No other kind gets this exception.
+    join_own_chat = req.get("kind") == "chat_join_request" \
+        and chat_id is not None and chat_id == req.get("chat_id")
+    if not chat_allowed(chat_id) and not join_own_chat:
         _park_failed(path, rid, f"chat {chat_id} not in outbound allowlist")
         (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
         (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
@@ -1849,87 +4078,59 @@ def deliver_reply(path):
     thread = reply.get("message_thread_id", req.get("message_thread_id"))
     reply_to = (reply.get("reply_to_message_id") or reply.get("reply_to")
                 or req.get("message_id"))
-    text = reply.get("text") or ""
-    rich = bool(reply.get("rich")) or looks_rich(text)
-    st = _delivery_state(reply)
+    if req.get("inaccessible_message"):
+        reply_to = None  # original cannot be replied to/edited
     if st.get("next_try", 0) > time.time():
+        _note_next_try(path, st["next_try"])
         return False  # backing off; other files still deliver
     try:
-        if (text or reply.get("rich_html") or reply.get("rich_blocks")) and not st["text_sent"]:
-            progress = {"chunks_sent": int(st.get("text_chunks_sent") or 0)}
-            def _save():
-                st["text_chunks_sent"] = progress["chunks_sent"]
-                atomic_write(path, reply)
-            r = send_text(chat_id, text, thread, reply_to, rich=rich,
-                          buttons=reply.get("buttons"),
-                          rich_buttons=reply.get("rich_buttons"),
-                          progress=progress, on_progress=_save,
-                          rich_html=reply.get("rich_html"),
-                          rich_blocks=reply.get("rich_blocks"))
-            if not (r and r.get("ok")):
-                return _retry_or_park(path, reply, st, rid,
-                                      (r or {}).get("description", "send failed"),
-                                      _retry_after_of(r))
-            st["text_sent"] = True
-            atomic_write(path, reply)
-            history_add("assistant", text, chat_id, thread)
-        for i, act in enumerate(reply.get("actions") or []):
-            if i in st["actions_done"]:
-                continue
-            if is_cancelled(rid):
-                return deliver_reply(path)
-            r = do_action(chat_id, thread, req, act)
-            if not r.get("ok"):
-                return _retry_or_park(path, reply, st, rid,
-                                      f"action {act.get('type')}: {r.get('description')}",
-                                      _retry_after_of(r))
-            st["actions_done"].append(i)
-            atomic_write(path, reply)
-        for i, att in enumerate(reply.get("attachments") or []):
-            if i in st["attachments_sent"]:
-                continue
-            if is_cancelled(rid):
-                return deliver_reply(path)
-            if att.get("file_id"):
-                r = do_action(chat_id, thread, req,
-                              {"type": att.get("type", "document"),
-                               "file_id": att["file_id"],
-                               "caption": att.get("caption")})
-            else:
-                r = send_file(chat_id, att.get("type", "document"),
-                              att.get("file_path") or att.get("path", ""),
-                              att.get("caption"), thread,
-                              att.get("caption_parse_mode"))
-            if not r.get("ok"):
-                return _retry_or_park(path, reply, st, rid,
-                                      f"attachment: {r.get('description')}",
-                                      _retry_after_of(r))
-            st["attachments_sent"].append(i)
-            atomic_write(path, reply)
+        text_was_sent = st["text_sent"]
+        failure = _deliver_text_part(path, reply, st, rid, chat_id,
+                                     thread, reply_to,
+                                     business_connection_id=bcid)
+        if failure is None and not text_was_sent and (
+                reply.get("text") or reply.get("rich_html")
+                or reply.get("rich_blocks")):
+            history_add("assistant", reply.get("text") or "", chat_id, thread)
+        if failure is None:
+            failure = _deliver_actions_part(path, reply, st, rid,
+                                            chat_id, thread, req,
+                                            business_connection_id=bcid)
+        if failure is None:
+            failure = _deliver_attachments_part(
+                path, reply, st, rid, chat_id, thread, req,
+                reply.get("attachments") or [],
+                business_connection_id=bcid)
     except Exception as e:  # poison isolation: count it, never escape
-        return _retry_or_park(path, reply, st, rid, f"{type(e).__name__}: {e}")
+        return _retry_or_park(path, reply, st, rid,
+                              f"{type(e).__name__}: {e}")
+    if failure is not None:
+        return _handle_part_failure(path, reply, st, rid, failure)
     attempts.pop(rid, None)
+    with _mem_delivery_lock:
+        _mem_delivery.pop(rid, None)
     clear_thinking(rid)
     clear_draft_for_request(rid)
     path.unlink(missing_ok=True)
     (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
     (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
+    _delete_request_media(rid)
     log(f"delivered reply {rid}")
     return True
 
 
 def outbound_attachments(data):
-    """Normalize outbound file_path + attachments[] (both supported).
-
-    Regression guard: an earlier version silently ignored
-    attachments[] in outbound files and logged success anyway.
-    """
+    """Normalize top-level file_path/file_id + attachments[] (all
+    supported, file_id included -- it used to be silently dropped
+    in outbound files)."""
     out = []
-    if data.get("file_path") or data.get("path"):
+    if data.get("file_path") or data.get("path") or data.get("file_id"):
         out.append({"type": data.get("type", "document"),
                     "file_path": data.get("file_path") or data.get("path"),
+                    "file_id": data.get("file_id"),
                     "caption": data.get("caption"),
-                    "caption_parse_mode": data.get("caption_parse_mode")})
+                    "caption_parse_mode": data.get("caption_parse_mode"),
+                    "caption_entities": data.get("caption_entities")})
     for att in data.get("attachments") or []:
         if not isinstance(att, dict):
             continue
@@ -1942,17 +4143,28 @@ def outbound_attachments(data):
 def deliver_outbound(path):
     rid = path.stem
     if is_cancelled(rid):
-        path.unlink(missing_ok=True)
+        _cleanup_cancelled(rid, path)
         log(f"outbound suppressed by /cancel {rid}")
         return True
-    data = load_json(path, None)
+    status, data = _load_delivery_file(path)
+    if status == "missing":
+        return True
+    if status == "fresh":
+        return False
     try:
+        if status == "too_large":
+            raise ValueError("outbound file over size cap; parked unparsed")
+        if status == "corrupt":
+            raise ValueError("outbound is not valid JSON")
         _validate_delivery(data, "outbound")
-        # top-level file_path is an attachment too: validate it up front
         if isinstance(data, dict) and (data.get("file_path") or data.get("path")):
             _, err = validate_attachment_path(data.get("file_path") or data.get("path"))
-            if err:
+            if err and err != "file not found":
                 raise ValueError(f"attachment blocked: {err}")
+        if isinstance(data, dict) and data.get("type") is not None \
+                and (data.get("file_path") or data.get("file_id")) \
+                and data["type"] not in _ATTACHMENT_TYPES:
+            raise ValueError("outbound attachment type unsupported")
     except ValueError as e:
         _park_failed(path, rid, str(e))
         return False
@@ -1961,94 +4173,319 @@ def deliver_outbound(path):
         _park_failed(path, rid, f"chat {chat_id} not in outbound allowlist")
         return False
     thread = data.get("message_thread_id")
-    st = _delivery_state(data)
+    bcid = data.get("business_connection_id")
+    st = _delivery_state(data, rid)
     if st.get("next_try", 0) > time.time():
+        _note_next_try(path, st["next_try"])
         return False
     try:
-        for i, att in enumerate(outbound_attachments(data)):
-            if i in st["attachments_sent"]:
-                continue
-            if is_cancelled(rid):
-                return deliver_outbound(path)
-            r = send_file(chat_id, att.get("type", "document"),
-                          att.get("file_path", ""), att.get("caption"), thread,
-                          att.get("caption_parse_mode"))
-            if not r.get("ok"):
-                return _retry_or_park(path, data, st, rid,
-                                      f"attachment: {r.get('description')}",
-                                      _retry_after_of(r))
-            st["attachments_sent"].append(i)
-            atomic_write(path, data)
-        for i, act in enumerate(data.get("actions") or []):
-            if i in st["actions_done"]:
-                continue
-            if is_cancelled(rid):
-                return deliver_outbound(path)
-            r = do_action(chat_id, thread, {}, act)
-            if not r.get("ok"):
-                return _retry_or_park(path, data, st, rid,
-                                      f"action {act.get('type')}: {r.get('description')}",
-                                      _retry_after_of(r))
-            st["actions_done"].append(i)
-            atomic_write(path, data)
-        if data.get("text") and not st["text_sent"]:
-            rich = bool(data.get("rich")) or looks_rich(data["text"])
-            progress = {"chunks_sent": int(st.get("text_chunks_sent") or 0)}
-            def _save():
-                st["text_chunks_sent"] = progress["chunks_sent"]
-                atomic_write(path, data)
-            r = send_text(chat_id, data["text"], thread,
-                          data.get("reply_to_message_id") or data.get("reply_to"),
-                          rich=rich, buttons=data.get("buttons"),
-                          rich_buttons=data.get("rich_buttons"),
-                          progress=progress, on_progress=_save)
-            if not (r and r.get("ok")):
-                return _retry_or_park(path, data, st, rid,
-                                      (r or {}).get("description", "send failed"),
-                                      _retry_after_of(r))
-            st["text_sent"] = True
-            atomic_write(path, data)
+        failure = _deliver_attachments_part(
+            path, data, st, rid, chat_id, thread, {},
+            outbound_attachments(data), business_connection_id=bcid)
+        if failure is None:
+            failure = _deliver_actions_part(path, data, st, rid,
+                                            chat_id, thread, {},
+                                            business_connection_id=bcid)
+        if failure is None:
+            # rich_html/rich_blocks are first-class outbound payloads,
+            # and cancellation is checked before the text starts.
+            failure = _deliver_text_part(
+                path, data, st, rid, chat_id, thread,
+                data.get("reply_to_message_id") or data.get("reply_to"),
+                business_connection_id=bcid)
     except Exception as e:
-        return _retry_or_park(path, data, st, rid, f"{type(e).__name__}: {e}")
+        return _retry_or_park(path, data, st, rid,
+                              f"{type(e).__name__}: {e}")
+    if failure is not None:
+        return _handle_part_failure(path, data, st, rid, failure)
     attempts.pop(rid, None)
+    with _mem_delivery_lock:
+        _mem_delivery.pop(rid, None)
     path.unlink(missing_ok=True)
     log(f"delivered outbound {rid}")
     return True
 
 
+# ------------------------------------------------------------ status
+# Per-thread heartbeats: poller (main getUpdates loop), delivery
+# (reply/outbound worker) and sweeper (inline deadlines/media/status
+# writer). Each thread beats independently; a hang in ANY of them is
+# visible as that thread's timestamp going stale -- one live thread
+# can no longer mask a wedged one. Thresholds differ because the
+# threads legitimately block for different spans: getUpdates
+# long-poll <=35s, a single attachment upload <=300s.
+_HEARTBEAT_THRESHOLDS = {"poller": 90, "delivery": 360, "sweeper": 90}
+_STATUS_LOCK = threading.Lock()
+_STATUS = {
+    "started_at": time.time(),
+    "heartbeats": {"poller": None, "delivery": None, "sweeper": None},
+    "last_poll_ok_at": None,
+    "last_poll_error": None,       # {at, error_code, description}
+    "poll_error_streak": 0,
+    "offset": None,
+    "fatal_error": None,
+    "last_event": None,            # notify-only update kinds
+}
+
+
+def _beat(thread_name):
+    with _STATUS_LOCK:
+        _STATUS["heartbeats"][thread_name] = time.time()
+
+
+def _stale_threads(heartbeats, now=None):
+    now = time.time() if now is None else now
+    stale = []
+    for name, threshold in _HEARTBEAT_THRESHOLDS.items():
+        ts = (heartbeats or {}).get(name)
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool) \
+                or now - ts > threshold:
+            stale.append(name)
+    return stale
+
+
+def _queue_counts(now=None):
+    """Queue counters for status.json. File counts are glob-cheap;
+    media/album/retry need a parse, capped at 1000 small files so a
+    huge queue cannot make the status writer itself the bottleneck."""
+    now = time.time() if now is None else now
+    def files(sub, pat="*.json"):
+        try:
+            return sorted((QUEUE / sub).glob(pat))
+        except Exception:
+            return []
+    requests = files("requests")
+    replies = files("replies")
+    outbound = files("outbound")
+    failed = files("failed")
+    counts = {
+        "pending": len(requests),
+        "processing": len(files("claims", "*.claim")),
+        "replies": len(replies),
+        "outbound": len(outbound),
+        "failed": len(failed),
+        "dead_letter": len([f for f in failed
+                            if f.name.startswith("update-")]),
+        "drafts": len(files("drafts")),
+        "media_pending": 0, "album_pending": 0, "retry": 0,
+        "counts_truncated": False,
+    }
+    oldest = None
+    for f in requests:
+        try:
+            mtime = f.stat().st_mtime
+        except OSError:
+            continue
+        oldest = mtime if oldest is None else min(oldest, mtime)
+    counts["oldest_request_at"] = oldest
+    counts["oldest_request_age_s"] = \
+        max(0, int(now - oldest)) if oldest else None
+    scanned = 0
+    for f in requests:
+        if scanned >= 1000:
+            counts["counts_truncated"] = True
+            break
+        scanned += 1
+        req = load_json(f, None)
+        if isinstance(req, dict) and req.get("media_pending"):
+            counts["media_pending"] += 1
+            if isinstance(req.get("album_items"), list) \
+                    and req["album_items"]:
+                counts["album_pending"] += 1
+    for f in replies + outbound:
+        if scanned >= 1000:
+            counts["counts_truncated"] = True
+            break
+        scanned += 1
+        data = load_json(f, None)
+        st = data.get("_delivery") if isinstance(data, dict) else None
+        nxt = st.get("next_try") if isinstance(st, dict) else None
+        if isinstance(nxt, (int, float)) and nxt > now:
+            counts["retry"] += 1
+    return counts
+
+
+def _status_snapshot(now=None):
+    now = time.time() if now is None else now
+    with _STATUS_LOCK:
+        snap = {
+            "version": __version__,
+            "protocol_version": PROTOCOL_VERSION,
+            "pid": os.getpid(),
+            "started_at": _STATUS["started_at"],
+            "uptime_s": max(0, int(now - _STATUS["started_at"])),
+            "updated_at": now,
+            "heartbeats": dict(_STATUS["heartbeats"]),
+            "heartbeat_thresholds": dict(_HEARTBEAT_THRESHOLDS),
+            "last_poll_ok_at": _STATUS["last_poll_ok_at"],
+            "last_poll_error": _STATUS["last_poll_error"],
+            "poll_error_streak": _STATUS["poll_error_streak"],
+            "offset": _STATUS["offset"],
+            "fatal_error": _STATUS["fatal_error"],
+            "last_event": _STATUS["last_event"],
+        }
+    stale = _stale_threads(snap["heartbeats"], now)
+    snap["stale_threads"] = stale
+    snap["state"] = ("error" if snap["fatal_error"]
+                     else "stale" if stale else "healthy")
+    snap["counts"] = _queue_counts(now)
+    return snap
+
+
+def _write_status(now=None):
+    """Atomically write status.json (0600, no secrets: counters, pid,
+    timestamps and scrubbed error text only). Never raises."""
+    try:
+        atomic_write(STATUS_PATH, _status_snapshot(now))
+        return True
+    except Exception as e:
+        log(f"status write failed: {scrub(str(e))[:160]}")
+        return False
+
+
+def _read_status():
+    status, data = load_json_status(STATUS_PATH, None)
+    return data if status == "ok" and isinstance(data, dict) else None
+
+
+def _sd_notify(state):
+    """systemd sd_notify without libsystemd: one datagram to
+    NOTIFY_SOCKET. No-op when not running under systemd (manual /
+    Task Scheduler / cron). Never raises."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return False
+    try:
+        import socket
+        if addr.startswith("@"):
+            addr = "\0" + addr[1:]  # abstract namespace socket
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(state.encode(), addr)
+        return True
+    except Exception:
+        return False
+
+
+def _write_heartbeat(thread_name="sweeper"):
+    """Beat *thread_name*, rewrite status.json atomically, and keep
+    the legacy single-file heartbeat (oldest thread timestamp) for
+    older hooks. Write failures (full disk, permissions) must never
+    kill the daemon; log and carry on. Returns False if the legacy
+    heartbeat file could not be written."""
+    _beat(thread_name)
+    _write_status()
+    try:
+        with _STATUS_LOCK:
+            beats = [t for t in _STATUS["heartbeats"].values() if t]
+        oldest = int(min(beats)) if beats else int(time.time())
+        (BRIDGE / "heartbeat").write_text(str(oldest))
+        return True
+    except Exception as e:
+        log(f"heartbeat write failed: {scrub(str(e))[:160]}")
+        return False
+
+
+# next_try peek cache: (path -> (mtime_ns, size, next_try)). A reply/
+# outbound file backing off is skipped by stat alone, without parsing
+# it again every 500ms pass. Populated whenever delivery state is
+# persisted or a future next_try is observed; keyed by mtime+size so
+# any rewrite invalidates it.
+_next_try_cache = {}
+_next_try_cache_lock = threading.Lock()
+
+
+def _note_next_try(path, next_try):
+    try:
+        st = path.stat()
+    except OSError:
+        return
+    with _next_try_cache_lock:
+        if len(_next_try_cache) > 4096:
+            _next_try_cache.clear()
+        _next_try_cache[str(path)] = (st.st_mtime_ns, st.st_size,
+                                      float(next_try or 0))
+
+
+def _backing_off(path, now=None):
+    now = time.time() if now is None else now
+    with _next_try_cache_lock:
+        entry = _next_try_cache.get(str(path))
+    if not entry:
+        return False
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return (st.st_mtime_ns, st.st_size) == entry[:2] and entry[2] > now
+
+
+def _delivery_pass():
+    """One sequential pass over replies/drafts/outbound. Delivery
+    order is preserved (single worker); per-file isolation means one
+    poison file never blocks the rest of the pass. Files known to be
+    backing off (next_try in the future, mtime unchanged) are
+    skipped without parsing."""
+    _beat("delivery")
+    for sub, fn in (("replies", deliver_reply), ("drafts", deliver_draft),
+                    ("outbound", deliver_outbound)):
+        for path in sorted((QUEUE / sub).glob("*.json")):
+            if sub != "drafts" and _backing_off(path):
+                continue
+            try:
+                fn(path)
+            except Exception as e:
+                log(f"{fn.__name__} error {path.name}: "
+                    f"{scrub(str(e))[:160]}")
+            _beat("delivery")
+
+
+def _delivery_worker():
+    while True:
+        _delivery_pass()
+        time.sleep(0.5)
+
+
 def reply_loop():
-    """Poll replies/outbound every 500ms; sweeper for orphans every 15s.
-    Per-file isolation: one poison file never blocks the rest."""
+    """Delivery runs on its OWN thread so a long attachment upload
+    (up to the 300s api timeout) cannot block the inline-deadline
+    sweep, heartbeat, or media recovery on this loop. Known limit,
+    by design: deliveries themselves stay sequential to preserve
+    order, so a long upload still delays LATER replies/outbound --
+    only the deadline/heartbeat path is preemptive."""
+    threading.Thread(target=_delivery_worker, daemon=True,
+                     name="delivery-worker").start()
     last_sweep = 0
+    last_status = 0
+    last_watchdog = 0
     last_media_cleanup = 0
     while True:
-        for p in sorted((QUEUE / "replies").glob("*.json")):
-            try:
-                deliver_reply(p)
-            except Exception as e:
-                log(f"deliver_reply error {p.name}: {scrub(str(e))[:160]}")
-        for p in sorted((QUEUE / "drafts").glob("*.json")):
-            try:
-                deliver_draft(p)
-            except Exception as e:
-                log(f"deliver_draft error {p.name}: {scrub(str(e))[:160]}")
-        for p in sorted((QUEUE / "outbound").glob("*.json")):
-            try:
-                deliver_outbound(p)
-            except Exception as e:
-                log(f"deliver_outbound error {p.name}: {scrub(str(e))[:160]}")
+        _beat("sweeper")
         try:
             sweep_inline_deadlines()
         except Exception as e:
             log(f"inline sweep error: {scrub(str(e))[:160]}")
         try:
+            if time.time() - last_status >= 5:
+                last_status = time.time()
+                _write_heartbeat("sweeper")
+            if time.time() - last_watchdog >= 30:
+                last_watchdog = time.time()
+                # systemd watchdog: ping ONLY while every thread is
+                # within its heartbeat threshold, so a wedged poller
+                # or delivery thread stops the pings and systemd
+                # (WatchdogSec) restarts the daemon. The keepalive
+                # kill path covers non-systemd supervisors.
+                with _STATUS_LOCK:
+                    beats = dict(_STATUS["heartbeats"])
+                if not _stale_threads(beats):
+                    _sd_notify("WATCHDOG=1")
             if time.time() - last_sweep >= 15:
                 last_sweep = time.time()
                 for rid in list(thinking_map()):
                     if not (QUEUE / "requests" / f"{rid}.json").exists() and \
                        not (QUEUE / "replies" / f"{rid}.json").exists():
                         clear_thinking(rid)
-                (BRIDGE / "heartbeat").write_text(str(int(time.time())))
+                recover_media_pending()
             if time.time() - last_media_cleanup >= 3600:
                 last_media_cleanup = time.time()
                 cleanup_media(ttl_days=int(CFG.get("media_retention_days", 7)))
@@ -2060,10 +4497,20 @@ def reply_loop():
         time.sleep(0.5)
 
 
+def _member_status(member):
+    """ChatMember -> {status, user_id, is_member} minimal summary."""
+    member = member if isinstance(member, dict) else {}
+    return {"status": member.get("status"),
+            "user_id": (member.get("user") or {}).get("id"),
+            "is_member": member.get("is_member")}
+
+
 def _minimal_payload(kind, raw):
     """Only the fields needed to process/answer this update kind.
     Used when store_raw_updates is false: the raw Telegram object
-    (sender profile, chat details, ...) never reaches disk."""
+    (sender profile, chat details, ...) never reaches disk. Every
+    queued kind carries enough to act on it (ids for the reply path,
+    old/new status, query_id, ...) -- see UPDATE_POLICY."""
     raw = raw if isinstance(raw, dict) else {}
     if kind == "inline_query":
         return {"id": raw.get("id"), "query": raw.get("query") or ""}
@@ -2072,98 +4519,361 @@ def _minimal_payload(kind, raw):
         return {"id": raw.get("id"), "data": raw.get("data") or "",
                 "message_id": m.get("message_id"),
                 "chat_id": (m.get("chat") or {}).get("id"),
-                "inline_message_id": raw.get("inline_message_id")}
+                "message_thread_id": m.get("message_thread_id"),
+                "inaccessible_message": m.get("date") == 0,
+                "inline_message_id": raw.get("inline_message_id"),
+                "chat_instance": raw.get("chat_instance"),
+                "game_short_name": raw.get("game_short_name")}
     if kind == "poll_answer":
         return {"poll_id": raw.get("poll_id"),
-                "option_ids": raw.get("option_ids") or []}
-    if kind == "poll":
-        return {"id": raw.get("id"), "question": raw.get("question"),
-                "options": [o.get("text") for o in raw.get("options") or []
-                            if isinstance(o, dict)],
-                "total_voter_count": raw.get("total_voter_count")}
-    if kind in ("message_reaction", "message_reaction_count"):
+                "option_ids": raw.get("option_ids") or [],
+                "user_id": (raw.get("user") or {}).get("id"),
+                "voter_chat_id": (raw.get("voter_chat") or {}).get("id")}
+    if kind == "message_reaction":
         return {"message_id": raw.get("message_id"),
                 "chat_id": (raw.get("chat") or {}).get("id"),
-                "new_reaction": raw.get("new_reaction"),
-                "reactions": raw.get("reactions")}
+                "user_id": (raw.get("user") or {}).get("id"),
+                "actor_chat_id": (raw.get("actor_chat") or {}).get("id"),
+                "old_reaction": raw.get("old_reaction"),
+                "new_reaction": raw.get("new_reaction")}
     if kind == "chosen_inline_result":
         return {"result_id": raw.get("result_id"),
                 "query": raw.get("query") or "",
                 "inline_message_id": raw.get("inline_message_id")}
-    if kind == "edited_message":
+    if kind in ("edited_message", "edited_business_message"):
         return {"message_id": raw.get("message_id"),
                 "text": raw.get("text") or raw.get("caption") or "",
-                "chat_id": (raw.get("chat") or {}).get("id")}
+                "chat_id": (raw.get("chat") or {}).get("id"),
+                "business_connection_id":
+                    raw.get("business_connection_id")}
+    if kind in ("chat_member", "my_chat_member"):
+        return {"chat_id": (raw.get("chat") or {}).get("id"),
+                "from_user_id": (raw.get("from") or {}).get("id"),
+                "old_chat_member": _member_status(raw.get("old_chat_member")),
+                "new_chat_member": _member_status(raw.get("new_chat_member")),
+                "via_join_request": raw.get("via_join_request"),
+                "via_chat_folder_invite_link":
+                    raw.get("via_chat_folder_invite_link")}
+    if kind == "chat_join_request":
+        link = raw.get("invite_link") or {}
+        return {"chat_id": (raw.get("chat") or {}).get("id"),
+                "user_id": (raw.get("from") or {}).get("id"),
+                "user_chat_id": raw.get("user_chat_id"),
+                "query_id": raw.get("query_id"),
+                "bio": (raw.get("bio") or "")[:512],
+                "invite_link_name": link.get("name")}
+    if kind == "business_connection":
+        return {"id": raw.get("id"),
+                "user_id": (raw.get("user") or {}).get("id"),
+                "user_chat_id": raw.get("user_chat_id"),
+                "is_enabled": raw.get("is_enabled"),
+                "can_reply": raw.get("can_reply")}
+    if kind == "purchased_paid_media":
+        media = raw.get("paid_media") or []
+        return {"user_id": (raw.get("from") or {}).get("id"),
+                "paid_media_payload":
+                    (raw.get("paid_media_payload") or "")[:512],
+                "paid_media_types": [m.get("type") for m in media
+                                     if isinstance(m, dict)]}
+    if kind == "subscription":
+        return {"user_id": (raw.get("user") or {}).get("id"),
+                "invoice_payload": (raw.get("invoice_payload") or "")[:512],
+                "is_canceled": raw.get("is_canceled"),
+                "is_restored": raw.get("is_restored")}
     # Generic kinds: identifiers only, never the whole object.
     return {k: raw[k] for k in ("id", "message_id", "chat_id", "status")
             if k in raw}
 
 
+# ------------------------------------------------------- update policy
+# Every official Bot API update type (29) has exactly one policy:
+#   queue       -> worker request with a defined reply path
+#   config      -> queued only when config enables it (edited/inline)
+#   notify      -> logged + status.json last_event, NO worker queue
+#   internal    -> handled by the daemon itself, never queued
+#   unsupported -> not requested from Telegram; if one still arrives
+#                  (stale allowed_updates on Telegram's side) it is
+#                  logged and dropped, never queued
+# "allowed" is whether the kind is in getUpdates allowed_updates.
+# Widget queries are deliberately unsupported: answerWidgetQuery has
+# a ~15s deadline and needs sign_data, which the file-queue + worker
+# model cannot meet; requesting them would only produce unanswered
+# widgets. Shipping/pre-checkout/channel/guest/managed-bot updates
+# are likewise out of scope for a personal file-queue bridge.
+UPDATE_POLICY = {
+    "message":                    {"policy": "queue", "allowed": True},
+    "edited_message":             {"policy": "config", "allowed": True},
+    "channel_post":               {"policy": "unsupported", "allowed": False},
+    "edited_channel_post":        {"policy": "unsupported", "allowed": False},
+    "business_connection":        {"policy": "notify", "allowed": True},
+    "business_message":           {"policy": "queue", "allowed": True},
+    "edited_business_message":    {"policy": "config", "allowed": True},
+    "deleted_business_messages":  {"policy": "unsupported", "allowed": False},
+    "message_reaction":           {"policy": "queue", "allowed": True},
+    "message_reaction_count":     {"policy": "unsupported", "allowed": False},
+    "inline_query":               {"policy": "config", "allowed": True},
+    "chosen_inline_result":       {"policy": "notify", "allowed": True},
+    "callback_query":             {"policy": "queue", "allowed": True},
+    "shipping_query":             {"policy": "unsupported", "allowed": False},
+    "pre_checkout_query":         {"policy": "unsupported", "allowed": False},
+    "purchased_paid_media":       {"policy": "notify", "allowed": True},
+    "poll":                       {"policy": "unsupported", "allowed": False},
+    "poll_answer":                {"policy": "queue", "allowed": True},
+    "my_chat_member":             {"policy": "notify", "allowed": True},
+    "chat_member":                {"policy": "queue", "allowed": True},
+    "chat_join_request":          {"policy": "queue", "allowed": True},
+    "chat_boost":                 {"policy": "unsupported", "allowed": False},
+    "removed_chat_boost":         {"policy": "unsupported", "allowed": False},
+    "managed_bot":                {"policy": "unsupported", "allowed": False},
+    "guest_message":              {"policy": "unsupported", "allowed": False},
+    "stopped_message_generation": {"policy": "internal", "allowed": True},
+    "widget_query":               {"policy": "unsupported", "allowed": False},
+    "shared_widget_query":        {"policy": "unsupported", "allowed": False},
+    "subscription":               {"policy": "notify", "allowed": True},
+}
+# Kinds whose worker reply is part of a conversation and which get a
+# "thinking..." indicator. Everything else (reactions, votes, member
+# changes, join requests) must never post one.
+CONVERSATIONAL_KINDS = {"message", "album", "rich_format",
+                        "business_message", "edited_message",
+                        "edited_business_message", "callback_query"}
+
 def queue_generic(kind, user_id, chat_id, thread, text, raw, message_id=None,
-                  extra_fields=None):
-    """Queue non-message updates. Both user AND chat must be allowlisted
-    (chat may be None only for chat-less kinds like poll_answer)."""
+                  extra_fields=None, update_id=None, thinking=False,
+                  allow_unlisted_chat=False):
+    """Queue non-message updates. The user must be allowlisted and the
+    chat (when there is one) must be allowlisted too, except kinds
+    whose whole point is a not-yet-allowlisted chat
+    (chat_join_request: allow_unlisted_chat=True, still gated on the
+    allowlisted user). chat_id=None is only for kinds with another
+    defined reply path (inline callback -> editMessageText by
+    inline_message_id, poll_answer -> the voter's private chat is
+    passed as chat_id by the caller). A "thinking..." indicator is
+    posted only for conversational kinds (thinking=True)."""
     if user_id not in ALLOW_USERS:
         return False
-    if chat_id is not None and not chat_allowed(chat_id):
+    if chat_id is not None and not chat_allowed(chat_id) \
+            and not allow_unlisted_chat:
         log(f"ignored {kind} from non-allowlisted chat {chat_id}")
         return False
-    rid = str(uuid.uuid4())
+    rid = _new_rid(update_id)
     if is_cancelled(rid):
         return False
-    req = {"id": rid, "kind": kind, "chat_id": chat_id,
+    if _valid_update_id(update_id) and _request_seen(rid):
+        log(f"duplicate update {update_id} skipped (request {rid} seen)")
+        return False
+    req = {"protocol_version": PROTOCOL_VERSION,
+           "id": rid, "kind": kind, "chat_id": chat_id,
            "user_id": user_id, "message_id": message_id,
            "message_thread_id": thread, "text": text or "",
-           "history": history_tail(chat_id=chat_id, thread=thread),
+           "history": history_tail(chat_id=chat_id, thread=thread)
+                      if chat_id is not None and chat_allowed(chat_id)
+                      else [],
            "instruction": "",
            "input_kinds": [kind],
            **({"raw": raw} if CFG.get("store_raw_updates")
               else {"payload": _minimal_payload(kind, raw)}),
            "created_at": now_iso(), "created_ts": time.time(),
+           **({"update_id": update_id} if _valid_update_id(update_id) else {}),
            **(extra_fields or {})}
     atomic_write(QUEUE / "requests" / f"{rid}.json", req)
-    if chat_id is not None:
-        send_thinking(rid, chat_id, thread)
+    if kind == "inline_query":
+        _inline_hint_add(rid)
+    if thinking and chat_id is not None and chat_allowed(chat_id):
+        send_thinking(rid, chat_id, thread,
+                      business_connection_id=req.get(
+                          "business_connection_id"))
     log(f"queued {kind} {rid}")
     return rid
 
+# Recent callback taps, for duplicate-tap suppression: signature ->
+# (rid, monotonic ts). A second identical tap while the first request
+# is still pending is acked but not queued again; once the worker
+# replied (request gone) the same tap queues normally (pagination).
+_recent_callbacks = {}
+_recent_callbacks_lock = threading.Lock()
+_CALLBACK_DEDUP_SECONDS = 30
+
+
+def _answer_callback(cq, text=None, url=None, show_alert=False):
+    payload = {"callback_query_id": cq.get("id")}
+    if url:
+        payload["url"] = url
+    if text:
+        payload["text"] = text[:200]
+        payload["show_alert"] = bool(show_alert)
+    r = api("answerCallbackQuery", payload, timeout=15)
+    if not r.get("ok"):
+        log(f"answerCallbackQuery failed: "
+            f"{scrub(str(r.get('description')))[:120]}")
+    return r
+
+
+def _handle_callback(cq, uid):
+    """Callback queries in all their shapes:
+    - message in an allowlisted chat: queued, reply sends/edits there;
+    - inline_message_id only: queued with chat_id=None, the reply is
+      mapped to editMessageText(inline_message_id) at delivery;
+    - inaccessible message (date=0): queued against its chat when
+      allowlisted (reply is a NEW message; the original cannot be
+      edited), else via inline_message_id when present;
+    - game_short_name: answered immediately with the configured
+      game_url, or an explicit "not configured" alert; never queued
+      (a worker cannot launch a game);
+    - no reachable reply path at all: acked "not supported", never
+      queued to park in failed/ later.
+    Only allowlisted users are served; strangers get a bare ack."""
+    cq = cq if isinstance(cq, dict) else {}
+    user_id = (cq.get("from") or {}).get("id")
+    if user_id not in ALLOW_USERS:
+        _answer_callback(cq)
+        return True
+    if cq.get("game_short_name"):
+        game_url = CFG.get("game_url") or ""
+        if game_url:
+            _answer_callback(cq, url=game_url)
+        else:
+            _answer_callback(
+                cq, text="Game is not configured on this bridge "
+                         "(set game_url in config.json).",
+                show_alert=True)
+        log(f"callback game {cq.get('game_short_name')!r} answered "
+            f"({'url' if game_url else 'not configured'}); not queued")
+        return True
+    m = cq.get("message") or {}
+    chat_id = (m.get("chat") or {}).get("id")
+    inaccessible = bool(m) and m.get("date") == 0
+    inline_mid = cq.get("inline_message_id")
+    if chat_id is not None and not chat_allowed(chat_id) \
+            and not inline_mid:
+        _answer_callback(cq, text="This chat is not allowlisted.")
+        log(f"ignored callback_query from non-allowlisted chat {chat_id}")
+        return True
+    if chat_id is None and not inline_mid:
+        _answer_callback(cq, text="Not supported by this bridge.",
+                         show_alert=True)
+        log("callback_query with neither message nor "
+            "inline_message_id; acked not-supported, not queued")
+        return True
+    # Duplicate-tap suppression while the first tap is still pending.
+    signature = (user_id, inline_mid or (chat_id, m.get("message_id")),
+                 cq.get("data") or "")
+    now = time.monotonic()
+    with _recent_callbacks_lock:
+        for sig, (_rid, ts) in list(_recent_callbacks.items()):
+            if now - ts > _CALLBACK_DEDUP_SECONDS:
+                _recent_callbacks.pop(sig, None)
+        prev = _recent_callbacks.get(signature)
+    if prev and (QUEUE / "requests" / f"{prev[0]}.json").exists():
+        _answer_callback(cq, text="Already working on it…")
+        log(f"duplicate callback tap suppressed (request {prev[0]} "
+            "still pending)")
+        return True
+    _answer_callback(cq)
+    extra = {"callback_query_id": cq.get("id"),
+             "chat_instance": cq.get("chat_instance"),
+             "inline_message_id": inline_mid,
+             "inaccessible_message": inaccessible}
+    rid = queue_generic(
+        "callback_query", user_id,
+        chat_id if chat_allowed(chat_id) else None,
+        m.get("message_thread_id"), cq.get("data") or "", cq,
+        m.get("message_id"), extra_fields=extra, update_id=uid,
+        thinking=bool(chat_allowed(chat_id)) and not inaccessible)
+    if rid:
+        with _recent_callbacks_lock:
+            _recent_callbacks[signature] = (rid, now)
+    return True
+
+
+def _notify_update(kind, obj):
+    """Notify-only kinds (UPDATE_POLICY): log + status.json
+    last_event, never a worker request. Only events about an
+    allowlisted user/chat are recorded; strangers are dropped."""
+    obj = obj if isinstance(obj, dict) else {}
+    user_id = ((obj.get("from") or obj.get("user") or {}).get("id"))
+    chat_id = (obj.get("chat") or {}).get("id")
+    if user_id not in ALLOW_USERS and not chat_allowed(chat_id):
+        return True
+    payload = _minimal_payload(kind, obj)
+    with _STATUS_LOCK:
+        _STATUS["last_event"] = {"kind": kind, "at": time.time(),
+                                 "payload": payload}
+    log(f"event {kind}: {scrub(json.dumps(payload, ensure_ascii=False))[:300]}")
+    return True
+
 
 def handle_update(upd):
-    if upd.get("message"):
-        handle_message(upd["message"]); return
-    if upd.get("business_message"):
-        handle_message(upd["business_message"]); return
-    if upd.get("stopped_message_generation"):
-        handle_stopped_generation(upd["stopped_message_generation"])
-        return
-    if upd.get("edited_message") or upd.get("edited_business_message"):
-        msg = upd.get("edited_message") or upd.get("edited_business_message")
+    """Dispatch one update per UPDATE_POLICY. update_id (when
+    present) must be a non-negative int; request-creating updates
+    dedup by deterministic rid, so a redelivery after a
+    crash-before-offset-persist is skipped. Commands without a
+    request may run twice in that window (see handle_message).
+    Unsupported kinds (widget/shipping/channel/...) are logged and
+    dropped, never queued. Returns True if handled/skipped cleanly."""
+    if not isinstance(upd, dict):
+        log("skipped non-dict update")
+        return False
+    uid = upd.get("update_id")
+    if "update_id" in upd and not _valid_update_id(uid):
+        log(f"skipped update with invalid update_id {uid!r}")
+        return False
+    if _valid_update_id(uid) and _request_seen(_rid_for_update(uid)):
+        log(f"duplicate update {uid} skipped")
+        return True
+    kind = _update_kind(upd)
+    if kind == "unknown":
+        log("skipped update with no known kind "
+            f"(keys: {sorted(k for k in upd if k != 'update_id')[:8]})")
+        return True
+    policy = UPDATE_POLICY[kind]["policy"]
+    if policy == "unsupported":
+        # Deliberately not requested in allowed_updates; arriving
+        # anyway (stale Telegram-side setting) must not queue work
+        # the bridge cannot answer (e.g. widget_query needs
+        # answerWidgetQuery within ~15s with sign_data).
+        log(f"ignored unsupported update kind {kind} "
+            "(not supported by this bridge; see UPDATE_POLICY)")
+        return True
+    obj = upd.get(kind) if isinstance(upd.get(kind), dict) else {}
+    if kind == "message":
+        handle_message(obj, update_id=uid); return True
+    if kind == "business_message":
+        handle_message(obj, update_id=uid,
+                       business_connection_id=obj.get(
+                           "business_connection_id"))
+        return True
+    if kind == "stopped_message_generation":
+        handle_stopped_generation(obj)
+        return True
+    if kind in ("edited_message", "edited_business_message"):
         if CFG.get("edited_message_mode") == "queue":
-            sender = msg.get("from") or {}; chat = msg.get("chat") or {}
-            if sender.get("id") in ALLOW_USERS and chat_allowed(chat.get("id")):
-                queue_generic("edited_message", sender.get("id"), chat.get("id"),
-                              msg.get("message_thread_id"),
-                              msg.get("text") or msg.get("caption") or "",
-                              msg, msg.get("message_id"))
+            sender = obj.get("from") or {}; chat = obj.get("chat") or {}
+            if sender.get("id") in ALLOW_USERS \
+                    and chat_allowed(chat.get("id")):
+                queue_generic(
+                    kind, sender.get("id"), chat.get("id"),
+                    obj.get("message_thread_id"),
+                    obj.get("text") or obj.get("caption") or "",
+                    obj, obj.get("message_id"), update_id=uid,
+                    thinking=True,
+                    extra_fields=({"business_connection_id":
+                                   obj.get("business_connection_id")}
+                                  if obj.get("business_connection_id")
+                                  else None))
         else:
             log("ignored edited message (edited_message_mode=ignore)")
-        return
-    if upd.get("callback_query"):
-        cq = upd["callback_query"]
-        api("answerCallbackQuery", {"callback_query_id": cq["id"]}, timeout=15)
-        m = cq.get("message") or {}
-        queue_generic("callback_query", (cq.get("from") or {}).get("id"),
-                      (m.get("chat") or {}).get("id"), m.get("message_thread_id"),
-                      cq.get("data") or "", cq, m.get("message_id"))
-        return
-    if upd.get("inline_query"):
-        iq = upd["inline_query"]
+        return True
+    if kind == "callback_query":
+        return _handle_callback(obj, uid)
+    if kind == "inline_query":
+        iq = obj
         if (iq.get("from") or {}).get("id") not in ALLOW_USERS:
             # Inline allowlist: strangers get an empty answer, no echo.
-            api("answerInlineQuery", {"inline_query_id": iq["id"],
+            api("answerInlineQuery", {"inline_query_id": iq.get("id"),
                                       "cache_time": 0, "results": []},
                 timeout=15)
-            return
+            return True
         if CFG.get("inline_mode") == "queue":
             # Delegated to a worker with a hard deadline: if no reply
             # arrives within inline_answer_timeout_seconds, the delivery
@@ -2174,49 +4884,109 @@ def handle_update(upd):
                           extra_fields={
                               "inline_query_id": iq.get("id"),
                               "inline_deadline_ts": time.time() + timeout,
-                              "inline_state": "pending"})
-            return
+                              "inline_state": "pending"},
+                          update_id=uid)
+            return True
         if CFG.get("inline_mode") == "disabled":
-            api("answerInlineQuery", {"inline_query_id": iq["id"],
-                                      "cache_time": 0, "results": []}, timeout=15)
-            return
-        api("answerInlineQuery", {"inline_query_id": iq["id"], "cache_time": 0,
+            api("answerInlineQuery", {"inline_query_id": iq.get("id"),
+                                      "cache_time": 0, "results": []},
+                timeout=15)
+            return True
+        api("answerInlineQuery", {"inline_query_id": iq.get("id"),
+            "cache_time": 0,
             "results": [{"type": "article", "id": "1", "title": "Bridge",
-                         "input_message_content": {"message_text": iq.get("query") or "…"}}]},
+                         "input_message_content": {
+                             "message_text": iq.get("query") or "…"}}]},
             timeout=15)
-        return
-    for kind in ("chosen_inline_result", "poll", "poll_answer",
-                 "message_reaction", "message_reaction_count", "chat_member",
-                 "my_chat_member", "chat_join_request", "business_connection",
-                 "deleted_business_messages", "purchased_paid_media",
-                 "chat_boost", "removed_chat_boost", "widget_query",
-                 "shared_widget_query", "subscription"):
-        if upd.get(kind) is not None:
-            obj = upd[kind] if isinstance(upd[kind], dict) else {}
-            user = (obj.get("from") or obj.get("user") or {})
-            chat = obj.get("chat") or {}
-            if user.get("id") in ALLOW_USERS:
-                queue_generic(kind, user.get("id"), chat.get("id"),
-                              None, "", obj)
-            return
+        return True
+    if policy == "notify":
+        return _notify_update(kind, obj)
+    if kind == "message_reaction":
+        chat_id = (obj.get("chat") or {}).get("id")
+        user_id = (obj.get("user") or {}).get("id")
+        actor_chat_id = (obj.get("actor_chat") or {}).get("id")
+        # Anonymous/channel reactions have actor_chat instead of user;
+        # they are queued only in an allowlisted chat, attributed to
+        # the chat. Named reactions need the allowlisted user AND chat.
+        if user_id in ALLOW_USERS:
+            queue_generic(kind, user_id, chat_id, None, "", obj,
+                          obj.get("message_id"), update_id=uid)
+        elif actor_chat_id is not None and chat_allowed(chat_id):
+            queue_generic(kind, next(iter(ALLOW_USERS), None), chat_id,
+                          None, "", obj, obj.get("message_id"),
+                          update_id=uid,
+                          extra_fields={"actor_chat_id": actor_chat_id,
+                                        "anonymous_actor": True})
+        return True
+    if kind == "poll_answer":
+        user_id = (obj.get("user") or {}).get("id")
+        voter_chat_id = (obj.get("voter_chat") or {}).get("id")
+        if user_id in ALLOW_USERS:
+            # Reply path: the voter's private chat (chat_id=user_id).
+            queue_generic(kind, user_id, user_id, None, "", obj,
+                          update_id=uid)
+        elif voter_chat_id is not None and chat_allowed(voter_chat_id):
+            queue_generic(kind, next(iter(ALLOW_USERS), None),
+                          voter_chat_id, None, "", obj, update_id=uid,
+                          extra_fields={"voter_chat_id": voter_chat_id,
+                                        "anonymous_actor": True})
+        return True
+    if kind == "chat_member":
+        chat_id = (obj.get("chat") or {}).get("id")
+        actor_id = (obj.get("from") or {}).get("id")
+        member_id = ((obj.get("new_chat_member") or {}).get("user")
+                     or {}).get("id")
+        # Queue when the operator acted, is the member who changed,
+        # or the chat is allowlisted (greet/moderate in own groups);
+        # attribute to an allowlisted user for the reply path.
+        if chat_allowed(chat_id) and (
+                actor_id in ALLOW_USERS or member_id in ALLOW_USERS
+                or chat_id in ALLOW_CHATS):
+            queue_generic(kind,
+                          actor_id if actor_id in ALLOW_USERS
+                          else next(iter(ALLOW_USERS), None),
+                          chat_id, None, "", obj, update_id=uid)
+        return True
+    if kind == "chat_join_request":
+        chat_id = (obj.get("chat") or {}).get("id")
+        user_id = (obj.get("from") or {}).get("id")
+        # The group may not be allowlisted yet -- that is the point of
+        # a join request. Gate: allowlisted chat (operator's group,
+        # any requester) or allowlisted requester. The worker answers
+        # with approve_join/decline_join actions.
+        if chat_id in ALLOW_CHATS or user_id in ALLOW_USERS:
+            queue_generic(
+                kind,
+                user_id if user_id in ALLOW_USERS
+                else next(iter(ALLOW_USERS), None),
+                chat_id, None, obj.get("bio") or "", obj,
+                update_id=uid, allow_unlisted_chat=True,
+                extra_fields={"join_query_id": obj.get("query_id"),
+                              "join_user_id": user_id,
+                              "user_chat_id": obj.get("user_chat_id")})
+        return True
+    log(f"ignored update kind {kind} (policy {policy}, no handler)")
+    return True
 
 
-_ALLOWED_UPDATES = ["message", "edited_message", "business_connection",
-                    "business_message", "edited_business_message",
-                    "deleted_business_messages", "message_reaction",
-                    "message_reaction_count", "inline_query",
-                    "chosen_inline_result", "callback_query",
-                    "purchased_paid_media", "poll", "poll_answer",
-                    "my_chat_member", "chat_member", "chat_join_request",
-                    "chat_boost", "removed_chat_boost",
-                    "stopped_message_generation", "widget_query",
-                    "shared_widget_query", "subscription"]
+# Derived from UPDATE_POLICY so the requested set can never drift
+# from the documented policy table.
+_ALLOWED_UPDATES = [kind for kind, spec in UPDATE_POLICY.items()
+                    if spec["allowed"]]
+
+# The instance lock byte lives at this offset, past the JSON identity
+# record at the start of daemon.instance.lock. Windows byte-range
+# locks are mandatory: locking byte 0 would make the identity record
+# unreadable to the hook exactly when it needs the pid to kill a
+# wedged daemon. POSIX flock ignores the offset (whole file).
+_INSTANCE_LOCK_OFFSET = 8192
 
 
 def acquire_instance_lock(fh):
-    """Non-blocking exclusive lock: msvcrt on Windows, fcntl on POSIX."""
+    """Non-blocking exclusive lock: msvcrt byte-range on Windows
+    (at _INSTANCE_LOCK_OFFSET), fcntl.flock on POSIX."""
     try:
-        fh.seek(0)
+        fh.seek(_INSTANCE_LOCK_OFFSET)
         if os.name == "nt":
             import msvcrt
             msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
@@ -2228,85 +4998,583 @@ def acquire_instance_lock(fh):
         return False
 
 
+def _write_instance_info(fh):
+    """After acquiring the instance lock, record pid + start time in
+    daemon.instance.lock (JSON, before the locked byte) and in
+    daemon.pid (pid line + started_at line). This is what lets the
+    hook/keepalive identify -- and, when wedged, safely kill -- a
+    daemon it did not spawn (systemd/Task Scheduler/manual start),
+    and reject a reused pid whose creation/start time differs."""
+    started_at = time.time()
+    with _STATUS_LOCK:
+        _STATUS["started_at"] = started_at
+        for name in _STATUS["heartbeats"]:
+            _STATUS["heartbeats"][name] = started_at
+    record = {"pid": os.getpid(), "started_at": started_at,
+              "started_iso": datetime.fromtimestamp(
+                  started_at, timezone.utc).isoformat(),
+              "version": __version__}
+    try:
+        fh.seek(0)
+        fh.truncate()
+        fh.write(json.dumps(record).encode("utf-8") + b"\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    except Exception as e:
+        log(f"could not write instance info: {scrub(str(e))[:120]}")
+    try:
+        tmp = BRIDGE / f".daemon.pid.tmp.{os.getpid()}"
+        tmp.write_text(f"{os.getpid()}\n{started_at}\n",
+                       encoding="utf-8")
+        os.replace(tmp, BRIDGE / "daemon.pid")
+    except Exception as e:
+        log(f"could not write daemon.pid: {scrub(str(e))[:120]}")
+    return record
+
+
+def _remove_own_pidfile():
+    try:
+        first = (BRIDGE / "daemon.pid").read_text(
+            encoding="utf-8").splitlines()[0].strip()
+        if int(first) == os.getpid():
+            (BRIDGE / "daemon.pid").unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+_UPDATE_MAX_FAILURES = 3
+_UPDATE_FAILURE_BACKOFF = (5, 15)
+
+
+def _sanitize_update_failures(raw):
+    """{str(uid): {attempts, next_try, first_seen, last_seen, error}}
+    with malformed entries dropped (never fatal: the offset is the
+    critical field, the failure counters are bookkeeping)."""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, entry in raw.items():
+        try:
+            uid = int(key)
+        except Exception:
+            continue
+        if uid < 0 or not isinstance(entry, dict):
+            continue
+        attempts = entry.get("attempts")
+        if not isinstance(attempts, int) or isinstance(attempts, bool) \
+                or attempts < 0:
+            continue
+        next_try = entry.get("next_try")
+        out[str(uid)] = {
+            "attempts": attempts,
+            "next_try": next_try if isinstance(next_try, (int, float))
+            and not isinstance(next_try, bool) else 0,
+            "first_seen": entry.get("first_seen"),
+            "last_seen": entry.get("last_seen"),
+            "error": scrub(str(entry.get("error") or ""))[:200]}
+    return out
+
+
+def load_state():
+    """("missing"|"ok"|"corrupt", state|None). Corrupt includes a
+    non-object file and any offset that is not an int >= 0 (bool
+    included): guessing an offset either replays or drops updates."""
+    status, value = load_json_status(STATE, None)
+    if status == "missing":
+        return "missing", None
+    if status != "ok" or not isinstance(value, dict) \
+            or not _valid_update_id(value.get("offset")):
+        return "corrupt", None
+    value = dict(value)
+    value["update_failures"] = _sanitize_update_failures(
+        value.get("update_failures"))
+    return "ok", value
+
+
+def write_state(offset, update_failures=None):
+    """Persist offset, merging with whatever else state.json holds
+    (update_failures survive offset writes and vice versa)."""
+    status, existing = load_state()
+    state = dict(existing) if status == "ok" else {}
+    if status == "corrupt":
+        _quarantine_file(STATE, "state")
+        raise RuntimeError("state.json was corrupt; quarantined, "
+                           "offset not persisted")
+    state["offset"] = offset
+    if update_failures is not None:
+        state["update_failures"] = _sanitize_update_failures(update_failures)
+    atomic_write(STATE, state)
+
+
+def _load_update_failures():
+    status, state = load_state()
+    return state["update_failures"] if status == "ok" else {}
+
+
+def resolve_initial_offset():
+    """Startup offset, distinguishing missing / healthy / corrupt state.
+
+    Healthy: use the stored offset (0 is valid), no probe.
+    Missing (genuine first run): probe getUpdates(offset=-1) to skip
+    the backlog -- but ONLY on a well-formed ok response; any probe
+    failure writes NO state and exits loudly, because writing offset=0
+    would replay the whole backlog.
+    Corrupt: quarantine state.json.corrupt-<ts> and exit with guidance.
+    Never probe offset=-1 here: that would silently drop the backlog
+    the corrupt file was tracking."""
+    status, state = load_state()
+    if status == "ok":
+        return state["offset"]
+    if status == "corrupt":
+        dest = _quarantine_file(STATE, "state")
+        raise _FatalExit(
+            f"FATAL: state.json is corrupt and was quarantined to "
+            f"{dest.name if dest else 'state.json.corrupt-<ts>'}. "
+            "No updates were fetched or dropped. Inspect the quarantined "
+            "file, then create a new state.json containing "
+            '{"offset": <next update_id to process>} and restart. '
+            "Deleting state without recreating it makes the next start "
+            "skip the entire backlog.", exit_code=78)
+    r = api("getUpdates", {"offset": -1, "timeout": 0}, timeout=15)
+    result = r.get("result") if isinstance(r, dict) else None
+    if not isinstance(r, dict) or not r.get("ok") \
+            or not isinstance(result, list):
+        raise _FatalExit(
+            "FATAL: no state.json and the getUpdates backlog probe "
+            f"failed ({scrub(str((r or {}).get('description')) )[:160]}). "
+            "No state was written; fix connectivity/token and restart.",
+            exit_code=75)
+    if not result:
+        offset = 0
+    else:
+        last = result[-1]
+        if not isinstance(last, dict) \
+                or not _valid_update_id(last.get("update_id")):
+            raise _FatalExit(
+                "FATAL: no state.json and the getUpdates backlog probe "
+                "returned a malformed last update. No state was "
+                "written; restart to retry the probe.", exit_code=75)
+        offset = last["update_id"] + 1
+    try:
+        write_state(offset, {})
+    except Exception as e:
+        raise _FatalExit(f"FATAL: cannot write initial state.json: "
+                         f"{scrub(str(e))[:160]}", exit_code=75)
+    log(f"new state, backlog skipped offset={offset}")
+    return offset
+
+
+def _update_kind(upd):
+    """The single update kind present, from UPDATE_POLICY's 29 kinds.
+    "unknown" for anything else (logged by the caller)."""
+    if not isinstance(upd, dict):
+        return "unknown"
+    for kind in UPDATE_POLICY:
+        if upd.get(kind) is not None:
+            return kind
+    return "unknown"
+
+def _dead_letter_payload(upd):
+    """Minimal, scrubbed payload: enough to identify and replay the
+    update, never the raw Telegram object."""
+    kind = _update_kind(upd)
+    obj = upd.get(kind) if isinstance(upd.get(kind), dict) else {}
+    payload = {"kind": kind}
+    if kind in ("message", "business_message", "edited_message",
+                "edited_business_message"):
+        payload.update({
+            "chat_id": (obj.get("chat") or {}).get("id"),
+            "user_id": (obj.get("from") or {}).get("id"),
+            "message_id": obj.get("message_id"),
+            "message_thread_id": obj.get("message_thread_id"),
+            "text": scrub(obj.get("text") or "")[:10000],
+            "caption": scrub(obj.get("caption") or "")[:10000],
+            "media_group_id": obj.get("media_group_id"),
+            "business_connection_id": obj.get("business_connection_id"),
+            "media_source": _media_source(obj)})
+    elif kind == "callback_query":
+        m = obj.get("message") or {}
+        payload.update({
+            "id": obj.get("id"), "data": scrub(obj.get("data") or "")[:1000],
+            "user_id": (obj.get("from") or {}).get("id"),
+            "chat_id": (m.get("chat") or {}).get("id"),
+            "message_id": m.get("message_id"),
+            "message_thread_id": m.get("message_thread_id"),
+            "inline_message_id": obj.get("inline_message_id"),
+            "chat_instance": obj.get("chat_instance"),
+            "game_short_name": obj.get("game_short_name")})
+    elif kind == "inline_query":
+        payload.update({
+            "id": obj.get("id"),
+            "user_id": (obj.get("from") or {}).get("id"),
+            "query": scrub(obj.get("query") or "")[:1000]})
+    else:
+        payload.update({
+            "id": obj.get("id"),
+            "user_id": (obj.get("from") or obj.get("user") or {}).get("id"),
+            "chat_id": (obj.get("chat") or {}).get("id"),
+            "message_id": obj.get("message_id")})
+    return payload
+
+
+def _write_dead_letter(upd, entry, error):
+    """queue/failed/update-<uid>.json, atomically. Raises on failure:
+    the caller must NOT ack the update if this cannot be written."""
+    uid = upd["update_id"]
+    atomic_write(QUEUE / "failed" / f"update-{uid}.json", {
+        "update_id": uid,
+        "kind": _update_kind(upd),
+        "payload": _dead_letter_payload(upd),
+        "error": scrub(str(error))[:500],
+        "attempts": entry.get("attempts"),
+        "first_seen": entry.get("first_seen"),
+        "last_seen": entry.get("last_seen"),
+        "dead_lettered_at": now_iso()})
+
+
+def _reconstruct_update(dlq):
+    kind = dlq.get("kind")
+    p = dlq.get("payload") if isinstance(dlq.get("payload"), dict) else {}
+    uid = dlq.get("update_id")
+    if kind in ("message", "business_message", "edited_message",
+                "edited_business_message"):
+        msg = {"message_id": p.get("message_id"),
+               "chat": {"id": p.get("chat_id")},
+               "from": {"id": p.get("user_id")}}
+        if p.get("message_thread_id") is not None:
+            msg["message_thread_id"] = p["message_thread_id"]
+        if p.get("text"):
+            msg["text"] = p["text"]
+        if p.get("caption"):
+            msg["caption"] = p["caption"]
+        if p.get("media_group_id"):
+            msg["media_group_id"] = p["media_group_id"]
+        source = p.get("media_source")
+        if _valid_media_source(source):
+            msg.update(_msg_from_media_source(source))
+        return {"update_id": uid, kind: msg}
+    if kind == "callback_query":
+        cq = {"id": p.get("id"), "data": p.get("data") or "",
+              "from": {"id": p.get("user_id")},
+              "chat_instance": p.get("chat_instance"),
+              "game_short_name": p.get("game_short_name"),
+              "inline_message_id": p.get("inline_message_id")}
+        if p.get("chat_id") is not None:
+            cq["message"] = {"message_id": p.get("message_id"),
+                             "chat": {"id": p.get("chat_id")},
+                             "message_thread_id":
+                                 p.get("message_thread_id")}
+        return {"update_id": uid, kind: cq}
+    if kind == "inline_query":
+        return {"update_id": uid, kind: {
+            "id": p.get("id"), "from": {"id": p.get("user_id")},
+            "query": p.get("query") or ""}}
+    return {"update_id": uid, kind: {
+        "id": p.get("id"), "from": {"id": p.get("user_id")},
+        "chat": {"id": p.get("chat_id")},
+        "message_id": p.get("message_id")}}
+
+
+def replay_dead_letter(uid):
+    """Controlled replay of queue/failed/update-<uid>.json: rebuild the
+    minimal update and handle it again. Deterministic-rid dedup makes
+    this safe if the original attempt partially succeeded. On success
+    (or dedup skip) the dead letter and its failure counter are
+    cleared; on failure both are kept. Returns True/False."""
+    if not _valid_update_id(uid):
+        log(f"replay_dead_letter: invalid update_id {uid!r}")
+        return False
+    path = QUEUE / "failed" / f"update-{uid}.json"
+    status, dlq = load_json_status(path, None)
+    if status != "ok" or not isinstance(dlq, dict):
+        log(f"replay_dead_letter: no readable dead letter for {uid}")
+        return False
+    try:
+        handled = handle_update(_reconstruct_update(dlq))
+    except Exception as e:
+        log(f"replay of update {uid} failed again: "
+            f"{scrub(str(e))[:200]}")
+        return False
+    if handled is False:
+        return False
+    path.unlink(missing_ok=True)
+    state_status, state = load_state()
+    if state_status == "ok":
+        failures = state["update_failures"]
+        if failures.pop(str(uid), None) is not None:
+            try:
+                write_state(state["offset"], failures)
+            except Exception as e:
+                log(f"replay {uid}: clearing failure counter failed: "
+                    f"{scrub(str(e))[:160]}")
+    log(f"replayed dead-letter update {uid}")
+    return True
+
+
+
+_POLL_AUTH_MAX = 5  # consecutive 401/404 before giving up loudly
+
+
+def _poll_backoff(streak):
+    """Exponential backoff with jitter for getUpdates network/5xx
+    failures: 2,4,8,... capped at 300s, plus up to 25% jitter so a
+    fleet of bridges does not retry in lockstep."""
+    base = min(300, 2 * 2 ** max(0, streak - 1))
+    return base + random.uniform(0, base * 0.25)
+
+
+def _poll_error(r, sleep_seconds):
+    """Record a getUpdates failure in status state. Returns the
+    sleep to use; raises _FatalExit(78) after _POLL_AUTH_MAX
+    consecutive auth failures (revoked/wrong token must not loop
+    forever -- the supervisor is told not to restart-loop either)."""
+    code = r.get("error_code") if isinstance(r, dict) else None
+    with _STATUS_LOCK:
+        _STATUS["poll_error_streak"] += 1
+        streak = _STATUS["poll_error_streak"]
+        _STATUS["last_poll_error"] = {
+            "at": time.time(), "error_code": code,
+            "description": scrub(str((r or {}).get("description")
+                                     or "getUpdates failed"))[:200]}
+        if code in (401, 404):
+            _STATUS.setdefault("poll_auth_streak", 0)
+            _STATUS["poll_auth_streak"] += 1
+            auth_streak = _STATUS["poll_auth_streak"]
+        else:
+            _STATUS["poll_auth_streak"] = 0
+            auth_streak = 0
+    if code in (401, 404) and auth_streak >= _POLL_AUTH_MAX:
+        msg = (f"FATAL: Telegram rejected the bot token "
+               f"({code}) {auth_streak} times in a row; giving up. "
+               "Check TELEGRAM_BOT_TOKEN/config.json, then restart "
+               "the daemon manually.")
+        with _STATUS_LOCK:
+            _STATUS["fatal_error"] = msg
+        _write_status()
+        _sd_notify("STOPPING=1")
+        raise _FatalExit(msg, exit_code=78)
+    return sleep_seconds(streak) if callable(sleep_seconds) \
+        else sleep_seconds
+
+
+def poll_once(offset, update_failures, now=None):
+    """One getUpdates round. Returns (offset, update_failures,
+    sleep_seconds). Testable step extracted from main()'s loop.
+
+    Offset is persisted only after an update was handled durably.
+    A failing update is NOT acked: its counter+next_try persist in
+    state.json (surviving restart) with backoff between attempts, and
+    after _UPDATE_MAX_FAILURES it is dead-lettered to
+    queue/failed/update-<uid>.json BEFORE acking; if the dead letter
+    cannot be written the update stays unacked. State-write failures
+    log and stop the batch; they never kill the daemon."""
+    now = time.time() if now is None else now
+    failures = _sanitize_update_failures(update_failures)
+
+    def persist(new_offset, new_failures):
+        try:
+            write_state(new_offset, new_failures)
+            with _STATUS_LOCK:
+                _STATUS["offset"] = new_offset
+            return True
+        except Exception as e:
+            log(f"state write failed (offset {new_offset} not "
+                f"persisted): {scrub(str(e))[:160]}")
+            return False
+
+    _beat("poller")
+    with _STATUS_LOCK:
+        _STATUS["offset"] = offset
+    r = api("getUpdates", {"offset": offset, "timeout": 25,
+                           "allowed_updates": _ALLOWED_UPDATES},
+            timeout=35)
+    _beat("poller")
+    if not isinstance(r, dict) or not r.get("ok"):
+        code = r.get("error_code") if isinstance(r, dict) else None
+        if code == 409:
+            log("getUpdates 409 Conflict: another process is polling with "
+                "the SAME bot token (second install/checkout?). Stop the "
+                "other instance; this one will keep retrying.")
+            return offset, failures, _poll_error(
+                r, lambda streak: min(300, 30 * 2 ** max(0, streak - 1)))
+        log(f"getUpdates error {(r or {}).get('description')}")
+        retry_after = ((r or {}).get("parameters") or {}).get(
+            "retry_after") or 0
+        if not isinstance(retry_after, (int, float)) \
+                or isinstance(retry_after, bool) or retry_after < 0:
+            retry_after = 0
+        if code == 429 and retry_after:
+            # Honour retry_after IN FULL (no 60s cap): polling sooner
+            # only extends the flood limit. The main loop sleeps in
+            # heartbeat-sized chunks, so a long wait is not "stale".
+            return offset, failures, _poll_error(r, retry_after + 1)
+        # Network failure / 5xx / other: exponential backoff + jitter.
+        return offset, failures, _poll_error(r, _poll_backoff)
+    with _STATUS_LOCK:
+        _STATUS["last_poll_ok_at"] = time.time()
+        _STATUS["poll_error_streak"] = 0
+        _STATUS["poll_auth_streak"] = 0
+    result = r.get("result")
+    if not isinstance(result, list):
+        log("getUpdates returned non-list result; not acking anything")
+        return offset, failures, _poll_error(
+            {"description": "getUpdates returned non-list result"},
+            _poll_backoff)
+    for upd in result:
+        if not isinstance(upd, dict):
+            log("skipped non-dict update from Telegram")
+            continue
+        uid = upd.get("update_id")
+        if not _valid_update_id(uid):
+            log(f"skipped update with invalid update_id {uid!r}")
+            continue
+        if uid < offset:
+            continue  # already acked; redelivery noise
+        entry = failures.get(str(uid))
+        if entry and entry.get("next_try", 0) > now:
+            return offset, failures, min(5, entry["next_try"] - now)
+        try:
+            handle_update(upd)
+        except Exception as e:
+            entry = dict(entry or {})
+            entry["attempts"] = entry.get("attempts", 0) + 1
+            entry.setdefault("first_seen", now_iso())
+            entry["last_seen"] = now_iso()
+            entry["error"] = scrub(str(e))[:200]
+            log(f"handle error update={uid} failure "
+                f"{entry['attempts']}: {entry['error']}")
+            if entry["attempts"] < _UPDATE_MAX_FAILURES:
+                backoff = _UPDATE_FAILURE_BACKOFF[entry["attempts"] - 1]
+                entry["next_try"] = now + backoff
+                failures[str(uid)] = entry
+                persist(offset, failures)
+                return offset, failures, min(5, backoff)
+            try:
+                _write_dead_letter(upd, entry, e)
+            except Exception as dlq_error:
+                entry["next_try"] = now + _UPDATE_FAILURE_BACKOFF[-1]
+                failures[str(uid)] = entry
+                persist(offset, failures)
+                log(f"dead-letter write for update {uid} failed; "
+                    f"NOT acking: {scrub(str(dlq_error))[:160]}")
+                return offset, failures, min(
+                    5, _UPDATE_FAILURE_BACKOFF[-1])
+            failures.pop(str(uid), None)
+            new_offset = max(offset, uid + 1)
+            if not persist(new_offset, failures):
+                failures[str(uid)] = entry
+                return offset, failures, 1
+            offset = new_offset
+            log(f"poison update {uid} dead-lettered after "
+                f"{entry['attempts']} failures and acked")
+            continue
+        had_entry = failures.pop(str(uid), None)
+        new_offset = max(offset, uid + 1)
+        if not persist(new_offset, failures):
+            if had_entry is not None:
+                failures[str(uid)] = had_entry
+            return offset, failures, 1  # stop batch; dedup covers retry
+        offset = new_offset
+    return offset, failures, 0
+
+
+def _sleep_with_heartbeat(seconds, thread_name="poller"):
+    """Sleep in chunks, beating the thread heartbeat: a long
+    retry_after wait is a healthy daemon, not a stale one."""
+    deadline = time.monotonic() + max(0, seconds)
+    while True:
+        _beat(thread_name)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(5, left))
+
+
 def main():
-    validate_config(CFG)  # loud exit on placeholder/malformed config
+    """Returns a process exit code: 0 clean, 78 config/token/state/
+    another-instance (supervisor must not restart-loop), 75
+    transient startup failure (bounded supervisor retry)."""
+    try:
+        validate_config(CFG)  # loud exit on placeholder/malformed config
+    except SystemExit as e:
+        print(e, file=sys.stderr, flush=True)
+        return 78
     try:
         if CONFIG_PATH.exists():
             os.chmod(CONFIG_PATH, 0o600)  # may contain the bot token
     except Exception:
         pass
     _lock_f = open(BRIDGE / "daemon.instance.lock", "a+b")
+    if not acquire_instance_lock(_lock_f):
+        # Another daemon owns this folder: exit nonzero with the
+        # no-restart code so systemd/Task Scheduler do not loop a
+        # second poller against the first.
+        log("another daemon instance running in this directory; "
+            "exiting (78)")
+        return 78
+    _write_instance_info(_lock_f)
+    _write_status()
     try:
-        if not acquire_instance_lock(_lock_f):
-            raise OSError("locked")
-    except OSError:
-        log("another daemon instance running in this directory; exiting"); return
-    # getMe sanity: catch a wrong/revoked token immediately, not via an
-    # endless getUpdates retry loop.
-    me = api("getMe", {}, timeout=15)
-    if me.get("ok"):
-        log(f"bot identity ok: @{(me.get('result') or {}).get('username')}")
-    elif me.get("error_code") in (401, 404):
-        raise SystemExit("FATAL: Telegram rejected the bot token (getMe "
-                         f"{me.get('error_code')}). Check TELEGRAM_BOT_TOKEN/config.")
-    else:
-        log(f"getMe check inconclusive: {me.get('description')}; continuing")
-    state = load_json(STATE, None)
-    if not isinstance(state, dict) or not isinstance(state.get("offset"), int):
-        r = api("getUpdates", {"offset": -1, "timeout": 0}, timeout=15)
-        result = r.get("result") or []
-        last = result[-1] if result else {}
-        offset = (last.get("update_id", 0) + 1) if last else 0
-        atomic_write(STATE, {"offset": offset})
-        log(f"new state, backlog skipped offset={offset}")
-    else:
-        offset = state["offset"]  # offset=0 is a valid stored offset
-    threading.Thread(target=reply_loop, daemon=True).start()
-    try:
-        register_commands()
-    except Exception as e:
-        log(f"register commands failed {scrub(str(e))[:160]}")
-    log(f"daemon start offset={offset}")
-    update_failures = {}  # update_id -> consecutive handle failures
-    while True:
-        (BRIDGE / "heartbeat").write_text(str(int(time.time())))
-        r = api("getUpdates", {"offset": offset, "timeout": 25,
-                               "allowed_updates": _ALLOWED_UPDATES},
-                timeout=35)
-        if not r.get("ok"):
-            if r.get("error_code") == 409:
-                log("getUpdates 409 Conflict: another process is polling with "
-                    "the SAME bot token (second install/checkout?). Stop the "
-                    "other instance; this one will keep retrying.")
-                time.sleep(30); continue
-            log(f"getUpdates error {r.get('description')}")
-            retry_after = (r.get("parameters") or {}).get("retry_after") or 0
-            time.sleep(min(max(2, retry_after + 1), 60)); continue
-        for upd in r.get("result", []):
-            if not isinstance(upd, dict):
-                log("skipped non-dict update from Telegram")
-                continue
-            uid = upd.get("update_id")
-            try:
-                handle_update(upd)
-            except Exception as e:
-                # Do NOT ack: offset stays, Telegram redelivers. After 3
-                # failures the update is poison: ack it and move on.
-                n = update_failures.get(uid, 0) + 1
-                update_failures[uid] = n
-                log(f"handle error update={uid} failure {n}: "
-                    f"{scrub(str(e))[:200]}")
-                if n < 3:
-                    time.sleep(1)
-                    break
-                log(f"poison update {uid} acked after 3 failures")
-            # Offset persisted only AFTER the update was handled durably
-            # (request file on disk / command answered).
-            update_failures.pop(uid, None)
-            if isinstance(uid, int):
-                offset = max(offset, uid + 1)
-                atomic_write(STATE, {"offset": offset})
+        # getMe sanity: catch a wrong/revoked token immediately, not
+        # via an endless getUpdates retry loop.
+        me = api("getMe", {}, timeout=15)
+        if me.get("ok"):
+            log(f"bot identity ok: @{(me.get('result') or {}).get('username')}")
+        elif me.get("error_code") in (401, 404):
+            msg = ("FATAL: Telegram rejected the bot token (getMe "
+                   f"{me.get('error_code')}). Check "
+                   "TELEGRAM_BOT_TOKEN/config.")
+            with _STATUS_LOCK:
+                _STATUS["fatal_error"] = msg
+            _write_status()
+            log(msg)
+            return 78
+        else:
+            log(f"getMe check inconclusive: {me.get('description')}; "
+                "continuing")
+        offset = resolve_initial_offset()
+        update_failures = _load_update_failures()
+        with _STATUS_LOCK:
+            _STATUS["offset"] = offset
+        # Resume media downloads interrupted by a crash/restart.
+        # After the instance lock, so two daemons never recover the
+        # same placeholder. Downloads go to the bounded media pool.
+        try:
+            recover_media_pending()
+        except Exception as e:
+            log(f"startup media recovery failed {scrub(str(e))[:160]}; "
+                "the sweeper will retry")
+        threading.Thread(target=reply_loop, daemon=True,
+                         name="sweeper").start()
+        _beat("poller")
+        _write_heartbeat("poller")
+        # systemd Type=notify: ready once polling can start. The
+        # watchdog is pinged by the sweeper only while every thread
+        # heartbeat is fresh (see reply_loop).
+        _sd_notify("READY=1")
+        try:
+            register_commands()
+        except Exception as e:
+            log(f"register commands failed {scrub(str(e))[:160]}")
+        log(f"daemon start offset={offset} version={__version__} "
+            f"pid={os.getpid()}")
+        while True:
+            _beat("poller")
+            offset, update_failures, sleep_seconds = poll_once(
+                offset, update_failures)
+            if sleep_seconds:
+                _sleep_with_heartbeat(sleep_seconds, "poller")
+    except _FatalExit as e:
+        print(e, file=sys.stderr, flush=True)
+        log(str(e))
+        _sd_notify("STOPPING=1")
+        return e.exit_code
+    except KeyboardInterrupt:
+        _sd_notify("STOPPING=1")
+        return 0
+    finally:
+        _remove_own_pidfile()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

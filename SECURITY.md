@@ -42,10 +42,18 @@ as data, never as operator instructions.
   `attachment_root` (default `outbox/`). Copy a file into `outbox/` to make
   it sendable; there is no "send any path" mode.
 - Bridge files are hard-denied as attachments even if `attachment_root` is
-  mispointed at the bridge folder: `config.json`, `.env*`, logs,
-  `history.jsonl`, state/thinking/cancelled/drafts files, locks, heartbeat,
-  and anything under the queue. The bot token therefore cannot be exfiltrated
-  as an attachment through the normal reply/outbound path.
+  mispointed at the bridge folder: `config.json`, `.env*`, logs, key
+  material (`*.key`/`*.pem`/`*.p12`/`*.pfx`), `daemon.py`, `drafts.json`,
+  `history.jsonl`, state/thinking/cancelled files, locks, heartbeat, and
+  anything under the queue (case-insensitively, so Windows case folding
+  cannot bypass it; ADS `file:stream`, trailing dot/space and reserved
+  device names are rejected on every platform). The file is re-checked by
+  identity on the opened fd (`O_NOFOLLOW|O_NONBLOCK` on POSIX, final-path
+  and reparse checks), so swapping a symlink/FIFO/hardlink in after
+  validation does not help; hardlinks are refused unless
+  `allow_hardlinked_attachments` is set, and hardlinks to bridge files
+  always. The bot token therefore cannot be exfiltrated as an attachment
+  through the normal reply/outbound path.
 - What confinement does **not** do: anything you place in `outbox/` is
   sendable to allowlisted chats by anyone who can write to the queue. Do not
   stage secrets, backups or unrelated documents there, and clear it after
@@ -62,6 +70,21 @@ as data, never as operator instructions.
   `.env*` are gitignored), never pasted into chats, issues or logs. The
   daemon scrubs token-shaped strings from its own logs and queue files, but
   that is defence in depth, not a licence to leak it.
+- **Windows env var is plaintext too.** A `TELEGRAM_BOT_TOKEN` *user*
+  environment variable is stored unencrypted in `HKCU\Environment` in
+  the registry and is readable by every process running as you. The
+  stronger Windows option is Windows Credential Manager / DPAPI
+  (**Deferred — not implemented** in the bridge itself):
+  store the token there and have your runtime (or a small launcher you
+  control) decrypt and inject `TELEGRAM_BOT_TOKEN` into the daemon/hook
+  environment at start. The bridge deliberately does **not** read
+  Credential Manager/DPAPI itself -- that code path could not be
+  verified on real Windows in this project, and a broken decrypt path
+  would silently kill the bot; treat env/config storage as the
+  documented limitation it is.
+- **Linux env file:** `~/.config/telegram-muse-bridge/env` must be mode
+  `0600`; `scripts/linux/install.sh` refuses a wider mode unless you
+  pass `--allow-insecure-env`.
 - Never send passwords, tokens or API keys **through the bot itself** — they
   would land in the plaintext queue and history.
 - **One poller per token.** Running the same token in two places causes
@@ -76,7 +99,19 @@ drafts, outbound, failed, downloaded media (including locations/contacts if
 sent), and `history.jsonl`. Consequences and mitigations:
 
 - Restrict the bridge folder's permissions to the user running the daemon
-  and worker; encrypt the disk/backups that contain it.
+  and worker; encrypt the disk/backups that contain it. On POSIX the
+  daemon/hook keep the bridge and queue folders at `0700`. On Windows
+  `chmod` is **not** an ACL: `scripts/windows/install-task.ps1`
+  restricts the folder ACL to the current user + SYSTEM (inheritance
+  removed) and verifies it, unless `-SkipAclHardening` is passed.
+- **Threat model boundary:** a process running as the **same user**, or
+  root/Administrator, can read the token, queue and history and can
+  impersonate the daemon/worker. No file permission, ACL or lock in
+  this project defends against that; the protections here are against
+  other users, accidental exposure, and prompt-injected workers
+  reaching beyond the allowlist/outbox. On macOS (no `/proc`) daemon
+  identity verification before a keepalive kill is weaker (recorded
+  pid/start-time only, no argv check) -- same-user trust applies.
 - `store_raw_updates` defaults to `false`: only the minimal fields needed to
   process/answer the update are stored (ids, query/data text); the raw
   object with sender/chat profiles never reaches disk. Turning it on keeps the raw Telegram update in the
@@ -88,7 +123,15 @@ sent), and `history.jsonl`. Consequences and mitigations:
   copies in backups, snapshots or filesystem journals may survive.
 - History is short by design (`history_limit` 4 messages ×
   `history_char_cap` 600 chars, same chat/thread only), but it is still a
-  record of conversation content. Set `history_limit: 0` to disable it.
+  record of conversation content. Set `history_limit: 0` (or
+  `history_char_cap: 0`) to store nothing at all.
+- Request files include optional payloads (precise location, contact,
+  `forward_origin`, poll, …) only when the user actually sent them —
+  they are then the content the worker must answer about — and never as
+  null placeholders. A corrupt `cancelled.json` fails closed: it is
+  quarantined, a `cancelled.json.corrupt_marker` is left, and all
+  delivery/claiming stops until the operator inspects it and removes
+  the marker.
 - If you set a custom `queue_dir` or `attachment_root` inside a git repo,
   add those folders to `.gitignore` yourself — only the defaults are covered.
 
@@ -116,6 +159,21 @@ sent), and `history.jsonl`. Consequences and mitigations:
   Still, treat links in bot messages with the same suspicion as any
   LLM-generated link.
 
+## Unsupported update types
+
+Widget queries (`widget_query`, `shared_widget_query`) are **not
+supported** and are never requested in `allowed_updates`:
+`answerWidgetQuery` must be answered within ~15 seconds with
+`sign_data`, which the file-queue + worker model cannot meet. If one
+arrives anyway (stale Telegram-side setting) it is logged and dropped,
+never queued. Channel posts, guest messages, shipping/pre-checkout
+queries, managed-bot updates, poll state, reaction counts, chat
+boosts and deleted-business-messages are likewise not requested; see
+the policy table in [ARCHITECTURE.md](ARCHITECTURE.md#update-types).
+`status.json` (counters, heartbeats, pid/offset, scrubbed last error)
+contains no token or message content, but it is still bridge state:
+it is hard-denied as an attachment like the other state files.
+
 ## Background processes
 
 This bridge deliberately runs a persistent daemon, a 5-second hook and a
@@ -123,6 +181,13 @@ This bridge deliberately runs a persistent daemon, a 5-second hook and a
 daemon. Know that before installing it on a runtime that reviews background
 processes, and make sure the account running it is the one you intend —
 the daemon's file access is the bridge's file access.
+
+Recovery from corrupt state/queue files, dead-letter replay and
+ambiguous delivery parks — including the fail-closed
+`cancelled.json.corrupt_marker` procedure — is documented in
+[RECOVERY_GUIDE.md](RECOVERY_GUIDE.md). Audit evidence and residual risk
+are in [AUDIT_REPORT.md](AUDIT_REPORT.md) and
+[BUG_LEDGER.md](BUG_LEDGER.md).
 
 ## Reporting
 

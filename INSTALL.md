@@ -10,8 +10,15 @@
 
 ## Prerequisites
 
-- Python 3.10 or newer. No third-party packages: the daemon uses only the
-  standard library.
+- Python **3.11 or newer**. No third-party packages: the daemon uses only
+  the standard library.
+- Linux supervisor path: **systemd 240+** (user manager) for
+  `scripts/linux/install.sh`, or cron for the keepalive-only variant.
+  macOS: daemon + hook run as plain Python (POSIX locking); there is no
+  launchd installer -- schedule the keepalive yourself.
+- Windows supervisor path: **Windows 10 22H2 (build 19045+) or Windows
+  11** and a real Python 3.11+ from python.org (the Microsoft Store
+  `python.exe` stub is detected and rejected by the installer).
 - A Telegram bot created with [@BotFather](https://t.me/BotFather), and your
   numeric Telegram user id (a number, not your username).
 - An agent runtime that can run a hook every 5 seconds, parse one JSON
@@ -29,7 +36,9 @@ Copy the example config and the attachment folder:
 ```bash
 cp config.example.json config.json
 mkdir -p outbox
-chmod 600 config.json        # Linux/macOS; on Windows restrict the ACL instead
+chmod 600 config.json        # Linux/macOS; on Windows install-task.ps1
+                             # restricts the folder ACL instead (chmod is
+                             # not an ACL there)
 ```
 
 Then edit `config.json`:
@@ -73,8 +82,14 @@ py daemon.py                 # Windows (or: python daemon.py)
 ```
 
 The daemon takes a single-instance lock (`daemon.instance.lock`): `fcntl`
-locking on POSIX, `msvcrt` locking on Windows. A second daemon in the same
-folder exits instead of double-polling Telegram.
+locking on POSIX, `msvcrt` byte-range locking on Windows. After taking
+the lock it records its pid + start time in `daemon.instance.lock` (JSON)
+and `daemon.pid`, and atomically maintains `status.json` (per-thread
+heartbeats, last poll ok/error, queue counters, pid/uptime/version/
+offset -- no secrets). A second daemon in the same folder exits with
+code **78** instead of double-polling Telegram; config/token/state
+problems also exit 78 so a supervisor does not restart-loop them (fix
+the cause, then start it again). Transient startup failures exit 75.
 
 ## 3. Register the 5-second wake hook
 
@@ -141,88 +156,98 @@ A Telegram message alone cannot wake a sleeping machine/environment; after a
 sleep/restart the first message waits for the next keepalive (about 5
 minutes) and is then processed normally.
 
-### Linux: cron or systemd
+### Linux: systemd (recommended) or cron
 
-Cron: adapt `hooks/keepalive.cron.example` (explicit `PATH`, output appended
-to `keepalive.log`, token supplied via the environment if not in config):
+With systemd, use the installer -- it renders the units in
+`scripts/linux/` with correct escaping (paths with spaces/`%`/`$`),
+adds `ReadWritePaths` for an external `queue_dir`/`attachment_root`,
+refuses a token env file wider than mode 0600, and enables the daemon
+service plus the keepalive timer:
+
+```bash
+scripts/linux/install.sh            # add --no-start to only enable
+loginctl enable-linger "$USER"      # optional: run at boot, pre-login
+```
+
+The daemon unit is `Type=notify` with `WatchdogSec=420`: the daemon
+pings the watchdog only while its poller, delivery and sweeper
+heartbeats are all fresh, so a hung thread makes systemd restart it.
+`Restart=on-failure` + `RestartPreventExitStatus=78` +
+`StartLimitBurst=5` stop crash loops (after fixing the cause:
+`systemctl --user reset-failed telegram-muse-bridge.service`).
+Token: `TELEGRAM_BOT_TOKEN` in
+`~/.config/telegram-muse-bridge/env` (create it yourself, `chmod 600`)
+or `bot_token` in `config.json`. Uninstall:
+`scripts/linux/install.sh --uninstall` (config/queue/logs untouched).
+
+**Ownership rule:** with the systemd service owning the daemon, the
+wake hook (section 3) must run with `--daemon-managed`:
+
+```bash
+python3 /path/to/telegram-muse-bridge/hooks/queue_wake.py --daemon-managed
+```
+
+A stale daemon is then killed (identity verified from
+`daemon.instance.lock`) for systemd to restart; the hook never spawns
+a second poller. The keepalive timer already passes `--daemon-managed`.
+
+Without systemd, cron can run the keepalive and the hook owns the
+daemon (no `--daemon-managed`): adapt `hooks/keepalive.cron.example`
+(explicit `PATH`, output appended to `keepalive.log`, token supplied
+via the environment if not in config):
 
 ```cron
 */5 * * * * BRIDGE_DIR=/path/to/telegram-muse-bridge /path/to/telegram-muse-bridge/hooks/queue-wake.sh --keepalive-only >>/path/to/telegram-muse-bridge/keepalive.log 2>&1
 ```
 
-(`hooks/keepalive.py` is the same keepalive with `--keepalive-only` forced;
-either entry point is fine for cron/systemd/Task Scheduler.)
-
-systemd (user service + timer) equivalent — adjust paths, user and the
-token source; do not paste a real token into a unit file that gets shared:
-
-```ini
-# ~/.config/systemd/user/telegram-bridge-keepalive.service
-[Unit]
-Description=Revive Telegram bridge daemon (keepalive only)
-
-[Service]
-Type=oneshot
-Environment=BRIDGE_DIR=/path/to/telegram-muse-bridge
-ExecStart=/path/to/telegram-muse-bridge/hooks/queue-wake.sh --keepalive-only
-```
-
-```ini
-# ~/.config/systemd/user/telegram-bridge-keepalive.timer
-[Unit]
-Description=Run Telegram bridge keepalive every 5 minutes
-
-[Timer]
-OnBootSec=1min
-OnUnitActiveSec=5min
-Unit=telegram-bridge-keepalive.service
-
-[Install]
-WantedBy=timers.target
-```
-
-```bash
-systemctl --user daemon-reload
-systemctl --user enable --now telegram-bridge-keepalive.timer
-```
-
-Alternatively run the daemon itself under systemd (`Type=simple`,
-`ExecStart=/usr/bin/python3 /path/to/telegram-muse-bridge/daemon.py`,
-`Restart=on-failure`) **instead of** letting the hook spawn it — not both.
-The wake hook and the keepalive are still required either way: systemd keeps
-the daemon alive, but only the hook wakes workers.
+(`hooks/keepalive.py` is the same keepalive with `--keepalive-only`
+forced; either entry point is fine for cron/systemd/Task Scheduler.
+Rotate `keepalive.log` yourself in the cron variant.)
 
 ### Windows: Task Scheduler
 
-The keepalive entry point is `hooks/keepalive.py`: it forces
-`--keepalive-only` no matter what flags it is given, so a scheduled run can
-never claim a request. Schedule it every 5 minutes, either with the
-provided installer script (`scripts/windows/install-task.ps1`, which also
-sets up the daemon task running `scripts/windows/run-daemon.ps1`) or
-manually from PowerShell (adjust paths; run as the same user that owns the
-bridge folder and its config):
+Use the installer (current user, no admin needed):
 
 ```powershell
-$action  = New-ScheduledTaskAction -Execute "py.exe" `
-             -Argument "`"C:\path\to\telegram-muse-bridge\hooks\keepalive.py`""
-$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) `
-             -RepetitionInterval (New-TimeSpan -Minutes 5)
-$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
-             -StartWhenAvailable
-Register-ScheduledTask -TaskName "TelegramBridgeKeepalive" `
-  -Action $action -Trigger $trigger -Settings $settings
+powershell -ExecutionPolicy Bypass -File scripts\windows\install-task.ps1 -Start
 ```
 
-If a Task Scheduler daemon task (or systemd service) owns the daemon
-instead of the hook spawning it, add `--daemon-managed` to the hook and
-keepalive commands: a stale daemon is then killed for the supervisor to
-restart, and the hook never spawns one itself — never run both ownership
-models at once. `MultipleInstances IgnoreNew` plus the daemon's `msvcrt`
-instance lock are what stop two daemons polling the same token. Supply
-`TELEGRAM_BOT_TOKEN` through the task's environment / your secret store, or
-keep the token only in an ACL-restricted `config.json`. Again: untested on
-real Windows here — confirm the task actually revives a killed daemon and
-that a second copy does not start.
+It registers the daemon task (at logon, restarts on failure --
+RestartInterval 1 minute is the Task Scheduler minimum) and the
+5-minute keepalive task (`hooks/keepalive.py --daemon-managed`, log
+rotated at 1 MB), resolves a real Python 3.11+ (Microsoft Store stub
+rejected), checks Windows 10 22H2/11, and restricts the bridge folder
+ACL to you + SYSTEM, verified afterwards (`-SkipAclHardening` opts
+out, e.g. if your runtime runs as another user). The wake hook must
+also take `--daemon-managed`:
+
+```powershell
+py C:\path\to\telegram-muse-bridge\hooks\queue_wake.py --daemon-managed
+```
+
+**Limitation:** both tasks use Interactive logon -- the daemon runs
+only while you are logged on, not before logon or after logoff.
+Running without logon would require storing your Windows password
+with Task Scheduler, which the installer deliberately does not do.
+The keepalive repetition expires 10 years after install (printed at
+install time); re-run the installer before then to renew. A daemon
+exit 78 (config/token/another instance) is mapped to success by
+`run-daemon.ps1` so the task does not restart-loop; fix the cause
+(`daemon.log` / `status.json`) and start the task manually.
+
+Token: the `TELEGRAM_BOT_TOKEN` **user** environment variable
+(preferred) or `bot_token` in `config.json`. Both are plain text --
+the user variable lives in `HKCU\Environment` in the registry,
+readable by any process running as you. For a stronger option keep
+the token in Windows Credential Manager / DPAPI and have your
+runtime inject `TELEGRAM_BOT_TOKEN` at launch; the bridge does not
+read Credential Manager itself (see [SECURITY.md](SECURITY.md)).
+
+Uninstall: `scripts\windows\uninstall-task.ps1` (removes both tasks
+and stops the verified daemon process; config/queue/logs/ACL/token
+variable untouched). Again: untested on real Windows here -- confirm
+the task actually revives a killed daemon and that a second copy
+does not start.
 
 ## 5. Verify end to end
 
@@ -238,9 +263,13 @@ that a second copy does not start.
 5. Message the bot from a non-allowlisted account: it must get no service,
    and an inline query from it must get an empty answer.
 
-If any step fails, check `daemon.log`, the hook output and `keepalive.log`
-before changing config — validation and allowlist failures are logged
-explicitly.
+If any step fails, check `daemon.log`, `status.json`, the hook output and
+`keepalive.log` before changing config — validation and allowlist
+failures are logged explicitly. Corrupt state/queue files, dead letters,
+ambiguous delivery parks and backup/restore are covered in
+[RECOVERY_GUIDE.md](RECOVERY_GUIDE.md); do not hand-edit state files under
+a running daemon, and never run a second poller with the same token to
+debug.
 
 ## Uninstall
 

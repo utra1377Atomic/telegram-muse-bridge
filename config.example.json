@@ -48,5 +48,9 @@
       "command": "rich",
       "description": "Render text as Rich"
     }
-  ]
+  ],
+  "delivery_transient_max_attempts": 60,
+  "delivery_transient_max_seconds": 86400,
+  "allow_hardlinked_attachments": false,
+  "game_url": ""
 }

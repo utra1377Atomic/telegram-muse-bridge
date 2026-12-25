@@ -7,17 +7,39 @@ calls to Telegram and no real bot token were used for the local suites.
 
 | Suite | Command | Result |
 |---|---|---|
-| Unit + integration (mock Telegram API) | `python3 -m unittest discover -s tests` | **120 tests, OK** |
+| Unit + integration (mock Telegram API) | `python3 -m unittest discover -s tests` | **272 tests, OK** (120 baseline + 44 input/recovery + 65 output/security + 43 supervisor/update/status) |
 | Offline regression script | `python3 tests/test_offline.py` | **ALL PASS** (38 checks) |
 | Byte-compile | `python3 -m py_compile daemon.py hooks/queue_wake.py hooks/keepalive.py tests/test_bridge.py` | OK |
-| GitHub Actions CI | [CI run #6, commit 663b488](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51688187018) | **Success — all 4 jobs passed** |
+| GitHub Actions CI (baseline) | [CI run #9, commit 67c5d6b](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51690913396) | **Success — all 4 jobs passed, 56 s** |
 
-CI jobs in that run, all successful:
+That baseline run corresponds to local commit `e39d15f` (GitHub
+`67c5d6b`) and **predates** the A–U audit fixes in the working tree; it
+is evidence for the baseline, not for the final tree (see "Final CI"
+below). CI jobs in that run, all successful:
 
 - `test (ubuntu-latest, Python 3.11)`
 - `test (ubuntu-latest, Python 3.12)`
 - `test (windows-latest, Python 3.11)`
 - `test (windows-latest, Python 3.12)`
+
+Test categories at audit close (272 total, all mocked, no network, no
+real bot token):
+
+| File | Tests | Covers |
+|---|---|---|
+| `tests/test_bridge.py` | 120 | Baseline: chunking/Rich, config, allowlist, attachments, cancel, retry/poison, history, albums, drafts, status, inline/edited, outbound, claim/hook, retention, Win32 `ctypes` signatures (fake kernel32) |
+| `tests/test_input_recovery.py` | 44 | A–E/K/L: media + album recovery, dedup, corrupt state, dead letter + replay, history locking, atomic-write durability/quarantine |
+| `tests/test_output_security.py` | 65 | G/H/I/O/Q/R: cancel mid-delivery, delivery classification, attachment TOCTOU/hardlink/ADS, Rich caps/chunking, protocol versioning, scrubbing/retention/privacy |
+| `tests/test_supervisor_updates.py` | 43 | F/J/M/N/P/S/T/U: update policy (29 kinds), callbacks, status.json, poller 429/backoff/token, idle cost, instance lock, supervisor kill, script/unit/CI static checks |
+| `tests/test_offline.py` | 38 checks | Offline regression script — **ALL PASS** |
+
+**Windows CI limitation.** The `windows-latest` CI jobs run the mocked
+suites and **parse-check** the PowerShell scripts
+(`[scriptblock]::Create(...)`); Win32 behaviour is exercised through a
+fake kernel32 / static assertions. That is **not** a real Task Scheduler
+registration, not Interactive-logon behaviour, not an icacls ACL run,
+and not a real Windows 10 (22H2) desktop. Those remain NOT TESTED (see
+below).
 
 Coverage includes: text chunking (UTF-16, fences, tables), Rich detection
 and official-schema Rich buttons (`type="callback_data" data=...`,
@@ -39,6 +61,19 @@ reclaim, keepalive without claiming, two-worker claim limits, and Win32
 `ctypes` signature declarations (`restype`/`argtypes`) verified with a
 fake kernel32.
 
+## Final CI
+
+**Not yet run.** The A–U audit fixes and this documentation were still in
+the local working tree when this report was written; no final push had
+happened, so there is no final CI link to report and none is claimed.
+
+- Final CI run: _<link to be filled in after push — pending>_
+- Final commit: _<to be filled in after push — pending>_
+- Expected matrix in the final tree's workflow: ubuntu/windows/macos ×
+  Python 3.11/3.12/3.13, SHA-pinned actions, shell/PowerShell parse,
+  hook entry points, `systemd-analyze verify` — expected, **not** a
+  result. Do not cite the baseline CI #9 above as final-tree evidence.
+
 ## NOT TESTED (explicit)
 
 - **Real Windows 10 execution on a user machine** — NOT TESTED here;
@@ -50,3 +85,53 @@ fake kernel32.
 - Exactly-once delivery is not claimed: Telegram has no idempotency keys,
   so a crash between API success and local progress write can duplicate one
   chunk/file/action (at-least-once with per-part progress records).
+
+## Supervisor/update/status audit measurements (2026-12-25, Linux, Python 3.12)
+
+Idle-cost measurements after the U fixes (local, mock API, temp bridge):
+
+| Path | Before | After |
+|---|---|---|
+| `sweep_inline_deadlines()` with 500 queued requests, none inline | 11.085 ms/call (glob+parse all) | **0.000 ms/call** (hint set empty, no scan) |
+| `history_tail(4)` on a 20,000-line / 3.15 MB history | 37.695 ms/call (read+parse whole file) | **1.412 ms/call** (tail window) |
+| Delivery pass, 200 replies backing off (`next_try` future) | parse every file every 500 ms | **1.500 ms/pass** (stat-only skip via next-try cache) |
+| `status.json` atomic write with 200 replies queued | n/a (new) | 4.983 ms/call (~every 5 s) |
+| `log()` per line | open+chmod+stat per line | **0.009 ms/line** (cached handle, rotation check ≤ every 100 writes/60 s) |
+
+New coverage (`tests/test_supervisor_updates.py`, 43 tests): 29-kind
+update policy table vs `allowed_updates`, synthetic update per kind,
+widget never queued/answered, inline callback queue + edit delivery,
+inaccessible message, game callback (url / not-configured), duplicate
+tap suppression, reaction `actor_chat`, poll-answer private reply
+path, chat-member old/new payload, join-request approve action,
+business `business_connection_id` reply, notify kinds never queue,
+`status.json` fields/no-secret/0600, one-stale-thread detection,
+`/status` healthy vs stale, 429 full `retry_after`, exponential
+backoff, revoked-token exit 78, media download deadline (slow-drip),
+bounded media queue, inline-sweep idle, delivery next-try skip,
+history tail, log rotation, instance-lock identity record, hook argv
+identity (editor rejected), lock probe never writes, per-thread
+health, managed stale daemon actually killed, managed fresh daemon
+left alone, keepalive managed-not-running nonzero+error, systemd unit
+contents, Windows script hardening contents, CI matrix/pinning,
+Python 3.11 consistency, `install.sh --render-units` escaping with
+spaces/`%`/`$` + external queue `ReadWritePaths`.
+
+Locally verified additionally: `bash -n` on shell scripts,
+`systemd-analyze verify` on rendered units (no bridge-unit errors),
+byte-compile of daemon/hooks/tests.
+
+## NOT TESTED (supervisor audit additions)
+
+- **Real systemd** (user manager, `Type=notify` watchdog restart,
+  `StartLimitBurst` behaviour) — NOT TESTED; units only rendered and
+  `systemd-analyze verify`-checked locally, CI does the same.
+- **Real Windows Task Scheduler** (task registration, Interactive
+  logon behaviour, ACL hardening via icacls, Store-stub rejection,
+  keepalive kill + task restart) — NOT TESTED on a real Windows
+  10/11 machine; PowerShell scripts are parse-checked in CI only.
+- **macOS** — CI matrix includes `macos-latest` (3.11/3.12/3.13) but
+  no macOS run was executed from this environment; daemon identity
+  verification there is weaker (no `/proc`).
+- **Live Telegram** for the new update paths (inline callback edit,
+  game answer, join approve, business reply) — mocked only.

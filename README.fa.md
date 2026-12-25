@@ -8,12 +8,17 @@
 نصب: [INSTALL.md](INSTALL.md) ·
 معماری: [ARCHITECTURE.md](ARCHITECTURE.md) ·
 امنیت: [SECURITY.md](SECURITY.md) ·
-تغییرات: [CHANGELOG.md](CHANGELOG.md)
+تغییرات: [CHANGELOG.md](CHANGELOG.md) ·
+ممیزی: [AUDIT_REPORT.md](AUDIT_REPORT.md) ·
+باگ‌ها: [BUG_LEDGER.md](BUG_LEDGER.md) ·
+بازیابی: [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md) ·
+تست‌ها: [TEST_REPORT.md](TEST_REPORT.md)
 
 > **وضعیت — اول این را بخوان**
 >
 > - رفتار روی Windows واقعی و جریان زنده سرتاسری تلگرام در محیط توسعه این پروژه تست نشده‌اند. مسیر Windows (keepalive با Task Scheduler و قفل نمونه با `msvcrt`) و جریان زنده بات را باید روی سیستم و حساب خودت بررسی کنی و بعد به آن‌ها تکیه کنی.
 > - **تحویل Exactly Once (دقیقاً یک بار) تضمین نمی‌شود.** طراحی به سمت «دست‌کم یک بار» با dedupe برای هر بخش است، اما کرش یا تمام شدن lease claim می‌تواند پاسخ تکراری بسازد و خطای سمت تلگرام هم می‌تواند یک پاسخ را از بین ببرد. جزئیات در [ARCHITECTURE.md](ARCHITECTURE.md) است.
+- موارد آگاهانه به تعویق افتاده: ذخیره توکن با DPAPI در ویندوز پیاده نشده (env var و کانفیگ متن ساده‌اند — [SECURITY.md](SECURITY.md))، TTL صف وجود ندارد (به‌جای آن مدیا هنگام تحویل/کنسل حذف و ورودی‌های بدون تاریخ منقضی می‌شوند)، تحویل سریالی است (آپلود طولانی پاسخ‌های بعدی را عقب می‌اندازد) و Widget آگاهانه پشتیبانی نمی‌شود.
 
 ## چطور کار می‌کند؟
 
@@ -27,10 +32,10 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 
 <div dir="rtl" lang="fa">
 
-- **دیمن + صف فایل:** فایل `daemon.py` (پایتون 3.10+، فقط کتابخانه استاندارد) با `getUpdates` پیام‌ها را می‌گیرد، allowlist را اعمال می‌کند، مدیا را دانلود و آلبوم‌ها را یکی می‌کند و پاسخ‌ها و پیام‌های خروجی صف را تحویل می‌دهد.
+- **دیمن + صف فایل:** فایل `daemon.py` (پایتون 3.11+، فقط کتابخانه استاندارد) با `getUpdates` پیام‌ها را می‌گیرد، allowlist را اعمال می‌کند، مدیا را دانلود و آلبوم‌ها را یکی می‌کند و پاسخ‌ها و پیام‌های خروجی صف را تحویل می‌دهد.
 - **هوک بیدارباش ۵ ثانیه‌ای:** هوک درخواست‌های در صف را به‌صورت اتمیک claim می‌کند و یک آبجکت JSON چاپ می‌کند. روی `{"wake": false}` هیچ ورکری بیدار نمی‌شود و روی `{"wake": true, ...}` یک ورکر با شناسه درخواست‌های claimشده بیدار می‌شود.
 - **همزمانی محدود:** حداکثر `max_workers` درخواست هم‌زمان claim می‌شود (پیش‌فرض **۲**). هر claim یک lease به مدت `lease_seconds` است (پیش‌فرض **۳۰۰ ثانیه**) که از mtime فایل claim حساب می‌شود؛ ورکر باید claim خودش را فوری و دست‌کم هر ۶۰ ثانیه touch کند، وگرنه ورکر دیگری همان درخواست را پس می‌گیرد و ممکن است پاسخ تکراری شود.
-- **لایه دوم keepalive:** هوک ۵ ثانیه‌ای دیمن مرده یا کهنه را احیا می‌کند؛ یک keepalive مستقل ۵ دقیقه‌ای (cron در لینوکس، Task Scheduler در Windows، با `--keepalive-only`) حتی اگر هوک یا رانتایم خوابیده باشد دیمن را برمی‌گرداند. keepalive هرگز درخواست claim نمی‌کند.
+- **لایه دوم keepalive:** هوک ۵ ثانیه‌ای دیمن مرده یا کهنه را احیا می‌کند؛ یک keepalive مستقل ۵ دقیقه‌ای (cron/systemd timer در لینوکس، Task Scheduler در Windows، با `--keepalive-only`) حتی اگر هوک یا رانتایم خوابیده باشد دیمن را برمی‌گرداند. keepalive هرگز درخواست claim نمی‌کند. وقتی supervisor مالک دیمن است (`--daemon-managed`)، دیمن هنگ‌کرده — heartbeat هر نخ در `status.json` از آستانه گذشته باشد — با احراز هویت از `daemon.instance.lock` کشته می‌شود تا supervisor آن را ری‌استارت کند؛ systemd علاوه بر آن watchdog بومی دارد (`Type=notify`). تسک‌های Task Scheduler فقط وقتی کاربر لاگین است اجرا می‌شوند (Interactive logon).
 - **هر توکن فقط یک پولر:** یک توکن بات را در دو جا اجرا نکن؛ تلگرام خطای `409 Conflict` می‌دهد و پیام‌ها گم یا تکراری می‌شوند. برای هر نصب یک بات جدا بساز.
 
 ## امکانات
@@ -45,6 +50,8 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 - **تاریخچه کوتاه:** هر درخواست تاریخچه اخیر همان چت/تاپیک را همراهش دارد: `history_limit` پیام (پیش‌فرض **۴**)، هر پیام حداکثر `history_char_cap` کاراکتر (پیش‌فرض **۶۰۰**)، با سقف کلی `history_max_total_chars` و پاک‌سازی بر اساس `history_retention_days`.
 - **محدودیت outbox:** پیوست خروجی باید بعد از حل شدن symlink هم داخل `attachment_root` باشد (پیش‌فرض `outbox/`). فایل‌های خود بریج — کانفیگ، لاگ، تاریخچه، state و صف — همیشه ممنوع‌اند، حتی اگر `attachment_root` اشتباهاً روی پوشه بریج تنظیم شده باشد.
 - **نگهداری (retention):** مدیای دانلودشده، تحویل‌های ناموفق و تاریخچه بعد از `media_retention_days` و `failed_retention_days` و `history_retention_days` پاک می‌شوند (پیش‌فرض‌ها ۷ و ۷ و ۳۰ روز؛ مقدار `0` پاک‌سازی آن دسته را خاموش می‌کند و دیسک تا وقتی خودت پاک کنی پر می‌شود).
+- **سیاست انواع آپدیت:** هر نوع آپدیت رسمی یک سیاست صریح دارد (صف / فقط اعلان / پشتیبانی‌نشده؛ جدول در [ARCHITECTURE.md](ARCHITECTURE.md)). پاسخ callback اینلاین پیام اینلاین را ویرایش می‌کند، callback بازی با `game_url` جواب داده می‌شود، درخواست عضویت با actionهای `approve_join`/`decline_join` پاسخ می‌گیرد و پیام business روی همان `business_connection_id` جواب داده می‌شود. **Widget پشتیبانی نمی‌شود** (`widget_query`/`shared_widget_query` هرگز درخواست نمی‌شوند؛ مهلت ~۱۵ ثانیه‌ای `answerWidgetQuery` و `sign_data` با مدل صف+ورکر سازگار نیست)؛ پست کانال، guest message، shipping/pre-checkout و managed-bot هم پشتیبانی نمی‌شوند.
+- **فایل وضعیت:** دیمن `status.json` را اتمیک می‌نویسد (heartbeat هر نخ، آخرین poll موفق/خطا، شمارنده‌های صف، قدیمی‌ترین درخواست، pid/uptime/نسخه/offset؛ بدون secret) و `/status` از همان می‌خواند و stale را stale گزارش می‌کند.
 - **آپدیت خام پیش‌فرض خاموش است:** با `store_raw_updates: false` فقط payload نرمال‌شده درخواست ذخیره می‌شود؛ فعال کردنش آپدیت خام تلگرام را هم در فایل صف نگه می‌دارد (متن ساده بیشتر روی دیسک — [SECURITY.md](SECURITY.md) را بخوان).
 
 ## شروع سریع
@@ -53,7 +60,7 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 
 ۲. فایل `config.example.json` را به `config.json` کپی کن، `allowed_user_ids` را شناسه خودت به‌صورت عدد JSON بگذار و توکن را با متغیر محیطی `TELEGRAM_BOT_TOKEN` (روش ترجیحی) یا `bot_token` بده.
 
-۳. هوک بیدارباش ۵ ثانیه‌ای و keepalive ‏۵ دقیقه‌ای پلتفرمت را ثبت کن؛ گام‌های کامل لینوکس/systemd و Windows/Task Scheduler در [INSTALL.md](INSTALL.md) است.
+۳. هوک بیدارباش ۵ ثانیه‌ای و keepalive ‏۵ دقیقه‌ای پلتفرمت را ثبت کن؛ لینوکس: `scripts/linux/install.sh` (یونیت‌های systemd) یا cron؛ ویندوز: `scripts/windows/install-task.ps1` (Task Scheduler). گام‌های کامل و پیش‌نیازها (پایتون 3.11+، systemd 240+، ویندوز 10 22H2/11) در [INSTALL.md](INSTALL.md) است.
 
 ۴. بدون باز کردن اپ ایجنت به بات پیام بده؛ درخواست باید در `queue/requests/` ظاهر شود، ورکر بیدار شود و پاسخ در تلگرام برسد. (همین جریان زنده دقیقاً بخشی است که در محیط توسعه هنوز بررسی نشده — بخش «وضعیت» بالا را ببین.)
 
@@ -82,9 +89,12 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
 | `streaming_enabled` | `true` | اجازه استریم `sendRichMessageDraft` (فقط خصوصی) |
 | `draft_can_stop` | `true` | فرستادن `can_stop` تا کاربر بتواند تولید را متوقف کند |
 | `store_raw_updates` | `false` | نگه داشتن آپدیت خام تلگرام در فایل صف |
+| `delivery_transient_max_attempts` / `delivery_transient_max_seconds` | `60` / `86400` | بودجهٔ retry خطاهای گذرای تحویل (5xx / شبکهٔ پیش از ارسال) |
+| `allow_hardlinked_attachments` | `false` | اجازهٔ فایل hardlink در outbox (hardlink به فایل‌های بریج همیشه رد است) |
 | `thinking_text` | `"thinking..."` | متن نشانگر فکر کردن |
 | `rich_rtl` | `false` | مقدار `is_rtl` پیام و draft ریچ |
 | `max_download_mb` / `max_upload_mb` | `20` / `50` | سقف اندازه مدیا |
+| `game_url` | `""` | آدرس https پاسخ به callback بازی؛ خالی یعنی بازی با «پیکربندی نشده» جواب داده می‌شود |
 | `bot_commands` | start/help/status/cancel/rich | منوی دستورات (ثبت منو کل منو را بازنویسی می‌کند) |
 
 ## قالب پاسخ ورکر

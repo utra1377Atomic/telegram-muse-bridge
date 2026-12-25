@@ -1,17 +1,105 @@
 # Changelog
 
 All notable changes to this project are documented here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are only
-cut once the behaviour below has been verified live.
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 > Real Windows and live Telegram end-to-end behaviour have **not** been
 > tested in the development environment yet, and exactly-once delivery is
-> not guaranteed. Entries below describe the intended design/config surface,
-> not a verified release.
+> not guaranteed. Entries below describe behaviour verified by the local
+> mocked suites and the CI evidence named in
+> [TEST_REPORT.md](TEST_REPORT.md) — not live verification.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-25
+
+Comprehensive audit mission A–U (see [AUDIT_REPORT.md](AUDIT_REPORT.md)
+and [BUG_LEDGER.md](BUG_LEDGER.md)); operator procedures in
+[RECOVERY_GUIDE.md](RECOVERY_GUIDE.md). Local verification at release:
+272 mocked tests (120 baseline + 44 input/recovery + 65 output/security
++ 43 supervisor/update/status) and `test_offline.py` ALL PASS (38
+checks). Baseline CI #9 on GitHub commit `67c5d6b` (local `e39d15f`)
+passed 4 jobs in 56 s; the final CI run for this tree had not happened
+when this entry was written and is not claimed (see
+[TEST_REPORT.md](TEST_REPORT.md), "Final CI").
 
 ### Fixed
+
+- Input/recovery audit (A/B/C/D/E/K/L): single-media placeholders store a
+  durable `media_source` manifest before the offset is acked and
+  `recover_media_pending()` resumes interrupted downloads at startup and
+  in the sweeper, with persisted attempts/backoff and a terminal
+  media-error state after 5 attempts (immediately for a legacy
+  placeholder without `file_id`). Albums keep a durable `album_items`
+  manifest with generation-guarded debounce, dedup and ordering by
+  `message_id`, late-member join after restart, and per-member
+  error/retry. Request-creating updates get a deterministic `uuid5`
+  request id and stored `update_id`, so crash-before-offset redelivery
+  dedups; invalid or below-offset `update_id`s are skipped. Corrupt
+  `state.json` is quarantined (`state.json.corrupt-<ts>`) and the daemon
+  exits 78 with manual-offset guidance — it never probes `offset=-1`
+  over corrupt state; a missing state file probes only on a well-formed
+  `ok` response. Poison updates persist a failure counter/backoff in
+  `state.json` and, after 3 failures, land in a scrubbed dead letter
+  (`queue/failed/update-<uid>.json`) before acking, replayable via
+  `replay_dead_letter(uid)` under the same dedup. History appends and
+  rotation are lock-serialised and malformed lines no longer empty the
+  tail. Atomic writes fsync the directory (POSIX), `load_json_status`
+  distinguishes missing/ok/corrupt, and corrupt critical files are
+  quarantined before any rewrite.
+
+- Supervisor/OS/update-types/status/CI audit (F/J/M/N/P/S/T/U):
+  the daemon now writes its own pid + start time to
+  `daemon.instance.lock`/`daemon.pid`; per-thread heartbeats
+  (poller/delivery/sweeper) in atomic `status.json`, stale if any
+  thread is past threshold; `--daemon-managed` keepalive really
+  kills a verified wedged daemon for systemd/Task Scheduler to
+  restart (PID-reuse-safe identity, creation/start time re-checked
+  before the kill, lock probe never writes); systemd
+  `Type=notify` + watchdog + `StartLimitBurst` +
+  `RestartPreventExitStatus=78`, external queue/attachment
+  `ReadWritePaths`, path escaping in units/install.sh; Task
+  Scheduler Interactive-logon limitation documented, real-Python
+  (Store-stub) rejection, keepalive log rotation, folder ACL
+  hardening + verify via icacls; POSIX bridge/queue `0700`, systemd
+  env-file mode check; Windows token plaintext/DPAPI limitation
+  documented. Inline-mode callbacks edit the inline message, game
+  callbacks answer with `game_url`, duplicate taps are suppressed,
+  inaccessible messages queue against their chat. Widget queries
+  are explicitly unsupported and no longer requested. All 29 update
+  types have one policy (queue/notify/unsupported) driving
+  `allowed_updates`; join requests carry `query_id` and
+  `approve_join`/`decline_join` actions; business replies carry
+  `business_connection_id`; thinking only for conversational kinds.
+  `/status` reads `status.json`; keepalive exits nonzero with an
+  error field when the managed daemon is down/unverifiable; log
+  rotation is standard size-based. `getUpdates` 429 honours
+  `retry_after` in full, network/5xx backoff is exponential with
+  jitter, a revoked token exits 78 after 5 auth failures, media
+  downloads have an overall deadline. Idle cost: inline sweep,
+  delivery next-try peek, history tail read, bounded media pool and
+  cached log handle no longer scan/parse/open per tick. Minimum
+  Python is officially 3.11 everywhere; CI covers
+  3.11/3.12/3.13 on Ubuntu/Windows/macOS with SHA-pinned actions,
+  shell/PowerShell parse, hook entry points and
+  `systemd-analyze verify`.
+
+### Fixed
+
+- Output/security/protocol audit (G/H/I/O/Q/R): cancellation is checked
+  before every send unit and tombstones are written before deletion
+  (never evicted under 24h; corrupt `cancelled.json` fails closed);
+  ambiguous delivery outcomes park instead of duplicating, `429` is
+  outside the generic cap, permanent errors park at once and transient
+  failures get a long configurable budget; Rich-fallback progress is
+  persisted per piece; forged/mistyped `_delivery` state cannot skip
+  delivery; outbound `rich_html`/`rich_blocks`/`file_id` work and empty
+  payloads park; attachments are identity-checked on the opened fd
+  (symlink/FIFO/hardlink/Windows-path tricks refused); oversized table
+  rows, button/rich/action caps, UTF-16 captions and link-preserving
+  plain fallback; `protocol_version: 1` in requests/wake payloads with
+  half-written-file grace, reply byte cap and chat binding; broader
+  secret scrubbing, media deletion on delivery/cancel, undated-entry
+  expiry and `0700` queue/outbox folders. Delivery semantics remain
+  at-least-once, never exactly-once.
 
 - Retention `0` now truly disables time-based pruning for media, `failed/`
   and history (previously `0` deleted everything older than now).
@@ -39,9 +127,10 @@ cut once the behaviour below has been verified live.
 
 - Documentation set: `README.md` (English), `README.fa.md` (Persian, RTL),
   `INSTALL.md` (Linux/systemd + cron, Windows/Task Scheduler),
-  `ARCHITECTURE.md`, `SECURITY.md`, and this changelog. A test report will
-  be added later, once real test results exist — it is intentionally absent
-  for now.
+  `ARCHITECTURE.md`, `SECURITY.md`, `TEST_REPORT.md` (272 tests, baseline
+  CI #9, explicit NOT TESTED list, Final CI pending),
+  `AUDIT_REPORT.md` (A–U), `BUG_LEDGER.md`, `RECOVERY_GUIDE.md`, and this
+  changelog.
 - New configuration keys, all present in `config.example.json` with the
   defaults shown:
   - `max_workers` (`2`) and `lease_seconds` (`300`): bounded worker
@@ -82,11 +171,22 @@ cut once the behaviour below has been verified live.
 
 ### Known limitations
 
-- Not tested on real Windows or against live Telegram end to end in the
-  development environment.
+- Not tested on real Windows 10/11, under a real Task Scheduler, under a
+  real systemd user manager, or against live Telegram end to end in the
+  development environment (mocked suites + CI parse/fake-kernel checks
+  only; see TEST_REPORT.md).
 - Exactly-once delivery is not guaranteed: crash/lease-expiry windows can
   duplicate a reply, and hard Telegram-side failures park files in
-  `queue/failed/` instead of delivering them.
+  `queue/failed/` instead of delivering them (at-least-once contract).
+- Deferred, explicitly not implemented: DPAPI/Credential Manager token
+  storage on Windows (token via env var or ACL-restricted config,
+  plaintext either way); queue TTL (media deletion on delivery/cancel +
+  undated-entry expiry + age retention chosen instead); parallel
+  delivery (sequential by design, so a long upload delays later
+  replies); Widget queries (deliberately unsupported — never requested).
+- Minimum platforms: Python 3.11+, systemd 240+ on Linux, Windows 10
+  22H2/11; Task Scheduler tasks run only while the user is logged on
+  (Interactive logon).
 
 ## Attribution
 

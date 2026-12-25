@@ -11,7 +11,11 @@ Persian documentation: [README.fa.md](README.fa.md) ·
 Install: [INSTALL.md](INSTALL.md) ·
 Design: [ARCHITECTURE.md](ARCHITECTURE.md) ·
 Security: [SECURITY.md](SECURITY.md) ·
-Changes: [CHANGELOG.md](CHANGELOG.md)
+Changes: [CHANGELOG.md](CHANGELOG.md) ·
+Audit: [AUDIT_REPORT.md](AUDIT_REPORT.md) ·
+Bugs: [BUG_LEDGER.md](BUG_LEDGER.md) ·
+Recovery: [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md) ·
+Tests: [TEST_REPORT.md](TEST_REPORT.md)
 
 > **Status — read this first**
 >
@@ -23,6 +27,11 @@ Changes: [CHANGELOG.md](CHANGELOG.md)
 >   at-least-once with per-part dedupe, but a crash or an expired claim lease
 >   can still produce a duplicate reply, and a Telegram-side failure can lose
 >   one. See [ARCHITECTURE.md](ARCHITECTURE.md#delivery-semantics).
+> - Deferred by design: no DPAPI token storage on Windows (env var/config
+>   are plaintext — see [SECURITY.md](SECURITY.md)), no queue TTL (media is
+>   deleted on delivery/cancel and undated entries expire instead),
+>   sequential delivery (a long upload delays later replies), and Widget
+>   queries are deliberately unsupported.
 
 ## How it works
 
@@ -32,7 +41,7 @@ hook (every 5s) ──claims──▶ {"wake": true, "request_ids": [...]} ─�
 agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegram user
 ```
 
-- **Daemon + file queue.** `daemon.py` (Python 3.10+, standard library only)
+- **Daemon + file queue.** `daemon.py` (Python 3.11+, standard library only)
   long-polls `getUpdates`, applies the allowlist, downloads media, aggregates
   albums, and delivers replies/outbound files from the queue.
 - **5-second wake hook.** The hook atomically claims pending requests and
@@ -44,9 +53,14 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
   immediately and at least every 60 seconds, or another worker may reclaim
   the request (and duplicate the reply).
 - **Second keepalive layer.** The 5-second hook revives a dead/stale daemon;
-  an independent 5-minute keepalive (cron on Linux, Task Scheduler on
-  Windows, `--keepalive-only`) revives it even if the hook/runtime slept. The
-  keepalive never claims requests.
+  an independent 5-minute keepalive (cron/systemd timer on Linux, Task
+  Scheduler on Windows, `--keepalive-only`) revives it even if the
+  hook/runtime slept. The keepalive never claims requests. When a
+  supervisor owns the daemon (`--daemon-managed`), a wedged daemon --
+  any thread heartbeat in `status.json` past its threshold -- is killed
+  (identity verified from `daemon.instance.lock`) so the supervisor
+  restarts it; systemd additionally gets a native watchdog
+  (`Type=notify` + `WatchdogSec`).
 - **One poller per token.** Never run the same bot token in two places:
   Telegram answers `409 Conflict` and messages are lost or duplicated. Use a
   separate bot per install.
@@ -100,6 +114,22 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
   after `media_retention_days` / `failed_retention_days` /
   `history_retention_days` (defaults 7 / 7 / 30; `0` disables pruning for
   that class — the disk then grows until you clean it).
+- **Update-type policy.** Every official update type has one explicit
+  policy (queue / notify-only / unsupported; see the table in
+  [ARCHITECTURE.md](ARCHITECTURE.md#update-types)). Inline-mode callback
+  replies edit the inline message (`editMessageText` by
+  `inline_message_id`); game callbacks are answered with the configured
+  `game_url`; join requests can be answered with `approve_join` /
+  `decline_join` actions; business messages are answered on their
+  `business_connection_id`. **Widget queries are not supported**
+  (`widget_query` / `shared_widget_query` are never requested:
+  `answerWidgetQuery`'s ~15 s deadline and `sign_data` do not fit the
+  file-queue + worker model), and neither are channel posts, guest
+  messages, shipping/pre-checkout queries or managed-bot updates.
+- **Status file.** The daemon atomically writes `status.json` (per-thread
+  heartbeats, last poll ok/error, queue counters, oldest request,
+  pid/uptime/version/offset; no secrets). `/status` reads the same file
+  and reports stale as stale.
 - **Raw updates off by default.** `store_raw_updates: false` stores only the
   minimal fields needed to process/answer the update (ids, query/data
   text — never the raw object with sender/chat profiles); enabling it keeps the raw Telegram update in
@@ -113,7 +143,10 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
    your id as a JSON number, and supply the token via the
    `TELEGRAM_BOT_TOKEN` environment variable (preferred) or `bot_token`.
 3. Register the 5-second wake hook and the 5-minute keepalive for your
-   platform — full Linux/systemd and Windows/Task Scheduler steps are in
+   platform — Linux: `scripts/linux/install.sh` (systemd user units) or
+   cron; Windows: `scripts/windows/install-task.ps1` (Task Scheduler).
+   Full steps, requirements (Python 3.11+, systemd 240+, Windows 10
+   22H2/11) and the `--daemon-managed` ownership rule are in
    [INSTALL.md](INSTALL.md).
 4. Message the bot without opening the agent app; a request should appear in
    `queue/requests/`, a worker should wake, and the reply should arrive in
@@ -147,9 +180,12 @@ or empty allowlist, or out-of-range values.
 | `streaming_enabled` | `true` | Allow `sendRichMessageDraft` streaming (private only) |
 | `draft_can_stop` | `true` | Send `can_stop` so the user can stop generation |
 | `store_raw_updates` | `false` | Keep raw Telegram updates in queue files |
+| `delivery_transient_max_attempts` / `delivery_transient_max_seconds` | `60` / `86400` | Retry budget for transient (5xx / pre-send network) delivery failures |
+| `allow_hardlinked_attachments` | `false` | Permit hardlinked files in the outbox (bridge-file hardlinks always refused) |
 | `thinking_text` | `"thinking..."` | Thinking-indicator text |
 | `rich_rtl` | `false` | `is_rtl` for Rich messages/drafts |
 | `max_download_mb` / `max_upload_mb` | `20` / `50` | Media size caps |
+| `game_url` | `""` | https URL answering game callbacks (`answerCallbackQuery` url); empty = games answered "not configured" |
 | `bot_commands` | start/help/status/cancel/rich | Command menu (registration overwrites the whole menu) |
 
 ## Worker reply format

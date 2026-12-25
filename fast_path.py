@@ -17,8 +17,11 @@ Timing: an optional ``log_fn`` receives stage events
 ``model_error``) with durations and status only -- never message
 content, never the key.
 """
+import http.client
 import json
 import os
+import threading
+import urllib.parse
 import re
 import time
 import urllib.error
@@ -93,25 +96,57 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # 3xx surfaces as HTTPError; key never forwarded
 
 
+_conn_local = threading.local()
+
 def _urllib_transport(url, headers, body, timeout):
-    """Default transport: (status, headers_dict, body_bytes).
-    HTTP error statuses are returned, not raised, so the caller can
-    classify 429/5xx uniformly. Network errors raise OSError /
-    TimeoutError / urllib.error.URLError."""
-    req = urllib.request.Request(url, data=body, headers=headers,
-                                 method="POST")
-    opener = urllib.request.build_opener(_NoRedirect)
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            return (resp.status, dict(resp.headers.items()),
-                    resp.read(_MAX_RESPONSE_BYTES + 1))
-    except urllib.error.HTTPError as e:
+    """Default transport: (status, headers_dict, body_bytes) over a
+    per-thread keepalive connection (saves TLS+TCP setup per reply;
+    measured endpoint RTT makes this worth ~100-300ms). Redirects
+    are never followed, so the Authorization header cannot leak to
+    a redirect target. A stale pooled connection is dropped and the
+    request retried once on a fresh connection."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    path = parts.path + (("?" + parts.query) if parts.query else "")
+    hdrs = dict(headers)
+    hdrs["Connection"] = "keep-alive"
+    for attempt in (1, 2):
+        conn = getattr(_conn_local, "conn", None)
+        if conn is None or getattr(_conn_local, "key", None) != (parts.scheme, host, port):
+            cls = (http.client.HTTPSConnection if parts.scheme == "https"
+                   else http.client.HTTPConnection)
+            conn = cls(host, port, timeout=timeout)
+            # Honor HTTPS_PROXY like urllib did: direct egress may be
+            # blocked/proxied in restricted VMs. CONNECT tunnel keeps
+            # TLS end-to-end; keepalive reuses the tunnel.
+            proxy = (os.environ.get("HTTPS_PROXY")
+                     or os.environ.get("https_proxy") or "")
+            if parts.scheme == "https" and proxy:
+                pp = urllib.parse.urlsplit(proxy)
+                if pp.hostname:
+                    conn = http.client.HTTPSConnection(
+                        pp.hostname, pp.port or 8080, timeout=timeout)
+                    conn.set_tunnel(host, port)
+            _conn_local.conn = conn
+            _conn_local.key = (parts.scheme, host, port)
+        conn.timeout = timeout
         try:
-            data = e.read(_MAX_RESPONSE_BYTES + 1)
-        except Exception:
-            data = b""
-        hdrs = dict(e.headers.items()) if e.headers else {}
-        return e.code, hdrs, data
+            conn.request("POST", path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read(_MAX_RESPONSE_BYTES + 1)
+            if resp.will_close:
+                conn.close()
+                _conn_local.conn = None
+            return resp.status, dict(resp.headers.items()), data
+        except (http.client.HTTPException, ConnectionError, OSError):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            _conn_local.conn = None
+            if attempt == 2:
+                raise
 
 
 def _retry_after(headers):
@@ -136,7 +171,7 @@ class OpenAICompatibleProvider:
     """
 
     def __init__(self, provider, model, base_url="", api_key="",
-                 timeout_seconds=20, max_output_tokens=1024,
+                 timeout_seconds=20, max_output_tokens=4096,
                  transport=None, log_fn=None, max_retries=2,
                  sleep_fn=time.sleep, clock=time.monotonic):
         if provider not in PRESETS:
@@ -165,7 +200,7 @@ class OpenAICompatibleProvider:
         except Exception:
             pass  # logging must never break the request path
 
-    def complete(self, messages):
+    def complete(self, messages, thinking=None, max_output_tokens=None):
         """Return reply text or raise FastPathError. ``messages`` is a
         list of {"role","content"} dicts. Total wall time is bounded
         by timeout_seconds across ALL attempts (hard deadline)."""
@@ -179,11 +214,17 @@ class OpenAICompatibleProvider:
             raise FastPathError("bad_config", "fast_path_model is empty")
         url = self.base_url + "/chat/completions"
         payload = {"model": self.model, "messages": messages,
-                   "max_tokens": self.max_output_tokens,
+                   "max_tokens": int(max_output_tokens
+                                     or self.max_output_tokens),
                    "temperature": 0.7, "stream": False}
+        if thinking is not None:
+            payload["thinking"] = bool(thinking)
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        # Explicit User-Agent: some endpoints (workers.dev) 403 the
+        # default Python-urllib agent before the request reaches code.
         headers = {"Content-Type": "application/json",
-                   "Accept": "application/json"}
+                   "Accept": "application/json",
+                   "User-Agent": "telegram-muse-bridge/fast-path"}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         deadline = self._clock() + self.timeout_seconds
@@ -292,5 +333,5 @@ def build_provider(cfg, api_key=None, transport=None, log_fn=None):
         base_url=cfg.get("fast_path_base_url", ""),
         api_key=api_key,
         timeout_seconds=cfg.get("fast_path_timeout_seconds", 20),
-        max_output_tokens=cfg.get("fast_path_max_output_tokens", 1024),
+        max_output_tokens=cfg.get("fast_path_max_output_tokens", 4096),
         transport=transport, log_fn=log_fn)

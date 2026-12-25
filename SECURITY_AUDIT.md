@@ -106,3 +106,27 @@ by cleanup).
 - Default OFF; old configs without `fast_path_*` fields remain
   valid (regression-tested). Live provider behaviour NOT TESTED
   (no key); mock + local-HTTP tests only.
+
+## Addendum — Worker proxy, no Cloudflare token in the VM (2026-12-25)
+
+- **Design:** `cloudflare-worker/` (`telegram-bridge-ai`) exposes
+  OpenAI-compatible `POST /v1/chat/completions` and calls
+  `@cf/qwen/qwen3.8-27b` through the internal Workers AI binding
+  (`env.AI`). No Cloudflare API token exists in code, config, the VM,
+  or reports. The earlier Qwen3-30B-A3B candidate was deprecated and
+  absent from the live catalog (verified via the account models API
+  2026-12-25); qwen3.8-27b is its catalog successor.
+- **Daemon credential:** only a random shared secret for this one
+  Worker (`FAST_PATH_API_KEY` env). Same-root readability in the VM
+  is unchanged, but compromise now costs only this Worker's capped
+  free quota — no account access. Rotate by changing the Worker
+  secret + daemon env; revoke by deleting the Worker/secret.
+- **Worker-side brakes:** constant-time secret comparison, forced
+  server-side model, daily cap (400/UTC day) + per-minute rate limit
+  (20) in KV (approximate counters; daemon cap stays primary),
+  input size/role validation, `max_tokens` ≤1024, no streaming.
+- **Logging:** message content is never logged by the Worker;
+  errors never echo content or secrets. Request text still leaves
+  the VM to Cloudflare Workers AI (data-egress note above stands).
+- The previously created Workers AI API token is unnecessary under
+  this design and should be deleted in the dashboard.

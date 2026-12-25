@@ -10,9 +10,21 @@
 > separation, manual `/fast`//`/muse` routing, default-off
 > untouched behaviour, long-reply chunking via existing delivery),
 > offline still 38 checks. Local run 2026-12-25: **339 OK**,
-> offline **ALL PASS**. No test deleted or weakened. CI not run
-> (branch not pushed); live provider/Telegram behaviour NOT
-> TESTED (no key).
+> offline **ALL PASS**. No test deleted or weakened.
+>
+> **Worker proxy addendum (2026-12-25):** +4
+> `tests/test_worker_proxy.py` (source invariants + node simulation
+> of `cloudflare-worker/worker.test.mjs`, 8 cases: auth, caps,
+> validation, clean 502) → **343 OK** locally. Worker
+> `telegram-bridge-ai` deployed with AI binding (no API token);
+> live checks: `/health` 200, wrong secret 401, real Persian
+> completion 200 in ~3.7 s via curl and ~2.7 s through the daemon's
+> own `fast_path` adapter (explicit User-Agent required —
+> workers.dev 403s the default Python-urllib agent). One measured
+> request used ~41.9 Neurons, so the 10,000/day free allocation is
+> roughly ~240 such requests/day (estimate from one sample).
+> Live Telegram E2E through the fast path NOT TESTED yet (daemon
+> config not switched).
 
 Date: 2026-12-25 (Asia/Tehran). Environment: Linux, Python 3.12. No network
 calls to Telegram and no real bot token were used for the local suites.

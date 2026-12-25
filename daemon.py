@@ -125,6 +125,25 @@ def validate_config(cfg):
     if errs:
         raise SystemExit("FATAL: invalid bridge config:\n- " + "\n- ".join(errs))
     return cfg
+def _load_fast_path_env():
+    """Load FAST_PATH_* from .fast-path.env next to config when the
+    process environment lacks them (hook-spawned daemon has no shell
+    env). Only FAST_PATH_* keys; existing env wins; never logged."""
+    env_path = BRIDGE / ".fast-path.env"
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key.startswith("FAST_PATH_") and key not in os.environ:
+            os.environ[key] = value.strip().strip('"').strip("'")
+
+_load_fast_path_env()
 CFG = load_config()
 QUEUE = Path(CFG["queue_dir"]) if isinstance(CFG.get("queue_dir"), str) else Path("./queue")
 if not QUEUE.is_absolute():
@@ -1792,12 +1811,89 @@ def set_thinking(rid, chat_id, msg_id, thread=None,
                      if business_connection_id else {})}
         atomic_write(THINKING, m)
 
+_typing_active = {}  # rid -> {chat_id, thread, bcid, since, last_sent}
+_typing_thread_started = False
+# Telegram keeps a chat action visible ~5s and offers no cancel, so
+# sending typing for a sub-second fast-path reply leaves "typing..."
+# on screen AFTER the answer. Delay the first action by a grace
+# period (fast replies never show it) and stop renewing the moment a
+# reply is queued for delivery.
+_TYPING_GRACE_SECONDS = 1.2
+_TYPING_RENEW_SECONDS = 4.0
+
+def _send_typing(chat_id, thread=None, business_connection_id=None):
+    payload = {"chat_id": chat_id, "action": "typing"}
+    if thread:
+        payload["message_thread_id"] = thread
+    if business_connection_id:
+        payload["business_connection_id"] = business_connection_id
+    try:
+        api("sendChatAction", payload, timeout=10)
+    except Exception:
+        pass  # indicator is best-effort; never block the reply path
+
+def _typing_due_targets(now=None):
+    """Chat targets due a typing action now. Side effect: entries
+    whose reply is already queued for delivery are dropped, so no
+    renewal can land after the answer. Caller must NOT hold
+    thinking_lock."""
+    now = time.monotonic() if now is None else now
+    due = {}
+    with thinking_lock:
+        for rid, v in list(_typing_active.items()):
+            if (QUEUE / "replies" / f"{rid}.json").exists():
+                _typing_active.pop(rid, None)
+                continue
+            if now - v["since"] < _TYPING_GRACE_SECONDS:
+                continue
+            if v["last_sent"] is not None and \
+                    now - v["last_sent"] < _TYPING_RENEW_SECONDS:
+                continue
+            key = (v["chat_id"], v["thread"], v["bcid"])
+            due.setdefault(key, []).append(rid)
+    return due
+
+def _typing_renewal_loop():
+    while True:
+        time.sleep(0.25)
+        for (chat_id, thread, bcid), rids in _typing_due_targets().items():
+            # Re-check right before sending: delivery may have
+            # cleared/queued the reply since the snapshot, and a
+            # typing action sent now would outlive the answer.
+            now = time.monotonic()
+            with thinking_lock:
+                live = [r for r in rids if r in _typing_active and
+                        not (QUEUE / "replies" / f"{r}.json").exists()]
+                for r in live:
+                    _typing_active[r]["last_sent"] = now
+            if live:
+                _send_typing(chat_id, thread, bcid)
+
 def send_thinking(rid, chat_id, thread=None, business_connection_id=None):
     # One shared Thinking... per chat+thread+business connection; the
     # whole check-send-record sequence holds thinking_lock so
     # concurrent requests cannot double-post. Only conversational
     # kinds call this (message/album/business/edited/callback-with-
     # chat); notifications never post a thinking indicator.
+    indicator = CFG.get("thinking_indicator", "typing")
+    if indicator == "off":
+        return
+    if indicator == "typing":
+        global _typing_thread_started
+        with thinking_lock:
+            _typing_active[rid] = {
+                "chat_id": chat_id, "thread": thread,
+                "bcid": business_connection_id,
+                "since": time.monotonic(), "last_sent": None}
+            start = not _typing_thread_started
+            _typing_thread_started = True
+        if start:
+            threading.Thread(target=_typing_renewal_loop, daemon=True,
+                             name="typing-renewal").start()
+        # No immediate action: the renewal loop sends the first one
+        # only if the request is still pending after the grace
+        # period, so fast replies never flash typing after delivery.
+        return
     with thinking_lock:
         for info in thinking_map().values():
             if info.get("chat_id") == chat_id and info.get("thread") == thread \
@@ -1815,6 +1911,8 @@ def send_thinking(rid, chat_id, thread=None, business_connection_id=None):
 
 
 def clear_thinking(rid):
+    with thinking_lock:
+        _typing_active.pop(rid, None)
     with thinking_lock, lock:
         m = thinking_map(); info = m.pop(rid, None)
         shared = info and any(v.get("message_id") == info.get("message_id")
@@ -2679,10 +2777,14 @@ def cancel_all(chat_id, thread=None):
 # Muse hook worker (never deleted, never parked). Default OFF.
 _FAST_STATE_PATH = BRIDGE / "fast_path_state.json"
 _FAST_SYSTEM_PROMPT = (
-    "تو دستیار فارسی‌زبان این پل تلگرام هستی. کوتاه، دقیق و مفید جواب بده؛ "
-    "به زبان پیام کاربر پاسخ بده. اگر پاسخ را نمی‌دانی یا مطمئن نیستی، "
-    "صریح بگو نمی‌دانی و حدس نزن. ابزار، فایل یا دسترسی به سیستم نداری؛ "
-    "اگر درخواست به آن‌ها نیاز دارد بگو این مسیر سریع نمی‌تواند انجامش دهد.")
+    "تو دستیار فارسی‌زبان این پل تلگرام هستی. پاسخ دقیق و کامل بده؛ "
+    "چیزی از پاسخ لازم را خلاصه یا حذف نکن مگر کاربر خودش خواسته "
+    "باشد، اما حاشیه، تکرار و توضیح اضافی هم نده. عمق پاسخ متناسب "
+    "با پرسش باشد: پرسش ساده پاسخ مستقیم، پرسش پیچیده پاسخ کامل و "
+    "مستدل. به زبان پیام کاربر پاسخ بده. اگر پاسخ "
+    "را نمی‌دانی یا مطمئن نیستی، صریح بگو نمی‌دانی و حدس نزن. ابزار، "
+    "فایل یا دسترسی به سیستم نداری؛ اگر درخواست به آن‌ها نیاز دارد "
+    "بگو این مسیر سریع نمی‌تواند انجامش دهد.")
 _FAST_MAX_TEXT_CHARS = 8000
 _FAST_RID_COOLDOWN_SECONDS = 600
 _fast_lock = threading.Lock()
@@ -2836,7 +2938,30 @@ def _fast_eligible(req):
         return False, "", "command"
     if len(text) > _FAST_MAX_TEXT_CHARS:
         return False, "", "too_long"
+    # Quality over speed: complex/analytical asks stay on the Muse
+    # path. Measured 2026-12-25: model thinking on Workers AI took
+    # >90s / returned empty for complex Persian prompts, while
+    # thinking-off answers were long but shallower; neither may
+    # silently replace a full-quality answer. Explicit /fast still
+    # forces the fast path at the operator's choice.
+    if not m and _fast_is_complex(text):
+        return False, "", "complex_muse_path"
     return True, text, "ok"
+
+
+_FAST_COMPLEX_RE = re.compile(
+    r"تحلیل|استدلال|اثبات|مقایسه|چرا|چگونه|حل کن|محاسبه|برنامه|کد|"
+    r"خطا|دیباگ|طراحی|بررسی کن|توضیح بده|مرحله|دلیل|علت|"
+    r"analyze|explain|prove|compare|debug|calculate|why|how does|"
+    r"```|\bdef \b|\bclass \b|[=+\-*/^]{2,}|\d+\s*[+\-*/=]\s*\d+",
+    re.IGNORECASE)
+
+def _fast_is_complex(text):
+    """Complex/analytical asks are routed to the Muse path (see
+    _fast_eligible): speed must never be bought with quality."""
+    t = text or ""
+    return len(t) > 240 or bool(_FAST_COMPLEX_RE.search(t)) \
+        or t.count("؟") + t.count("?") >= 2 or t.count("\n") >= 3
 
 
 def _fast_messages(req, text):
@@ -2850,7 +2975,7 @@ def _fast_messages(req, text):
                 and isinstance(entry.get("text"), str) \
                 and entry["text"].strip():
             msgs.append({"role": entry["role"],
-                         "content": entry["text"][:2000]})
+                         "content": entry["text"][:8000]})
     msgs.append({"role": "user", "content": text})
     return msgs
 
@@ -3021,7 +3146,8 @@ def _fast_process(rid, req, text):
             pass
         started = time.monotonic()
         try:
-            reply_text = provider.complete(_fast_messages(req, text))
+            reply_text = provider.complete(
+                _fast_messages(req, text), thinking=False)
         except Exception as e:
             kind = getattr(e, "kind", type(e).__name__)
             cooldown = 0
@@ -4626,6 +4752,14 @@ def deliver_reply(path):
     if st.get("next_try", 0) > time.time():
         _note_next_try(path, st["next_try"])
         return False  # backing off; other files still deliver
+    # Stop the typing indicator BEFORE sending the answer: a renewal
+    # landing during/after delivery would keep "typing..." visible
+    # after the reply (Telegram actions cannot be cancelled). Only
+    # the in-memory typing entry: full clear_thinking still runs
+    # after successful delivery (it also deletes a thinking message
+    # in "message" mode and must not fail the delivery attempt).
+    with thinking_lock:
+        _typing_active.pop(rid, None)
     try:
         text_was_sent = st["text_sent"]
         failure = _deliver_text_part(path, reply, st, rid, chat_id,
@@ -4985,7 +5119,7 @@ def _delivery_pass():
 def _delivery_worker():
     while True:
         _delivery_pass()
-        time.sleep(0.5)
+        time.sleep(0.1)  # reply pickup latency; pass is cheap when idle
 
 
 def reply_loop():

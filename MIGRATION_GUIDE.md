@@ -7,12 +7,20 @@ daemon restart. Nothing here requires touching the hook.
 
 ## 1. Get a free key (pick one provider)
 
-- **Cloudflare Workers AI (recommended):** Cloudflare dashboard →
-  AI → Workers AI → create an API token with Workers AI permission.
-  Note your **Account ID** (it is part of the base URL) and copy the
-  exact model id from the Workers AI catalog (Qwen3-30B-A3B class).
+- **Cloudflare Workers AI via Worker proxy (recommended, no API
+  token in the VM):** deploy `cloudflare-worker/` (see its README).
+  The Worker calls the model through the internal AI binding; the
+  daemon only holds a random shared secret for that Worker.
+  Model `@cf/qwen/qwen3.8-27b` (the earlier Qwen3-30B-A3B class was
+  deprecated/removed from the catalog, verified 2026-12-25).
   Free allocation at research time: 10,000 Neurons/day
   (UNVERIFIED — see [PROVIDER_COMPARISON.md](PROVIDER_COMPARISON.md)).
+  A Workers AI API token is **not** needed for this route and any
+  previously created one can be deleted.
+- **Cloudflare Workers AI direct (alternative):** dashboard → AI →
+  Workers AI → create an API token with Workers AI permission; note
+  your **Account ID** (part of the base URL). This puts a real
+  account credential in the daemon environment — prefer the proxy.
 - **Groq:** `console.groq.com` → API Keys → create key. Candidate
   model `qwen/qwen3.8-27b` (verify it still exists in the console).
 - **OpenRouter:** `openrouter.ai` → Keys → create key; pick a
@@ -50,6 +58,24 @@ export FAST_PATH_API_KEY="<your key>"
 ## 3. Configure (start in manual routing)
 
 Add to `config.json` (keep the file 0600; back it up first):
+
+Worker-proxy route:
+
+```json
+"fast_path_enabled": true,
+"fast_path_provider": "custom",
+"fast_path_model": "@cf/qwen/qwen3.8-27b",
+"fast_path_base_url": "https://telegram-bridge-ai.<subdomain>.workers.dev/v1",
+"fast_path_timeout_seconds": 20,
+"fast_path_max_concurrency": 2,
+"fast_path_max_output_tokens": 1024,
+"fast_path_routing": "manual",
+"fast_path_daily_request_cap": 400
+```
+
+Direct Cloudflare route instead uses `"fast_path_provider":
+"cloudflare"` and `"fast_path_base_url":
+"https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/v1"`.
 
 ```json
 "fast_path_enabled": true,

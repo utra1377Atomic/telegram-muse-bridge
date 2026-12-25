@@ -59,7 +59,7 @@
   "fast_path_base_url": "",
   "fast_path_timeout_seconds": 20,
   "fast_path_max_concurrency": 2,
-  "fast_path_max_output_tokens": 1024,
+  "fast_path_max_output_tokens": 4096,
   "fast_path_routing": "auto",
   "fast_path_daily_request_cap": 400
 }

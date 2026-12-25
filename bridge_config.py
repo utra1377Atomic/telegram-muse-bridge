@@ -29,6 +29,9 @@ DEFAULTS = {
     "bot_token": "", "queue_dir": "./queue",
     "history_limit": 4, "history_char_cap": 600,
     "thinking_text": "thinking...", "rich_rtl": False,
+    # typing = Telegram sendChatAction indicator (default),
+    # message = legacy "thinking..." message, off = neither.
+    "thinking_indicator": "typing",
     "attachment_root": "outbox",
     "max_download_mb": 20, "max_upload_mb": 50,
     "max_workers": 2, "lease_seconds": 300, "hook_interval_seconds": 5,
@@ -51,7 +54,7 @@ DEFAULTS = {
     "fast_path_base_url": "",
     "fast_path_timeout_seconds": 20,
     "fast_path_max_concurrency": 2,
-    "fast_path_max_output_tokens": 1024,
+    "fast_path_max_output_tokens": 4096,
     "fast_path_routing": "auto",
     "fast_path_daily_request_cap": 400,
     "bot_commands": [
@@ -125,6 +128,8 @@ def config_errors(cfg):
             errs.append(f"{key} must be an integer {lo}-{hi}")
     if cfg.get("edited_message_mode") not in ("ignore", "queue"):
         errs.append("edited_message_mode must be 'ignore' or 'queue'")
+    if cfg.get("thinking_indicator") not in ("typing", "message", "off"):
+        errs.append("thinking_indicator must be 'typing', 'message' or 'off'")
     if cfg.get("inline_mode") not in ("echo", "queue", "disabled"):
         errs.append("inline_mode must be 'echo', 'queue' or 'disabled'")
     for key in ("rich_rtl", "streaming_enabled", "draft_can_stop",

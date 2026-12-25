@@ -21,9 +21,14 @@ request and reply paths. Do exactly this:
 3. Do the work the operator asked for. Reply in the operator's
    language (Persian unless they wrote otherwise).
 4. Atomically write `queue/replies/<id>.json` (temp file in the same
-   folder + rename) as `{"text": "...", "rich": false}`, optionally
-   with `reply_to_message_id`, `buttons`/`rich_buttons`, `actions`,
-   or `attachments` copied into the outbox first. Omit `chat_id`.
+   folder + rename) as
+   `{"text": "...", "rich": false, "claim_token": "<exact claim_token from the instruction for this id>"}`.
+   The `claim_token` field is REQUIRED and must be copied exactly from
+   the instruction: without it (or with a stale one) the daemon parks
+   the reply as a stale-worker reply and it is never delivered.
+   Optionally add `reply_to_message_id`, `buttons`/`rich_buttons`,
+   `actions`, or `attachments` copied into the outbox first.
+   Omit `chat_id`.
 5. Leave request and claim files in place; the daemon cleans up after
    delivery. Your execute summary is NOT the reply — the reply file
    is. Keep the summary to one line (ids handled, outcome).

@@ -357,7 +357,7 @@ def _chunk_text(text, limit=3900, rich=False):
     return chunks or [""]
 
 
-_BUTTON_STYLES = {"primary", "success", "danger"}
+_BUTTON_STYLES = {"primary", "success", "danger", "link"}
 
 
 def _valid_button_url(url):
@@ -371,8 +371,12 @@ def _valid_button_url(url):
 
 def rich_buttons_markup(buttons):
     """In-text Rich buttons (<tg-button> rows) appended to Rich markdown.
-    All attributes/text are HTML-escaped; style is an enum; urls https-only.
-    Invalid buttons are skipped, never interpolated raw."""
+
+    Markup follows the official Bot API Rich Message formatting schema:
+    <tg-button type="url" url="...">, type="callback_data" data="...",
+    type="copy_text" text="...". The "link" style is only valid for
+    callback buttons. All attributes/text are HTML-escaped; style is an
+    enum; urls https-only. Invalid buttons are skipped, never raw."""
     rows = []
     for row in buttons or []:
         if not isinstance(row, list):
@@ -389,19 +393,23 @@ def rich_buttons_markup(buttons):
             if b.get("url"):
                 if not _valid_button_url(b["url"]):
                     continue
-                cells.append(f'<tg-button style="{style}" '
+                if style == "link":
+                    style = "primary"
+                cells.append(f'<tg-button type="url" style="{style}" '
                              f'url="{html.escape(b["url"], quote=True)}">{text}</tg-button>')
             elif b.get("copy_text"):
                 if not isinstance(b["copy_text"], str):
                     continue
-                cells.append(f'<tg-button style="{style}" '
-                             f'copy-text="{html.escape(b["copy_text"], quote=True)}">{text}</tg-button>')
+                if style == "link":
+                    style = "primary"
+                cells.append(f'<tg-button type="copy_text" style="{style}" '
+                             f'text="{html.escape(b["copy_text"], quote=True)}">{text}</tg-button>')
             else:
                 data = b.get("callback_data", b["text"])
                 if not isinstance(data, str) or not (1 <= len(data.encode()) <= 64):
                     continue
-                cells.append(f'<tg-button style="{style}" '
-                             f'callback-data="{html.escape(data, quote=True)}">{text}</tg-button>')
+                cells.append(f'<tg-button type="callback_data" style="{style}" '
+                             f'data="{html.escape(data, quote=True)}">{text}</tg-button>')
         if cells:
             rows.append("<tg-button-row>" + "".join(cells) + "</tg-button-row>")
     return "\n".join(rows)
@@ -411,6 +419,52 @@ def _strip_button_markup(text):
     """Plain fallback must not show raw <tg-button> markup."""
     text = re.sub(r"<tg-button(?=[\s>])[^>]*>(.*?)</tg-button>", r"\1", text, flags=re.S)
     return re.sub(r"</?tg-button-row>", "", text)
+
+
+def _html_to_plain(markup):
+    """Best-effort plain text from Rich HTML: block tags become line
+    breaks, all other tags are dropped, entities are unescaped."""
+    if not isinstance(markup, str):
+        return ""
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", "", markup)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|div|h[1-6]|li|tr|blockquote|pre|details|"
+                  r"tg-button-row|table|ul|ol)>", "\n", text)
+    text = re.sub(r"(?i)</t[dh]>", " ", text)
+    text = _strip_button_markup(text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+def _blocks_to_plain(value):
+    """Best-effort plain text from Rich blocks: recursively collect the
+    text-bearing fields (text/title/caption/expression/code) in order."""
+    parts = []
+    def walk(v):
+        if isinstance(v, str):
+            if v.strip():
+                parts.append(v.strip())
+        elif isinstance(v, list):
+            for item in v:
+                walk(item)
+        elif isinstance(v, dict):
+            for key in ("text", "title", "caption", "expression", "code",
+                        "summary", "label"):
+                if key in v:
+                    walk(v[key])
+            for key in ("blocks", "items", "rows", "cells", "children",
+                        "buttons"):
+                if key in v:
+                    walk(v[key])
+    walk(value)
+    # De-duplicate consecutive repeats (nested text fields repeat content).
+    out = []
+    for p in parts:
+        if not out or out[-1] != p:
+            out.append(p)
+    return "\n".join(out).strip()
 
 
 def _safe_inline_keyboard(buttons):
@@ -443,7 +497,7 @@ def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=Non
     failed chunk and returns that result (incl. 429 retry_after)."""
     if not isinstance(text, str):
         text = "" if text is None else str(text)
-    if not text.strip():
+    if not text.strip() and not (rich_html or rich_blocks):
         text = "…"
     # Do not .strip(): leading/trailing code indentation is content.
     use_rich = bool((rich or rich_buttons or rich_html or rich_blocks) and not buttons)
@@ -479,7 +533,36 @@ def send_text(chat_id, text, thread=None, reply_to=None, rich=False, buttons=Non
                     progress["chunks_sent"] = idx + 1
                     if on_progress: on_progress()
                 continue
-            # plain fallback for this chunk only, markup stripped
+            # Plain fallback for this chunk only, markup stripped. For
+            # rich_html/rich_blocks with no accompanying text, derive the
+            # fallback from the HTML/blocks themselves; never send "…"
+            # in place of real content -- fail so the caller can park it.
+            if rich_html or rich_blocks:
+                plain = text.strip() or (_html_to_plain(rich_html)
+                                         if rich_html
+                                         else _blocks_to_plain(rich_blocks))
+                if not plain:
+                    return {"ok": False,
+                            "description": "rich send failed and no "
+                            "plain-text fallback could be extracted: "
+                            + str(r.get("description") or "")[:150]}
+                chunk = _strip_button_markup(plain)
+                # Fallback may exceed one message: send it chunked here
+                # and count the whole thing as this chunk's delivery.
+                last = {"ok": True, "result": {}}
+                for piece_idx, piece in enumerate(_chunk_text(chunk)):
+                    p = {"chat_id": chat_id, "text": piece,
+                         "link_preview_options": {"is_disabled": True}}
+                    if thread: p["message_thread_id"] = thread
+                    if reply_to and idx == 0 and piece_idx == 0:
+                        p["reply_parameters"] = {"message_id": reply_to}
+                    last = api("sendMessage", p)
+                    if not last.get("ok"):
+                        return last
+                if isinstance(progress, dict):
+                    progress["chunks_sent"] = idx + 1
+                    if on_progress: on_progress()
+                continue
             chunk = _strip_button_markup(chunk)
         payload = {"chat_id": chat_id, "text": chunk,
                    "link_preview_options": {"is_disabled": True}}
@@ -753,6 +836,8 @@ def do_action(chat_id, thread, req, act):
 
 
 DRAFTS_PATH = BRIDGE / "drafts.json"
+_DRAFT_MAX_AGE = 3600  # draft previews live ~30s; mappings older than
+                       # an hour are stale state, never live generations
 
 
 def _draft_id_for(rid):
@@ -760,6 +845,61 @@ def _draft_id_for(rid):
         return int(str(rid).replace("-", "")[:8], 16) or 1
     except Exception:
         return 1
+
+
+def _draft_key(chat_id, draft_id):
+    """Composite key: draft ids are only unique per chat, and the id is
+    derived from a UUID prefix, so collisions across chats are possible."""
+    return f"{chat_id}:{draft_id}"
+
+
+def _load_drafts():
+    m = load_json(DRAFTS_PATH, {})
+    return m if isinstance(m, dict) else {}
+
+
+def _draft_entry_rid(entry):
+    if isinstance(entry, dict):
+        return entry.get("rid")
+    return entry  # legacy format: bare rid string
+
+
+def register_draft(chat_id, draft_id, rid):
+    with lock:
+        m = _load_drafts()
+        m[_draft_key(chat_id, draft_id)] = {
+            "chat_id": chat_id, "draft_id": draft_id, "rid": rid,
+            "ts": int(time.time())}
+        atomic_write(DRAFTS_PATH, m)
+
+
+def clear_draft_for_request(rid):
+    """Remove every draft mapping for a request (completion, cancel,
+    failure). Safe to call when no mapping exists."""
+    if not rid:
+        return
+    with lock:
+        m = _load_drafts()
+        kept = {k: v for k, v in m.items()
+                if _draft_entry_rid(v) != rid}
+        if len(kept) != len(m):
+            atomic_write(DRAFTS_PATH, kept)
+
+
+def cleanup_drafts(max_age=_DRAFT_MAX_AGE):
+    """Drop expired draft mappings so drafts.json cannot grow forever."""
+    now = time.time()
+    with lock:
+        m = _load_drafts()
+        kept = {}
+        for k, v in m.items():
+            ts = v.get("ts") if isinstance(v, dict) else None
+            if isinstance(ts, (int, float)) and now - ts > max_age:
+                continue
+            kept[k] = v
+        if len(kept) != len(m):
+            atomic_write(DRAFTS_PATH, kept)
+        return len(m) - len(kept)
 
 
 def send_rich_draft(chat_id, thread, rid, text, rich_html=None, rich_blocks=None):
@@ -783,11 +923,7 @@ def send_rich_draft(chat_id, thread, rid, text, rich_html=None, rich_blocks=None
         payload["message_thread_id"] = thread
     r = api("sendRichMessageDraft", payload, timeout=20)
     if r.get("ok"):
-        with lock:
-            m = load_json(DRAFTS_PATH, {})
-            if not isinstance(m, dict): m = {}
-            m[str(draft_id)] = rid
-            atomic_write(DRAFTS_PATH, m)
+        register_draft(chat_id, draft_id, rid)
     return r
 
 
@@ -799,10 +935,12 @@ def handle_stopped_generation(obj):
         return False
     draft_id = obj.get("draft_id")
     with lock:
-        m = load_json(DRAFTS_PATH, {})
-        rid = m.pop(str(draft_id), None) if isinstance(m, dict) else None
-        if isinstance(m, dict):
-            atomic_write(DRAFTS_PATH, m)
+        m = _load_drafts()
+        entry = m.pop(_draft_key(chat.get("id"), draft_id), None)
+        if entry is None:
+            entry = m.pop(str(draft_id), None)  # legacy pre-composite key
+        rid = _draft_entry_rid(entry)
+        atomic_write(DRAFTS_PATH, m)
     if not rid:
         log(f"stopped generation for unknown draft {draft_id}")
         return False
@@ -871,11 +1009,13 @@ _HISTORY_MAX_LINES = 5000
 
 
 def history_tail(n=None, chat_id=None, thread=None):
-    """Strict chat/thread filtering: entries from another thread (or with no
-    thread) never leak into a topic. history_limit 0 means NO history."""
+    """Exact chat AND thread matching: thread=None returns only
+    no-topic history (topic entries never leak into the main
+    conversation, and vice versa). chat_id=None (chat-less update)
+    means NO history. history_limit 0 means NO history."""
     if n is None:
         n = CFG.get("history_limit", 4)
-    if not isinstance(n, int) or n <= 0:
+    if not isinstance(n, int) or n <= 0 or chat_id is None:
         return []
     try:
         out = []
@@ -885,8 +1025,8 @@ def history_tail(n=None, chat_id=None, thread=None):
                 e = json.loads(x)
             except Exception:
                 continue
-            if chat_id is not None and e.get("chat_id") != chat_id: continue
-            if thread is not None and e.get("thread") != thread: continue
+            if e.get("chat_id") != chat_id: continue
+            if e.get("thread") != thread: continue
             out.append({"role": e.get("role"), "text": e.get("text")})
         return out[-n:]
     except Exception:
@@ -1010,16 +1150,44 @@ def download_media(msg, rid):
 
 
 def cleanup_media(ttl_days=7):
+    """Prune downloaded media older than ttl_days. ttl_days <= 0 DISABLES
+    time-based pruning entirely (it must never mean "delete everything
+    older than now")."""
+    if not isinstance(ttl_days, (int, float)) or ttl_days <= 0:
+        return 0
     cutoff = time.time() - ttl_days * 86400
+    removed = 0
     try:
         for f in (QUEUE / "media").glob("*"):
             try:
                 if f.is_file() and f.stat().st_mtime < cutoff:
                     f.unlink(missing_ok=True)
+                    removed += 1
             except Exception:
                 pass
     except Exception:
         pass
+    return removed
+
+
+def cleanup_failed(ttl_days=7):
+    """Prune parked failed/ files older than ttl_days. ttl_days <= 0
+    DISABLES time-based pruning entirely."""
+    if not isinstance(ttl_days, (int, float)) or ttl_days <= 0:
+        return 0
+    cutoff = time.time() - ttl_days * 86400
+    removed = 0
+    try:
+        for f in (QUEUE / "failed").glob("*.json"):
+            try:
+                if f.stat().st_mtime < cutoff:
+                    f.unlink(missing_ok=True)
+                    removed += 1
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return removed
 
 
 # --- /cancel tombstones: persisted so in-flight workers/media threads
@@ -1077,6 +1245,8 @@ def cancel_all(chat_id, thread=None):
             out.unlink(missing_ok=True)
             n += 1
     add_cancelled(ids)
+    for rid in ids:
+        clear_draft_for_request(rid)
     with _albums_lock:
         for key in [k for k, v in _albums.items() if v["rid"] in ids]:
             if _albums[key].get("timer"):
@@ -1490,6 +1660,7 @@ def _park_failed(path, rid, reason):
     except Exception:
         path.unlink(missing_ok=True)
     clear_thinking(rid)
+    clear_draft_for_request(rid)
     log(f"parked in failed {path.name}: {scrub(reason)[:200]}")
 
 
@@ -1523,6 +1694,97 @@ def _retry_after_of(result):
         return 0
 
 
+def _inline_query_id_of(req):
+    payload = req.get("payload") or {}
+    raw = req.get("raw") or {}
+    return req.get("inline_query_id") or payload.get("id") or raw.get("id")
+
+
+def _inline_fallback_results(req):
+    query = req.get("text") or (req.get("payload") or {}).get("query") or ""
+    return [{"type": "article", "id": "1", "title": "Bridge",
+             "input_message_content": {"message_text": query or "…"}}]
+
+
+def _finish_inline(rid):
+    """Clean up after an inline query is answered or parked in failed/."""
+    (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
+    (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
+    clear_thinking(rid)
+    clear_draft_for_request(rid)
+
+
+def _send_inline_fallback(req_path, req):
+    """Deadline passed with no worker reply: answer with the fallback,
+    tombstone the request so a late reply is discarded, and clean up.
+    On API failure the request stays on disk with retry state (never
+    silently deleted); after _MAX_ATTEMPTS it is parked in failed/."""
+    rid = req_path.stem
+    st = req.get("_inline_delivery")
+    if not isinstance(st, dict):
+        st = {"attempts": 0, "next_try": 0}
+        req["_inline_delivery"] = st
+    if st.get("next_try", 0) > time.time():
+        return False
+    r = api("answerInlineQuery",
+            {"inline_query_id": _inline_query_id_of(req),
+             "cache_time": 0, "results": _inline_fallback_results(req)},
+            timeout=15)
+    if r.get("ok"):
+        add_cancelled([rid])  # late worker reply is discarded, not sent
+        _finish_inline(rid)
+        log(f"inline deadline: fallback answered {rid}; late reply "
+            "will be discarded")
+        return True
+    st["attempts"] = int(st.get("attempts") or 0) + 1
+    reason = f"inline fallback answer failed: {r.get('description')}"
+    if st["attempts"] >= _MAX_ATTEMPTS:
+        req["inline_state"] = "failed"
+        req["_failure"] = scrub(reason)[:300]
+        atomic_write(req_path, req)
+        _park_failed(req_path, rid, reason)
+        (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
+        return False
+    delay = min(2 ** st["attempts"], 60)
+    retry_after = _retry_after_of(r)
+    if retry_after:
+        delay = max(delay, min(retry_after + 1, 3600))
+    st["next_try"] = time.time() + delay
+    req["inline_state"] = "fallback_retry"
+    atomic_write(req_path, req)
+    log(f"inline fallback failed {rid} attempt {st['attempts']} "
+        f"retry in {delay}s: {scrub(str(r.get('description')))[:160]}")
+    return False
+
+
+def sweep_inline_deadlines(now=None):
+    """Answer fallback for queued inline queries past their deadline.
+    Called every reply-loop iteration; a reply file that arrived before
+    the deadline is delivered by deliver_reply first (it runs earlier
+    in the loop), so only truly unanswered queries are swept."""
+    now = time.time() if now is None else now
+    swept = 0
+    for p in sorted((QUEUE / "requests").glob("*.json")):
+        try:
+            req = load_json(p, None)
+            if not isinstance(req, dict) or req.get("kind") != "inline_query":
+                continue
+            if req.get("inline_state") not in ("pending", "fallback_retry"):
+                continue
+            deadline = req.get("inline_deadline_ts")
+            if not isinstance(deadline, (int, float)) or now < deadline:
+                continue
+            if (QUEUE / "replies" / p.name).exists():
+                continue  # deliver_reply owns it (on-time or late check)
+            if is_cancelled(p.stem):
+                continue
+            _send_inline_fallback(p, req)
+            swept += 1
+        except Exception as e:
+            log(f"inline sweep error {p.name}: {scrub(str(e))[:160]}")
+    return swept
+
+
 def deliver_reply(path):
     rid = path.stem
     if is_cancelled(rid):
@@ -1530,6 +1792,7 @@ def deliver_reply(path):
         (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
         (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
         clear_thinking(rid)
+        clear_draft_for_request(rid)
         log(f"reply suppressed by /cancel {rid}")
         return True
     reply = load_json(path, None)
@@ -1545,17 +1808,38 @@ def deliver_reply(path):
         return False
     if req.get("kind") == "inline_query":
         payload = req.get("payload") or {}
+        deadline = req.get("inline_deadline_ts")
+        # Late reply (written after the deadline): the fallback owns the
+        # answer now. Send it if the sweep has not, discard this reply.
+        try:
+            reply_mtime = path.stat().st_mtime
+        except OSError:
+            reply_mtime = time.time()
+        if isinstance(deadline, (int, float)) and reply_mtime > deadline \
+                and req.get("inline_state") in ("pending", "fallback_retry"):
+            log(f"inline reply arrived after deadline; discarded {rid}")
+            path.unlink(missing_ok=True)
+            _send_inline_fallback(QUEUE / "requests" / f"{rid}.json", req)
+            return True
         results = reply.get("inline_results")
         if not isinstance(results, list):
             results = [{"type": "article", "id": "1", "title": "Bridge",
-                        "input_message_content": {"message_text": reply.get("text") or payload.get("query") or "…"}}]
-        r = api("answerInlineQuery", {"inline_query_id": payload.get("id"),
+                        "input_message_content": {"message_text": reply.get("text") or payload.get("query") or req.get("text") or "…"}}]
+        st = _delivery_state(reply)
+        if st.get("next_try", 0) > time.time():
+            return False  # backing off after an API failure
+        r = api("answerInlineQuery", {"inline_query_id": _inline_query_id_of(req),
                 "cache_time": 0, "results": results[:50]}, timeout=15)
+        if not r.get("ok"):
+            # Never delete an unanswered reply without a record: retry
+            # with backoff, then park in failed/ with the reason.
+            return _retry_or_park(path, reply, st, rid,
+                                  f"answerInlineQuery: {r.get('description')}",
+                                  _retry_after_of(r))
         path.unlink(missing_ok=True)
-        (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
-        (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
-        log(f"answered inline query {rid} ok={bool(r.get('ok'))}")
-        return bool(r.get("ok"))
+        _finish_inline(rid)
+        log(f"answered inline query {rid} ok=True")
+        return True
     chat_id = reply.get("chat_id") if reply.get("chat_id") is not None else req.get("chat_id")
     if not chat_allowed(chat_id):
         _park_failed(path, rid, f"chat {chat_id} not in outbound allowlist")
@@ -1626,6 +1910,7 @@ def deliver_reply(path):
         return _retry_or_park(path, reply, st, rid, f"{type(e).__name__}: {e}")
     attempts.pop(rid, None)
     clear_thinking(rid)
+    clear_draft_for_request(rid)
     path.unlink(missing_ok=True)
     (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
     (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
@@ -1753,6 +2038,10 @@ def reply_loop():
             except Exception as e:
                 log(f"deliver_outbound error {p.name}: {scrub(str(e))[:160]}")
         try:
+            sweep_inline_deadlines()
+        except Exception as e:
+            log(f"inline sweep error: {scrub(str(e))[:160]}")
+        try:
             if time.time() - last_sweep >= 15:
                 last_sweep = time.time()
                 for rid in list(thinking_map()):
@@ -1764,19 +2053,54 @@ def reply_loop():
                 last_media_cleanup = time.time()
                 cleanup_media(ttl_days=int(CFG.get("media_retention_days", 7)))
                 cleanup_history()
-                _cut = time.time() - int(CFG.get("failed_retention_days", 7)) * 86400
-                for _f in (QUEUE / "failed").glob("*.json"):
-                    try:
-                        if _f.stat().st_mtime < _cut:
-                            _f.unlink(missing_ok=True)
-                    except Exception:
-                        pass
+                cleanup_failed(ttl_days=int(CFG.get("failed_retention_days", 7)))
+                cleanup_drafts()
         except Exception as e:
             log(f"reply_loop sweeper error {scrub(str(e))[:160]}")
         time.sleep(0.5)
 
 
-def queue_generic(kind, user_id, chat_id, thread, text, raw, message_id=None):
+def _minimal_payload(kind, raw):
+    """Only the fields needed to process/answer this update kind.
+    Used when store_raw_updates is false: the raw Telegram object
+    (sender profile, chat details, ...) never reaches disk."""
+    raw = raw if isinstance(raw, dict) else {}
+    if kind == "inline_query":
+        return {"id": raw.get("id"), "query": raw.get("query") or ""}
+    if kind == "callback_query":
+        m = raw.get("message") or {}
+        return {"id": raw.get("id"), "data": raw.get("data") or "",
+                "message_id": m.get("message_id"),
+                "chat_id": (m.get("chat") or {}).get("id"),
+                "inline_message_id": raw.get("inline_message_id")}
+    if kind == "poll_answer":
+        return {"poll_id": raw.get("poll_id"),
+                "option_ids": raw.get("option_ids") or []}
+    if kind == "poll":
+        return {"id": raw.get("id"), "question": raw.get("question"),
+                "options": [o.get("text") for o in raw.get("options") or []
+                            if isinstance(o, dict)],
+                "total_voter_count": raw.get("total_voter_count")}
+    if kind in ("message_reaction", "message_reaction_count"):
+        return {"message_id": raw.get("message_id"),
+                "chat_id": (raw.get("chat") or {}).get("id"),
+                "new_reaction": raw.get("new_reaction"),
+                "reactions": raw.get("reactions")}
+    if kind == "chosen_inline_result":
+        return {"result_id": raw.get("result_id"),
+                "query": raw.get("query") or "",
+                "inline_message_id": raw.get("inline_message_id")}
+    if kind == "edited_message":
+        return {"message_id": raw.get("message_id"),
+                "text": raw.get("text") or raw.get("caption") or "",
+                "chat_id": (raw.get("chat") or {}).get("id")}
+    # Generic kinds: identifiers only, never the whole object.
+    return {k: raw[k] for k in ("id", "message_id", "chat_id", "status")
+            if k in raw}
+
+
+def queue_generic(kind, user_id, chat_id, thread, text, raw, message_id=None,
+                  extra_fields=None):
     """Queue non-message updates. Both user AND chat must be allowlisted
     (chat may be None only for chat-less kinds like poll_answer)."""
     if user_id not in ALLOW_USERS:
@@ -1792,7 +2116,11 @@ def queue_generic(kind, user_id, chat_id, thread, text, raw, message_id=None):
            "message_thread_id": thread, "text": text or "",
            "history": history_tail(chat_id=chat_id, thread=thread),
            "instruction": "",
-           "input_kinds": [kind], **({"raw": raw} if CFG.get("store_raw_updates") else {"payload": raw}), "created_at": now_iso(), "created_ts": time.time()}
+           "input_kinds": [kind],
+           **({"raw": raw} if CFG.get("store_raw_updates")
+              else {"payload": _minimal_payload(kind, raw)}),
+           "created_at": now_iso(), "created_ts": time.time(),
+           **(extra_fields or {})}
     atomic_write(QUEUE / "requests" / f"{rid}.json", req)
     if chat_id is not None:
         send_thinking(rid, chat_id, thread)
@@ -1837,12 +2165,16 @@ def handle_update(upd):
                 timeout=15)
             return
         if CFG.get("inline_mode") == "queue":
-            # Delegated to a worker; it must answer within
-            # inline_answer_timeout_seconds or Telegram drops the query.
-            # The reply file carries inline_results (or text) and
-            # deliver_reply answers via answerInlineQuery.
+            # Delegated to a worker with a hard deadline: if no reply
+            # arrives within inline_answer_timeout_seconds, the delivery
+            # loop sends a fallback answer and discards the late reply.
+            timeout = int(CFG.get("inline_answer_timeout_seconds", 8))
             queue_generic("inline_query", iq["from"]["id"], iq["from"]["id"],
-                          None, iq.get("query") or "", iq)
+                          None, iq.get("query") or "", iq,
+                          extra_fields={
+                              "inline_query_id": iq.get("id"),
+                              "inline_deadline_ts": time.time() + timeout,
+                              "inline_state": "pending"})
             return
         if CFG.get("inline_mode") == "disabled":
             api("answerInlineQuery", {"inline_query_id": iq["id"],

@@ -77,8 +77,9 @@ sent), and `history.jsonl`. Consequences and mitigations:
 
 - Restrict the bridge folder's permissions to the user running the daemon
   and worker; encrypt the disk/backups that contain it.
-- `store_raw_updates` defaults to `false`: only the normalized request
-  payload is stored. Turning it on keeps the raw Telegram update in the
+- `store_raw_updates` defaults to `false`: only the minimal fields needed to
+  process/answer the update are stored (ids, query/data text); the raw
+  object with sender/chat profiles never reaches disk. Turning it on keeps the raw Telegram update in the
   queue file — more personal data at rest, only for debugging, and only
   until retention prunes it.
 - Retention prunes by age (`history_retention_days` 30,

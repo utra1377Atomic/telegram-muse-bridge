@@ -11,6 +11,30 @@ cut once the behaviour below has been verified live.
 
 ## [Unreleased]
 
+### Fixed
+
+- Retention `0` now truly disables time-based pruning for media, `failed/`
+  and history (previously `0` deleted everything older than now).
+- Inline queue mode has a real deadline (`inline_answer_timeout_seconds`
+  from receipt): on timeout a fallback answer is sent and the late worker
+  reply is discarded; an `answerInlineQuery` failure retries with backoff
+  and finally parks in `failed/` instead of silently deleting the reply.
+- History matching is exact on chat **and** thread: the main conversation
+  no longer receives topic history, and chat-less updates get no history.
+- Win32 `ctypes` calls in the wake hook declare exact `restype`/`argtypes`
+  (pointer-sized `HANDLE` as `c_void_p`) for OpenProcess,
+  GetExitCodeProcess, GetProcessTimes, TerminateProcess and CloseHandle.
+- Rich buttons use the official Bot API markup
+  (`type="callback_data" data=...`, `type="url" url=...`,
+  `type="copy_text" text=...`; `link` style only for callback buttons).
+- Rich HTML/blocks fallback extracts real plain text from the HTML/blocks
+  instead of sending "…"; if nothing can be extracted the delivery fails
+  and is parked rather than sending a placeholder.
+- `store_raw_updates: false` now stores only the minimal per-kind payload
+  (ids, query/data text), never the raw update object.
+- Draft mappings use a composite `chat_id:draft_id` key and are cleaned up
+  on completion, cancel and failure, with hourly expiry pruning.
+
 ### Added
 
 - Documentation set: `README.md` (English), `README.fa.md` (Persian, RTL),

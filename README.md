@@ -101,7 +101,8 @@ agent worker ──▶ queue/replies/<id>.json ──▶ daemon ──▶ Telegr
   `history_retention_days` (defaults 7 / 7 / 30; `0` disables pruning for
   that class — the disk then grows until you clean it).
 - **Raw updates off by default.** `store_raw_updates: false` stores only the
-  normalized request payload; enabling it keeps the raw Telegram update in
+  minimal fields needed to process/answer the update (ids, query/data
+  text — never the raw object with sender/chat profiles); enabling it keeps the raw Telegram update in
   the queue file (more plaintext on disk — see [SECURITY.md](SECURITY.md)).
 
 ## Quick start

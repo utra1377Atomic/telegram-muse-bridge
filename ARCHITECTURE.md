@@ -90,12 +90,13 @@ queue/
    worker's late answer is discarded — it is not posted to the private chat.
    `"disabled"` always answers empty.
 7. **History.** The request embeds recent history from the same chat **and**
-   thread (entries from another thread never leak into a topic):
+   thread, matched exactly — `thread=None` is only the main
+   conversation, and chat-less updates get no history:
    `history_limit` messages (default 4), each truncated to
    `history_char_cap` chars (default 600), subject to
    `history_max_total_chars` overall. `history_limit: 0` means no history.
 8. **Raw updates.** With `store_raw_updates: false` (default) the request
-   file holds only the normalized payload. With `true` the raw Telegram
+   file holds only the minimal per-kind payload (ids, query/data text). With `true` the raw Telegram
    update is stored as well — useful for debugging, more plaintext at rest.
 
 ## Claiming, workers and leases

@@ -120,7 +120,11 @@ def call(method, payload, multipart, sender):
         fingerprint = hashlib.sha256(method.encode() + b"\0" + material).hexdigest()
         slots = ctx.get("slots") or []
         if slots:
-            suffix = "/".join(slots)
+            slot_key = "/".join(slots)
+            count_key = slot_key + ":" + fingerprint
+            occurrence = ctx["counts"].get(count_key, 0)
+            ctx["counts"][count_key] = occurrence + 1
+            suffix = f"{slot_key}:fp:{fingerprint}:{occurrence}"
         else:
             occurrence = ctx["counts"].get(fingerprint, 0)
             ctx["counts"][fingerprint] = occurrence + 1

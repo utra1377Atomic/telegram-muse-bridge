@@ -675,6 +675,33 @@ class QueueCapacityAndTTLTests(RecoveryTestCase):
         self.assertEqual(self.d._expire_stale_requests(now=now), 1)
         self.assertTrue(self.d.is_cancelled(rid))
 
+    def test_ttl_does_not_expire_a_claim_created_after_initial_scan(self):
+        now = time.time()
+        rid = self.write_request({
+            "kind": "message", "chat_id": USER, "text": "just claimed",
+            "created_ts": now - 7200})
+        claim = self.d.QUEUE / "claims" / f"{rid}.claim"
+
+        class ClaimCreatedUnderLock:
+            def acquire(self, timeout=10.0):
+                claim.write_text("worker 1 new-token", encoding="utf-8")
+                os.utime(claim, (now, now))
+                return True
+            def release(self):
+                return None
+
+        # The request is a TTL candidate during the initial scan, but a
+        # hook creates its claim before the final locked check. Expiry must
+        # observe the new generation and leave the request untouched.
+        with mock.patch.object(
+                self.d, "_ClaimsFileLock",
+                return_value=ClaimCreatedUnderLock()):
+            self.assertEqual(self.d._expire_stale_requests(now=now), 0)
+        self.assertTrue((self.d.QUEUE / "requests" / f"{rid}.json").exists())
+        self.assertFalse(self.d.is_cancelled(rid))
+        self.assertTrue(claim.exists())
+
+
     def test_ttl_respects_muse_environment_lease_longer_than_config(self):
         now = time.time()
         rid = self.write_request({

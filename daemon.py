@@ -5623,47 +5623,77 @@ def _expire_stale_requests(now=None, limit=100):
         if age < ttl:
             continue
         claim = QUEUE / "claims" / f"{rid}.claim"
+        claim_mtime_ns = None
         if claim.exists():
             try:
-                claim_age = now - claim.stat().st_mtime
+                claim_stat = claim.stat()
+                claim_mtime_ns = claim_stat.st_mtime_ns
+                claim_age = now - claim_stat.st_mtime
             except OSError:
                 claim_age = lease + 1
             if claim_age <= lease:
                 continue
-        candidates.append((created, path, rid, req, age))
+        candidates.append(
+            (created, path, rid, req, age, claim_mtime_ns))
 
     candidates.sort(key=lambda item: item[0])
     expired = 0
-    for created, path, rid, req, age in candidates[:limit]:
-        if not path.exists() or (QUEUE / "replies" / f"{rid}.json").exists():
+    for created, path, rid, req, age, observed_claim_mtime_ns in candidates[:limit]:
+        # Share the exact inter-process lock used by queue_wake and the
+        # optional Fast Path. This prevents a fresh claim being created
+        # between the final claim check and the durable cancellation fence.
+        claim_lock = _ClaimsFileLock(QUEUE / "claims.lock")
+        if not claim_lock.acquire(timeout=2.0):
             continue
         try:
-            # Fence the request before moving it. If the archive write fails,
-            # the source remains but the worker still cannot deliver a late reply.
-            add_cancelled([rid])
-            destination = QUEUE / "failed" / f"expired-request-{rid}.json"
-            if not destination.exists():
-                if isinstance(req, dict):
-                    archived = dict(req)
-                    archived["_bridge_expired"] = {
-                        "reason": "request_ttl",
-                        "expired_at": now,
-                        "age_seconds": max(0, int(age)),
-                    }
-                    atomic_write(destination, archived)
-                else:
-                    # Preserve malformed source bytes for diagnosis.
-                    os.replace(path, destination)
-            path.unlink(missing_ok=True)
-            (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
-            _delete_request_media(rid)
-            clear_thinking(rid)
-            clear_draft_for_request(rid)
-            expired += 1
-            log(f"request expired by TTL and archived: {rid} age={int(age)}s")
-        except Exception as e:
-            log(f"request TTL archive failed for {rid}; source retained: "
-                f"{type(e).__name__}: {scrub(str(e))[:120]}")
+            if not path.exists() or (QUEUE / "replies" / f"{rid}.json").exists():
+                continue
+            claim = QUEUE / "claims" / f"{rid}.claim"
+            if claim.exists():
+                try:
+                    current_claim = claim.stat()
+                except FileNotFoundError:
+                    current_claim = None
+                if current_claim is not None:
+                    # A claim that appeared since the scan belongs to a
+                    # concurrent claimant; do not expire it in this pass.
+                    if observed_claim_mtime_ns is None:
+                        continue
+                    # A heartbeat changed the claim after the first scan.
+                    if current_claim.st_mtime_ns != observed_claim_mtime_ns:
+                        continue
+                    if now - current_claim.st_mtime <= lease:
+                        continue
+            try:
+                # The hook cannot create/reclaim a claim while claims.lock
+                # is held. Fence the request before moving it; after the
+                # lock is released, a later hook scan sees the tombstone.
+                add_cancelled([rid])
+                destination = QUEUE / "failed" / f"expired-request-{rid}.json"
+                if not destination.exists():
+                    if isinstance(req, dict):
+                        archived = dict(req)
+                        archived["_bridge_expired"] = {
+                            "reason": "request_ttl",
+                            "expired_at": now,
+                            "age_seconds": max(0, int(age)),
+                        }
+                        atomic_write(destination, archived)
+                    else:
+                        # Preserve malformed source bytes for diagnosis.
+                        os.replace(path, destination)
+                path.unlink(missing_ok=True)
+                claim.unlink(missing_ok=True)
+                _delete_request_media(rid)
+                clear_thinking(rid)
+                clear_draft_for_request(rid)
+                expired += 1
+                log(f"request expired by TTL and archived: {rid} age={int(age)}s")
+            except Exception as e:
+                log(f"request TTL archive failed for {rid}; source retained: "
+                    f"{type(e).__name__}: {scrub(str(e))[:120]}")
+        finally:
+            claim_lock.release()
     return expired
 
 

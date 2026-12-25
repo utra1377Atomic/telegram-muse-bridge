@@ -2,19 +2,48 @@
 Only operation metadata is persisted; message bodies, tokens and media are not.
 An IN_FLIGHT call found after restart becomes AMBIGUOUS and is never replayed.
 """
-import contextlib, hashlib, json, os, tempfile, threading, time, uuid
+import base64, contextlib, hashlib, json, os, tempfile, threading, time, uuid
+import storage_crypto
 _local = threading.local()
 _lock = threading.RLock()
 _path = None
 _loaded = False
 _latest = {}
 _crash_hook = None
+_encrypt = False
+_JOURNAL_PREFIX = b"TBJENC1:"
 
 
-def configure(path):
-    global _path, _loaded, _latest
+def configure(path, encrypt=False):
+    global _path, _loaded, _latest, _encrypt
     with _lock:
         _path, _loaded, _latest = os.fspath(path), False, {}
+        _encrypt = bool(encrypt)
+
+
+def _encode_event(event):
+    raw = json.dumps(event, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if _encrypt:
+        sealed = storage_crypto.seal(
+            raw, storage_crypto.load_key(), "delivery-intent-jsonl")
+        return _JOURNAL_PREFIX + base64.b64encode(sealed) + b"\n"
+    return raw + b"\n"
+
+
+def _decode_event(line):
+    if line.startswith(_JOURNAL_PREFIX):
+        try:
+            sealed = base64.b64decode(line[len(_JOURNAL_PREFIX):], validate=True)
+        except Exception as exc:
+            raise storage_crypto.StorageIntegrityError(
+                "delivery journal envelope is malformed") from exc
+        plain = storage_crypto.open_sealed(
+            sealed, storage_crypto.load_key(), "delivery-intent-jsonl")
+        if plain is None:
+            raise storage_crypto.StorageIntegrityError(
+                "delivery journal encryption envelope is missing")
+        return json.loads(plain.decode("utf-8"))
+    return json.loads(line.decode("utf-8"))
 
 
 def set_crash_hook(hook):
@@ -32,7 +61,7 @@ def _append(event):
         raise RuntimeError("delivery intent journal is not configured")
     parent = os.path.dirname(_path) or "."
     os.makedirs(parent, exist_ok=True)
-    raw = (json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    raw = _encode_event(event)
     fd = os.open(_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         view = memoryview(raw)
@@ -71,9 +100,7 @@ def compact():
             with os.fdopen(fd, "wb") as stream:
                 for op in sorted(_latest):
                     event = _latest[op]
-                    raw = (json.dumps(event, sort_keys=True,
-                                      separators=(",", ":")) + "\n").encode()
-                    stream.write(raw)
+                    stream.write(_encode_event(event))
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp, _path)
@@ -95,17 +122,25 @@ def _load():
     if _loaded:
         return
     _latest = {}
+    migrate_plaintext = False
     if _path and os.path.exists(_path):
-        with open(_path, "r", encoding="utf-8") as f:
-            for line in f:
+        with open(_path, "rb") as f:
+            for raw_line in f:
+                complete = raw_line.endswith(b"\n")
+                line = raw_line[:-1] if complete else raw_line
                 try:
-                    e = json.loads(line)
+                    if _encrypt and not line.startswith(_JOURNAL_PREFIX):
+                        migrate_plaintext = True
+                    e = _decode_event(line)
                     if isinstance(e, dict) and isinstance(e.get("op"), str):
                         _latest[e["op"]] = e
                 except (ValueError, TypeError):
-                    if line.endswith("\n"):
+                    if complete:
                         raise RuntimeError("delivery intent journal is corrupt")
     _loaded = True
+    # Upgrade legacy plaintext metadata atomically when encryption is enabled.
+    if _encrypt and migrate_plaintext:
+        compact()
     for op, e in list(_latest.items()):
         if e.get("state") == "IN_FLIGHT":
             n = dict(e, state="AMBIGUOUS", recovered_at=time.time(),

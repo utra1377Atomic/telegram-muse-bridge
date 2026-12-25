@@ -398,8 +398,10 @@ def _normalize_api_result(out, http_code=None):
     response must never crash a caller (r["result"]["message_id"] and
     friends). Such outcomes are AMBIGUOUS: Telegram may have processed
     the request, so the delivery layer parks the unit instead of
-    auto-retrying it into a duplicate. Delivery semantics are
-    at-least-once, never exactly-once."""
+    auto-retrying it into a duplicate. Identifiable transient failures
+    are retried durably and duplicate suppression is best-effort, but
+    ambiguous outcomes park for operator review; neither exactly-once
+    nor at-least-once delivery is guaranteed."""
     if not isinstance(out, dict) or not isinstance(out.get("ok"), bool):
         return {"ok": False, "ambiguous": True,
                 "description": "unparseable telegram response; "
@@ -3503,7 +3505,8 @@ def _delivery_state(data, rid=None):
     """Strictly-typed delivery progress. Any mistyped field (bool
     where an int belongs, "yes" for text_sent, ...) resets that
     field; progress fields additionally require the content hash to
-    match, else they reset (full redelivery, at-least-once).
+    match, else they reset (full redelivery may be attempted; delivery
+    itself is neither exactly-once nor at-least-once guaranteed).
     attempts/next_try from a legacy unhashed file are still honoured
     so an in-flight retry keeps its backoff across the upgrade.
     In-memory state (persist failures) is merged monotonically."""

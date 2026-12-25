@@ -5,7 +5,7 @@
 > project. This document describes the intended design and its contracts;
 > the Windows path (Task Scheduler keepalive, `msvcrt` locking) and the live
 > bot flow still need verification on a real machine/account.
-> **Exactly-once delivery is not guaranteed** — see
+> **Neither exactly-once nor at-least-once delivery is guaranteed** — see
 > [Delivery semantics](#delivery-semantics).
 
 ## Components
@@ -322,8 +322,11 @@ Queue and outbox folders are `0700` on POSIX.
 
 ## Delivery semantics
 
-**Exactly-once delivery is not guaranteed.** The design is at-least-once
-with best-effort dedupe:
+**Neither exactly-once nor at-least-once delivery is guaranteed.** The
+contract is durable retry for identifiable transient failures, best-effort
+duplicate suppression, and parking ambiguous outcomes for operator review
+instead of automatically resending them. Some replies can therefore be
+lost or duplicated:
 
 - Inbound: the offset advances only after the request is on disk, so an
   accepted message survives a daemon crash. A crash between writing the
@@ -353,13 +356,15 @@ with best-effort dedupe:
   (`/cancel`, draft Stop) suppress late replies only for cancelled ids.
 - Outbound: per-part delivery state prevents resending completed chunks/
   attachments/actions on retry, but a crash after Telegram accepted a send
-  and before the state was persisted can resend that part. Conversely, a
-  hard Telegram-side failure after retries parks the file in
-  `queue/failed/` instead of delivering it.
+  and before the state was persisted can resend that part. Conversely, an
+  ambiguous outcome is parked for operator review rather than resent, and
+  a hard Telegram-side failure after retries parks the file in
+  `queue/failed/` instead of delivering it; either can mean that reply is
+  never delivered unless an operator intervenes.
 
 If a workflow needs stronger guarantees, make the worker's actions
 idempotent and reconcile from `queue/failed/` — do not assume the bridge
-alone provides exactly-once semantics. Operator recovery procedures
+alone provides exactly-once or at-least-once semantics. Operator recovery procedures
 (corrupt state/queue, dead-letter replay, ambiguous parks, backup) are
 in [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md); audit evidence and residual
 risk per area are in [AUDIT_REPORT.md](AUDIT_REPORT.md) and

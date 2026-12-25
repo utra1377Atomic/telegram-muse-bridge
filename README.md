@@ -23,10 +23,12 @@ Tests: [TEST_REPORT.md](TEST_REPORT.md)
 >   tested in the development environment for this project. The Windows path
 >   (Task Scheduler keepalive, `msvcrt` instance lock) and the live bot flow
 >   must be verified on your own machine/account before you rely on them.
-> - **Exactly-once delivery is not guaranteed.** The design aims for
->   at-least-once with per-part dedupe, but a crash or an expired claim lease
->   can still produce a duplicate reply, and a Telegram-side failure can lose
->   one. See [ARCHITECTURE.md](ARCHITECTURE.md#delivery-semantics).
+> - **Neither exactly-once nor at-least-once delivery is guaranteed.**
+>   Identifiable transient failures get durable retries and duplicate
+>   suppression is best-effort, but ambiguous outcomes are parked for
+>   operator review instead of being resent automatically. A reply can
+>   therefore be lost or duplicated. See
+>   [ARCHITECTURE.md](ARCHITECTURE.md#delivery-semantics).
 > - Deferred by design: no DPAPI token storage on Windows (env var/config
 >   are plaintext — see [SECURITY.md](SECURITY.md)), no queue TTL (media is
 >   deleted on delivery/cancel and undated entries expire instead),

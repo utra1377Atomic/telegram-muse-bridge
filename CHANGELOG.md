@@ -4,8 +4,8 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 > Real Windows and live Telegram end-to-end behaviour have **not** been
-> tested in the development environment yet, and exactly-once delivery is
-> not guaranteed. Entries below describe behaviour verified by the local
+> tested in the development environment yet, and neither exactly-once nor
+> at-least-once delivery is guaranteed. Entries below describe behaviour verified by the local
 > mocked suites and the CI evidence named in
 > [TEST_REPORT.md](TEST_REPORT.md) — not live verification.
 
@@ -14,12 +14,13 @@ All notable changes to this project are documented here. The format follows
 Comprehensive audit mission A–U (see [AUDIT_REPORT.md](AUDIT_REPORT.md)
 and [BUG_LEDGER.md](BUG_LEDGER.md)); operator procedures in
 [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md). Local verification at release:
-272 mocked tests (120 baseline + 44 input/recovery + 65 output/security
-+ 43 supervisor/update/status) and `test_offline.py` ALL PASS (38
+278 mocked tests (120 baseline + 49 input/recovery + 65 output/security
++ 44 supervisor/update/status) and `test_offline.py` ALL PASS (38
 checks). Baseline CI #9 on GitHub commit `67c5d6b` (local `e39d15f`)
-passed 4 jobs in 56 s; the final CI run for this tree had not happened
-when this entry was written and is not claimed (see
-[TEST_REPORT.md](TEST_REPORT.md), "Final CI").
+passed 4 jobs in 56 s and is historical baseline evidence only. Final
+code CI run #22 (commit `41279a6`) and documentation CI run #23 (commit
+`456186a`) both passed all 9 jobs; see
+[TEST_REPORT.md](TEST_REPORT.md), "Final CI".
 
 ### Fixed
 
@@ -98,8 +99,10 @@ when this entry was written and is not claimed (see
   plain fallback; `protocol_version: 1` in requests/wake payloads with
   half-written-file grace, reply byte cap and chat binding; broader
   secret scrubbing, media deletion on delivery/cancel, undated-entry
-  expiry and `0700` queue/outbox folders. Delivery semantics remain
-  at-least-once, never exactly-once.
+  expiry and `0700` queue/outbox folders. Delivery uses durable retries
+  for identifiable transient failures, best-effort duplicate suppression,
+  and operator-review parking for ambiguous outcomes; neither
+  exactly-once nor at-least-once delivery is guaranteed.
 
 - Retention `0` now truly disables time-based pruning for media, `failed/`
   and history (previously `0` deleted everything older than now).
@@ -127,8 +130,8 @@ when this entry was written and is not claimed (see
 
 - Documentation set: `README.md` (English), `README.fa.md` (Persian, RTL),
   `INSTALL.md` (Linux/systemd + cron, Windows/Task Scheduler),
-  `ARCHITECTURE.md`, `SECURITY.md`, `TEST_REPORT.md` (272 tests, baseline
-  CI #9, explicit NOT TESTED list, Final CI pending),
+  `ARCHITECTURE.md`, `SECURITY.md`, `TEST_REPORT.md` (278 tests, baseline
+  CI #9, final CI runs #22/#23, explicit NOT TESTED list),
   `AUDIT_REPORT.md` (A–U), `BUG_LEDGER.md`, `RECOVERY_GUIDE.md`, and this
   changelog.
 - New configuration keys, all present in `config.example.json` with the
@@ -175,9 +178,10 @@ when this entry was written and is not claimed (see
   real systemd user manager, or against live Telegram end to end in the
   development environment (mocked suites + CI parse/fake-kernel checks
   only; see TEST_REPORT.md).
-- Exactly-once delivery is not guaranteed: crash/lease-expiry windows can
-  duplicate a reply, and hard Telegram-side failures park files in
-  `queue/failed/` instead of delivering them (at-least-once contract).
+- Neither exactly-once nor at-least-once delivery is guaranteed:
+  crash/lease-expiry windows can duplicate a reply, while ambiguous
+  outcomes and hard Telegram-side failures park files in `queue/failed/`
+  for operator review instead of being resent or delivered automatically.
 - Deferred, explicitly not implemented: DPAPI/Credential Manager token
   storage on Windows (token via env var or ACL-restricted config,
   plaintext either way); queue TTL (media deletion on delivery/cancel +

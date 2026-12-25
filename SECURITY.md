@@ -2,7 +2,8 @@
 
 > **Verification status.** Real Windows and live Telegram end-to-end
 > behaviour have **not** been tested in the development environment for this
-> project, and **exactly-once delivery is not guaranteed**. Verify the
+> project, and **neither exactly-once nor at-least-once delivery is
+> guaranteed**. Verify the
 > allowlist, outbox confinement and single-instance behaviour on your own
 > machine/account before trusting this bridge with anything sensitive.
 

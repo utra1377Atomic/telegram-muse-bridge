@@ -5,7 +5,8 @@
 > project. Treat the Windows/Task Scheduler path below as a design to verify
 > on your own machine, and verify the live bot flow (message in → worker
 > wakes → reply arrives, without opening the agent app) on your own
-> account before relying on it. Exactly-once delivery is not guaranteed
+> account before relying on it. Neither exactly-once nor at-least-once
+> delivery is guaranteed
 > (see [ARCHITECTURE.md](ARCHITECTURE.md#delivery-semantics)).
 
 ## Prerequisites

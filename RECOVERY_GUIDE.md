@@ -21,7 +21,9 @@ what was fixed and what is still NOT TESTED: [AUDIT_REPORT.md](AUDIT_REPORT.md),
 > 3. **Never delete quarantined files** (`*.corrupt-<ts>`) until you have
 >    read them; they are the evidence and sometimes the only copy of an
 >    offset or tombstone list.
-> 4. Delivery is **at-least-once, never exactly-once**. Every manual replay
+> 4. Delivery guarantees **neither exactly-once nor at-least-once**.
+>    Ambiguous outcomes are parked for operator review instead of being
+>    resent automatically and may remain undelivered. Every manual replay
 >    or resend below can duplicate a message; check the chat first.
 
 Exit codes: **78** = config/token/state/another-instance problem a
@@ -256,8 +258,10 @@ both with the same token.
   duplicate.
 - Do not hand-replay dead letters or resend ambiguous parks without
   checking the chat first (§5, §6).
-- Make worker side effects idempotent where possible; the bridge contract
-  is at-least-once.
+- Make worker side effects idempotent where possible; the bridge retries
+  identifiable transient failures durably and suppresses duplicates on a
+  best-effort basis, but ambiguous outcomes park for operator review, so
+  neither exactly-once nor at-least-once delivery is guaranteed.
 
 ## 10. Common errors — Windows
 
@@ -361,7 +365,7 @@ it yourself, never use the production bot/token for experiments:
 API entirely and need no network or real token:
 
 ```bash
-python3 -m unittest discover -s tests   # 272 tests
+python3 -m unittest discover -s tests   # 278 tests
 python3 tests/test_offline.py           # 38 checks, ALL PASS expected
 ```
 

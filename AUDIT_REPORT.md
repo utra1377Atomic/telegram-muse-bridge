@@ -3,13 +3,13 @@
 Date: 2026-12-25 (Asia/Tehran). Version audited: **1.1.0**.
 Baseline: local commit `e39d15f`, corresponding to GitHub commit `67c5d6b`
 on <https://github.com/utra1377Atomic/telegram-muse-bridge>. The fixes
-described here were present in the working tree at audit close; the final
-push and its CI run had **not** happened yet when this report was written
-(see [TEST_REPORT.md](TEST_REPORT.md), "Final CI").
+described here were subsequently pushed: final code CI run #22 (commit
+`41279a6`) and documentation CI run #23 (commit `456186a`) both passed all
+9 jobs (see [TEST_REPORT.md](TEST_REPORT.md), "Final CI").
 
 > **Honesty rule for this report.** "Verified" below means verified by the
-> local mocked test suites (272 unit/integration tests + 38 offline checks,
-> all green at audit close) or by static checks named explicitly. It does
+> local mocked test suites (278 unit/integration tests + 38 offline checks,
+> all green) or by static checks named explicitly. It does
 > **not** mean verified against live Telegram, on a real Windows 10/11
 > machine, under a real Task Scheduler, or under a real systemd user
 > manager. Those remain **NOT TESTED** and are listed as such wherever they
@@ -43,10 +43,13 @@ supervisor: systemd (Type=notify + watchdog) or Windows Task Scheduler
   record (pid + start time); `daemon.pid` mirrors it; `status.json` is
   written atomically (~every 5 s) with per-thread heartbeats, queue
   counters, last poll ok/error, pid/uptime/version/offset — no secrets.
-- Delivery semantics are **at-least-once with best-effort dedupe, never
-  exactly-once**: Telegram has no idempotency keys, so a crash between API
-  success and the local progress write can duplicate one part, and a hard
-  Telegram-side failure parks instead of delivering.
+- Delivery semantics guarantee **neither exactly-once nor at-least-once**:
+  identifiable transient failures get durable retries and duplicate
+  suppression is best-effort, but ambiguous outcomes are parked for
+  operator review instead of being resent automatically. Telegram has no
+  idempotency keys, so a crash between API success and the local progress
+  write can duplicate one part, while a parked ambiguous or hard failure
+  can leave a reply undelivered.
 - Minimum platforms: Python 3.11+, Linux with systemd **240+** (or cron
   keepalive), Windows **10 22H2 (build 19045+) / 11**. macOS runs the
   daemon/hook as plain Python (no launchd installer).
@@ -159,7 +162,8 @@ lost messages, secret exfiltration, silent wedge), not likelihood.
   queues once with deterministic rid; duplicate after reply/claim/failed/
   cancel; invalid ids skipped; below-offset skipped; generic-kind dedup;
   offset-write failure stops the batch without killing the daemon).
-- **Remaining:** exactly-once is still not claimed (see Architecture);
+- **Remaining:** neither exactly-once nor at-least-once is claimed (see
+  Architecture);
   dedup covers the redelivery window, not every crash point.
 
 ## D. Corrupt `state.json` — Critical
@@ -327,7 +331,8 @@ lost messages, secret exfiltration, silent wedge), not likelihood.
 - **Remaining:** sequential delivery means **a long upload still delays
   later replies** (accepted trade-off for ordering; Deferred, see
   BUG_LEDGER). Ambiguous parks need operator judgement before any manual
-  resend (RECOVERY_GUIDE). At-least-once stands.
+  resend (RECOVERY_GUIDE); without that intervention the reply may remain
+  undelivered, so at-least-once is not guaranteed.
 
 ## I. Attachment confinement — Critical
 
@@ -690,19 +695,23 @@ lost messages, secret exfiltration, silent wedge), not likelihood.
    real Task Scheduler; real systemd user manager/watchdog restart;
    macOS execution from this environment. CI evidence and its limits are
    in [TEST_REPORT.md](TEST_REPORT.md).
-6. **Exactly-once delivery is not claimed** anywhere; at-least-once with
-   dedupe is the contract.
+6. **Neither exactly-once nor at-least-once delivery is claimed**
+   anywhere; durable transient retry, best-effort dedupe, and parking
+   ambiguous outcomes for operator review are the contract.
 
 ## Evidence index
 
-- 272 tests green: `tests/test_bridge.py` (120, baseline) +
-  `tests/test_input_recovery.py` (44, input/recovery) +
+- 278 tests green: `tests/test_bridge.py` (120, baseline) +
+  `tests/test_input_recovery.py` (49, input/recovery) +
   `tests/test_output_security.py` (65, output/security) +
-  `tests/test_supervisor_updates.py` (43, supervisor/update/status).
+  `tests/test_supervisor_updates.py` (44, supervisor/update/status).
 - `tests/test_offline.py`: **ALL PASS** (38 checks).
 - Baseline CI #9 on GitHub commit `67c5d6b`: Success, 4 jobs
-  (ubuntu/windows × Python 3.11/3.12), 56 s — see TEST_REPORT.md. That run
-  predates the A–U working-tree fixes; the final CI run after push had
-  not happened at audit close and is **not** claimed here.
+  (ubuntu/windows × Python 3.11/3.12), 56 s — historical baseline evidence
+  only; it predates the A–U fixes.
+- Final code CI run #22 on commit `41279a6` and documentation CI run #23
+  on commit `456186a`: both Success, all 9 jobs
+  (ubuntu/windows/macos × Python 3.11/3.12/3.13) — see
+  [TEST_REPORT.md](TEST_REPORT.md), "Final CI".
 - Per-bug status, tests and residual risk: [BUG_LEDGER.md](BUG_LEDGER.md).
 - Operator recovery procedures: [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md).

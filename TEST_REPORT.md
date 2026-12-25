@@ -7,7 +7,7 @@ calls to Telegram and no real bot token were used for the local suites.
 
 | Suite | Command | Result |
 |---|---|---|
-| Unit + integration (mock Telegram API) | `python3 -m unittest discover -s tests` | **278 tests, OK** (120 baseline + 44 input/recovery + 65 output/security + 43 supervisor/update/status + 6 CI-failure regressions) |
+| Unit + integration (mock Telegram API) | `python3 -m unittest discover -s tests` | **278 tests, OK** (120 baseline + 49 input/recovery + 65 output/security + 44 supervisor/update/status; includes 6 CI-failure regressions) |
 | Offline regression script | `python3 tests/test_offline.py` | **ALL PASS** (38 checks) |
 | Byte-compile | `python3 -m py_compile daemon.py hooks/queue_wake.py hooks/keepalive.py tests/test_bridge.py` | OK |
 | GitHub Actions CI (baseline) | [CI run #9, commit 67c5d6b](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51690913396) | **Success — all 4 jobs passed, 56 s** |
@@ -28,9 +28,9 @@ real bot token):
 | File | Tests | Covers |
 |---|---|---|
 | `tests/test_bridge.py` | 120 | Baseline: chunking/Rich, config, allowlist, attachments, cancel, retry/poison, history, albums, drafts, status, inline/edited, outbound, claim/hook, retention, Win32 `ctypes` signatures (fake kernel32) |
-| `tests/test_input_recovery.py` | 44 | A–E/K/L: media + album recovery, dedup, corrupt state, dead letter + replay, history locking, atomic-write durability/quarantine |
+| `tests/test_input_recovery.py` | 49 | A–E/K/L: media + album recovery, dedup, corrupt state, dead letter + replay, history locking, atomic-write durability/quarantine |
 | `tests/test_output_security.py` | 65 | G/H/I/O/Q/R: cancel mid-delivery, delivery classification, attachment TOCTOU/hardlink/ADS, Rich caps/chunking, protocol versioning, scrubbing/retention/privacy |
-| `tests/test_supervisor_updates.py` | 43 | F/J/M/N/P/S/T/U: update policy (29 kinds), callbacks, status.json, poller 429/backoff/token, idle cost, instance lock, supervisor kill, script/unit/CI static checks |
+| `tests/test_supervisor_updates.py` | 44 | F/J/M/N/P/S/T/U: update policy (29 kinds), callbacks, status.json, poller 429/backoff/token, idle cost, instance lock, supervisor kill, script/unit/CI static checks |
 | `tests/test_offline.py` | 38 checks | Offline regression script — **ALL PASS** |
 
 **Windows CI limitation.** The `windows-latest` CI jobs run the mocked
@@ -72,7 +72,9 @@ fake kernel32.
   failed Windows 3.11/3.12; root causes (shell exec bit lost on web
   upload, Windows sharing violations on replace/read, macOS zombie
   reaping) were fixed with regression tests before run #22 went green.
-  A later docs-only commit updating this section does not change code.
+- Documentation CI run: [CI run #23, commit 456186a](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51727594477)
+  — **Success, all 9 jobs passed** (ubuntu/windows/macos × Python
+  3.11/3.12/3.13).
 - Do not cite the baseline CI #9 above as final-tree evidence.
 
 ## NOT TESTED (explicit)
@@ -83,9 +85,11 @@ fake kernel32.
   above), which is not the same as a real Windows 10 desktop.
 - **Live Telegram end-to-end** (real bot, real messages/media/Rich/draft,
   real inline answers) — NOT TESTED; all Telegram calls were mocked.
-- Exactly-once delivery is not claimed: Telegram has no idempotency keys,
-  so a crash between API success and local progress write can duplicate one
-  chunk/file/action (at-least-once with per-part progress records).
+- Neither exactly-once nor at-least-once delivery is claimed: Telegram has
+  no idempotency keys, so a crash between API success and local progress
+  write can duplicate one chunk/file/action, while an ambiguous outcome is
+  parked for operator review instead of being resent and may never be
+  delivered without intervention.
 
 ## Supervisor/update/status audit measurements (2026-12-25, Linux, Python 3.12)
 

@@ -1,19 +1,62 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHmac, randomBytes } from "node:crypto";
-import { handleRequest, parseRoute, secretMatches, validateMessages } from "./worker.js";
+import { BridgeState, handleRequest, parseRoute, secretMatches, validateMessages } from "./worker.js";
 
 const SECRET = "test-secret-not-real";
-function kv() {
-  const store = new Map();
+function fakeSql() {
+  const state = new Map();
+  const counters = new Map();
   return {
-    store,
-    async get(k) { return store.get(k) ?? null; },
-    async put(k, v) { store.set(k, v); },
+    exec(query, ...args) {
+      const q = query.replace(/\\s+/g, " ").trim();
+      if (q.startsWith("CREATE TABLE")) return { toArray: () => [] };
+      if (q.startsWith("SELECT value FROM bridge_state")) {
+        const [key, now] = args;
+        const row = state.get(key);
+        if (!row || (row.expires_at !== null && row.expires_at <= now)) return { toArray: () => [] };
+        return { toArray: () => [{ value: row.value }] };
+      }
+      if (q.startsWith("INSERT INTO bridge_state")) {
+        const [key, value, expires_at] = args;
+        state.set(key, { value, expires_at });
+        return { toArray: () => [] };
+      }
+      if (q.startsWith("INSERT INTO bridge_counters")) {
+        const [key, expires_at] = args;
+        const value = (counters.get(key)?.value || 0) + 1;
+        counters.set(key, { value, expires_at });
+        return { one: () => ({ value }) };
+      }
+      if (q.startsWith("DELETE FROM bridge_state")) {
+        const [now] = args;
+        for (const [key, row] of state) if (row.expires_at !== null && row.expires_at <= now) state.delete(key);
+        return { toArray: () => [] };
+      }
+      if (q.startsWith("DELETE FROM bridge_counters")) {
+        const [now] = args;
+        for (const [key, row] of counters) if (row.expires_at <= now) counters.delete(key);
+        return { toArray: () => [] };
+      }
+      throw new Error("unhandled fake SQL: " + q);
+    },
   };
 }
+function stateNamespace() {
+  const sql = fakeSql();
+  const instance = new BridgeState({
+    storage: { sql, transactionSync: (fn) => fn() },
+  }, {});
+  const stub = {
+    async fetch(url, init) {
+      return instance.fetch(new Request(url, init));
+    },
+  };
+  return { instance, idFromName: () => "bridge-state", get: () => stub };
+}
+
 function mockEnv(overrides = {}) {
-  const limits = kv();
+  const state = stateNamespace();
   return {
     AI_SHARED_SECRET: SECRET,
     TG_SHARED_SECRET: "tg-test-secret-not-real",
@@ -25,7 +68,7 @@ function mockEnv(overrides = {}) {
     TG_DAILY_CAP: "100",
     TG_ALLOWED_USER_IDS: "1",
     TG_ALLOWED_CHAT_IDS: "-100",
-    LIMITS: limits,
+    STATE: state,
     AI: {
       calls: 0,
       async run(model, input) {
@@ -348,7 +391,7 @@ test("TG: rate and daily limits fail closed", async () => {
   const limited = tgEnv({ TG_RATE_PER_MIN: "1", TG_DAILY_CAP: "100" });
   assert.equal((await handleRequest(await tgReq("/tg/api/getMe", limited, { now }), limited, now, async () => new Response("{}"))).status, 200);
   assert.equal((await handleRequest(await tgReq("/tg/api/getMe", limited, { now }), limited, now, async () => new Response("{}"))).status, 429);
-  const unavailable = tgEnv({ LIMITS: { async get() { throw new Error("offline"); }, async put() { throw new Error("offline"); } } });
+  const unavailable = tgEnv({ STATE: { idFromName: () => "x", get() { return { async fetch() { throw new Error("offline"); } }; } } });
   assert.equal((await handleRequest(await tgReq("/tg/api/getMe", unavailable), unavailable, new Date(), async () => new Response("{}"))).status, 503);
 });
 test("TG: upstream errors never echo token or secret", async () => {

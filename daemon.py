@@ -48,6 +48,7 @@ import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridge_config import DEFAULTS, KNOWN_CONFIG_KEYS, TOKEN_RE as _TOKEN_RE, config_errors, merged_config
 import storage_crypto
+import outbox_store
 try:
     import fast_path as _fast_path_mod
 except Exception:  # fast path is optional; Muse path must never break
@@ -1455,18 +1456,31 @@ def send_file(chat_id, kind, file_path, caption=None, thread=None,
         return {"ok": False,
                 "description": f"invalid caption_parse_mode "
                                f"{caption_parse_mode!r}"}
-    p, err = validate_attachment_path(file_path)
-    if err:
-        return {"ok": False, "description": err}
+    owned_descriptor = (file_path.get("_daemon_owned")
+                        if isinstance(file_path, dict) else None)
+    if owned_descriptor is not None:
+        try:
+            if not CFG.get("storage_encryption_enabled", False):
+                raise ValueError("daemon-owned Outbox encryption requires storage_encryption_enabled")
+            fh, size, owned_name = outbox_store.open_stream(
+                owned_descriptor, QUEUE, _storage_key())
+            p = Path(owned_name)
+        except Exception as e:
+            return {"ok": False, "description": scrub(str(e))[:150]}
+    else:
+        p, err = validate_attachment_path(file_path)
+        if err:
+            return {"ok": False, "description": err}
+        # Safe-open (fd identity re-checked), then size from the fd;
+        # stream at most that many bytes so a growing/swapped file cannot
+        # break Content-Length or the cap.
+        try:
+            fh, size = _open_attachment(p)
+        except Exception as e:
+            return {"ok": False, "description": scrub(str(e))[:150]}
     if should_cancel and should_cancel():
+        fh.close()
         return _cancelled_result()
-    # Safe-open (fd identity re-checked), then size from the fd;
-    # stream at most that many bytes so a growing/swapped file cannot
-    # break Content-Length or the cap.
-    try:
-        fh, size = _open_attachment(p)
-    except Exception as e:
-        return {"ok": False, "description": scrub(str(e))[:150]}
     if should_cancel and should_cancel():
         fh.close()
         return _cancelled_result()

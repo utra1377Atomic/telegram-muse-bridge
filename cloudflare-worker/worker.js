@@ -414,7 +414,7 @@ async function verifyTgAuth(request, env, pathname, now) {
   const ts = request.headers.get("X-Bridge-Timestamp") || "";
   const nonce = request.headers.get("X-Bridge-Nonce") || "";
   const signature = request.headers.get("X-Bridge-Signature") || "";
-  if (!/^\\d{10}$/.test(ts) || !/^[a-f0-9]{32}$/.test(nonce) ||
+  if (!/^\d{10}$/.test(ts) || !/^[a-f0-9]{32}$/.test(nonce) ||
       !/^[a-f0-9]{64}$/.test(signature)) return false;
   const seconds = Number(ts);
   if (!Number.isSafeInteger(seconds) || Math.abs(Math.floor(now.getTime()/1000)-seconds) > 60) return false;

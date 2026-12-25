@@ -1,1 +1,8 @@
-{"name":"telegram-bridge-ai","private":true,"scripts":{"test":"node --test worker.test.mjs"},"type":"module"}
+{
+  "name": "telegram-bridge",
+  "private": true,
+  "scripts": {
+    "test": "node --test worker.test.mjs"
+  },
+  "type": "module"
+}

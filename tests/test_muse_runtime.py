@@ -77,6 +77,12 @@ class CheckModeTests(unittest.TestCase):
             self.assertNotIn(FAKE_TOKEN, json.dumps(info, default=str))
 
 
+@unittest.skipIf(
+    os.name == "nt",
+    "muse-hook.sh is a Linux/Muse Secure VM bash script; native "
+    "Windows has no supported bash for it (the `bash` on PATH is the "
+    "WSL stub), so execution is covered on Ubuntu/macOS CI and by "
+    "StaticContractTests on Windows")
 class AdapterScriptTests(unittest.TestCase):
     """MUSE-REG-003: muse-hook.sh maps queue_wake JSON to the Muse
     silent/wake contract, with a fake hook runtime."""
@@ -181,6 +187,12 @@ class DefaultConfigTests(unittest.TestCase):
         self.assertFalse(cfg["store_raw_updates"])
 
 
+@unittest.skipIf(
+    os.name == "nt",
+    "install-muse.sh is a Linux/Muse Secure VM bash installer; "
+    "native Windows has no supported bash for it (the `bash` on PATH "
+    "is the WSL stub), so execution is covered on Ubuntu/macOS CI "
+    "and by StaticContractTests on Windows")
 class InstallScriptTests(unittest.TestCase):
     """MUSE-REG-007: installer is idempotent and never prints token."""
 
@@ -222,6 +234,18 @@ class StaticContractTests(unittest.TestCase):
         text = (ROOT / "hooks" / "muse-hook.sh").read_text()
         self.assertIn('source "$HATCH_HOOK_RUNTIME"', text)
         self.assertIn("HATCH_HOOK_DRY_RUN", text)
+        self.assertIn("--check", text)
+        self.assertIn('silent "telegram bridge idle"', text)
+        self.assertIn('wake "telegram bridge request(s) claimed"', text)
+        self.assertIn("MAX_WORKERS", text)
+        self.assertNotIn(FAKE_TOKEN, text)
+        # Installer contract, checked statically on every platform
+        # (on Windows executing the bash installer is skipped, so the
+        # safety-critical properties stay covered here).
+        text = (ROOT / "scripts" / "muse" / "install-muse.sh").read_text()
+        self.assertIn("config.json.bak.", text)  # backup before touch
+        self.assertIn('chmod 600 "$BRIDGE_DIR/config.json"', text)
+        self.assertIn("Nothing was deleted", text)  # --uninstall
         self.assertIn("--check", text)
         self.assertNotIn(FAKE_TOKEN, text)
 

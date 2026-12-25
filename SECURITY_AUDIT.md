@@ -73,3 +73,36 @@ wake, Telegram E2E, PC-off, VM restart NOT VERIFIED; Windows/macOS
 runtime beyond CI NOT VERIFIED; queue TTL still deferred (retention
 for failed/media/history exists; unresolved requests never deleted
 by cleanup).
+
+
+## Addendum — zero-cost fast path (2026-12-25, branch `feat/fast-path-zero-cost`)
+
+- **Key handling:** `FAST_PATH_API_KEY` is read only from the daemon
+  environment; config-shaped key fields are a validation error and
+  the value is dropped, never echoed. The key is scrubbed from logs
+  (`scrub()`), absent from timing logs (stages/durations only, no
+  message content), and redirects are refused so the Authorization
+  header cannot be forwarded. Base URL must be https (http only for
+  provider `local` on localhost), without credentials/fragment.
+- **Root/env risk (unchanged cap):** the daemon runs as uid=0 in
+  this VM, so the env key is readable by any same-identity process
+  (e.g. `/proc/<pid>/environ`) exactly like the bot token in
+  config.json. No enforceable isolation exists; the 6/10 security
+  cap stands. Mitigation is scope: a dedicated, revocable,
+  free-quota key whose compromise costs quota, not money or data.
+- **Data egress:** eligible request text + per-chat/thread history
+  are sent to the chosen provider (except `local`). Eligibility is
+  operator-only plain text; media, forwards, replies, instructions
+  and non-operator actors never leave via this path. Provider data
+  policies are UNVERIFIED in this branch — re-read at key creation.
+  Gemini free tier was rejected (training use; Iran unsupported).
+- **Prompt injection:** the fast model has no tools and its output
+  is only reply text through the existing delivery/fencing chain;
+  it cannot act, attach files, or redirect chats. Residual risk is
+  misleading text, bounded by output-token and length caps.
+- **Abuse/quota:** persistent daily cap (fail-closed on corrupt
+  state), 429 cooldown, per-request cooldown, hard provider
+  deadline, bounded retries on transient errors only.
+- Default OFF; old configs without `fast_path_*` fields remain
+  valid (regression-tested). Live provider behaviour NOT TESTED
+  (no key); mock + local-HTTP tests only.

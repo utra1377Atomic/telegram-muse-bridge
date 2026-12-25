@@ -26,3 +26,16 @@ installer fails closed on permission errors and rotates backups.
 Remaining: same-root token isolation impossible in this VM (security
 cap 6/10); live E2E/wake/PC-off/restart NOT VERIFIED (no Test Bot);
 queue TTL deferred.
+
+
+## Addendum — fast path is a feature, not a remediation (2026-12-25)
+
+Branch `feat/fast-path-zero-cost` adds the opt-in zero-cost fast
+path (see ARCHITECTURE.md / MIGRATION_GUIDE.md) on top of the
+remediated tree. It changes no remediation finding: defaults keep
+behaviour identical, old configs stay valid, the claim/fencing
+protocol is reused rather than bypassed, and fallback preserves
+the Muse path. Tests: 339 unittest (306 + 33 new
+`tests/test_fast_path.py`) + 38 offline checks, all PASS locally;
+CI not run (branch not pushed). Fast-path latency NOT MEASURED
+(no provider key); live Telegram E2E still NOT VERIFIED.

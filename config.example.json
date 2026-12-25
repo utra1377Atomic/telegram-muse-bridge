@@ -52,5 +52,14 @@
   "delivery_transient_max_attempts": 60,
   "delivery_transient_max_seconds": 86400,
   "allow_hardlinked_attachments": false,
-  "game_url": ""
+  "game_url": "",
+  "fast_path_enabled": false,
+  "fast_path_provider": "cloudflare",
+  "fast_path_model": "",
+  "fast_path_base_url": "",
+  "fast_path_timeout_seconds": 20,
+  "fast_path_max_concurrency": 2,
+  "fast_path_max_output_tokens": 1024,
+  "fast_path_routing": "auto",
+  "fast_path_daily_request_cap": 400
 }

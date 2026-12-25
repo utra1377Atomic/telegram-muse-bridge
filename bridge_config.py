@@ -6,6 +6,23 @@ config cannot pass one entry point and fail another (Finding B).
 Side-effect free: importing this module touches no files.
 """
 import re
+from urllib.parse import urlparse
+
+# Zero-cost fast path (fast_path.py). The API key is NEVER a config
+# field: it comes only from the FAST_PATH_API_KEY environment
+# variable. A key-shaped config field is a hard validation error so
+# it cannot silently land in a backed-up/committed config file.
+FAST_PATH_PROVIDERS = ("cloudflare", "groq", "openrouter", "local",
+                       "custom")
+# Providers with a usable default base_url; cloudflare (account id in
+# the URL) and custom must set fast_path_base_url explicitly.
+FAST_PATH_DEFAULT_BASE_URLS = {
+    "groq": "https://api.groq.com/openai/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "local": "http://127.0.0.1:8080/v1",
+}
+FAST_PATH_FORBIDDEN_KEYS = ("fast_path_api_key", "fast_path_key",
+                            "fast_path_token", "fast_path_secret")
 
 DEFAULTS = {
     "allowed_user_ids": [], "allowed_chat_ids": [],
@@ -26,6 +43,17 @@ DEFAULTS = {
     "delivery_transient_max_seconds": 86400,
     "allow_hardlinked_attachments": False,
     "game_url": "",
+    # Fast path: OFF by default; enabling needs provider+model (+
+    # base_url for cloudflare/custom) and FAST_PATH_API_KEY in env.
+    "fast_path_enabled": False,
+    "fast_path_provider": "cloudflare",
+    "fast_path_model": "",
+    "fast_path_base_url": "",
+    "fast_path_timeout_seconds": 20,
+    "fast_path_max_concurrency": 2,
+    "fast_path_max_output_tokens": 1024,
+    "fast_path_routing": "auto",
+    "fast_path_daily_request_cap": 400,
     "bot_commands": [
         {"command": "start", "description": "Start"},
         {"command": "help", "description": "Help"},
@@ -44,6 +72,10 @@ def merged_config(data):
     if isinstance(data, dict):
         cfg.update({k: v for k, v in data.items()
                     if k in KNOWN_CONFIG_KEYS})
+        if any(k in data for k in FAST_PATH_FORBIDDEN_KEYS):
+            # Marker only (never the value): config_errors turns it
+            # into a loud error; the secret itself is dropped here.
+            cfg["_fast_path_key_in_config"] = True
     return cfg
 
 
@@ -104,6 +136,7 @@ def config_errors(cfg):
             gu.startswith("https://") and len(gu) <= 2048
             and not any(c.isspace() or ord(c) < 0x20 for c in gu))):
         errs.append("game_url must be empty or an https:// URL")
+    errs.extend(_fast_path_errors(cfg))
     bc = cfg.get("bot_commands")
     if not isinstance(bc, list) or any(
             not isinstance(c, dict)
@@ -113,4 +146,73 @@ def config_errors(cfg):
             or not (1 <= len(c["description"]) <= 256) for c in bc):
         errs.append("bot_commands must be a list of "
                     "{command: [a-z0-9_]{1,32}, description: 1-256 chars}")
+    return errs
+
+
+def _fast_path_errors(cfg):
+    """Fast-path validation. Type/range rules always apply (a typo is
+    caught before the feature is switched on); provider/model/
+    base_url completeness is required only when enabled, so the
+    default disabled config stays valid with empty model/base_url."""
+    errs = []
+    if cfg.get("_fast_path_key_in_config"):
+        errs.append("fast-path API key must NOT be in config: remove "
+                    "fast_path_api_key/fast_path_key/fast_path_token/"
+                    "fast_path_secret and set the FAST_PATH_API_KEY "
+                    "environment variable instead")
+    enabled = cfg.get("fast_path_enabled")
+    if not isinstance(enabled, bool):
+        errs.append("fast_path_enabled must be true or false")
+        enabled = False
+    provider = cfg.get("fast_path_provider")
+    if provider not in FAST_PATH_PROVIDERS:
+        errs.append("fast_path_provider must be one of "
+                    + "|".join(FAST_PATH_PROVIDERS))
+    if cfg.get("fast_path_routing") not in ("auto", "manual", "off"):
+        errs.append("fast_path_routing must be 'auto', 'manual' or 'off'")
+    for key, lo, hi in (("fast_path_timeout_seconds", 1, 120),
+                        ("fast_path_max_concurrency", 1, 8),
+                        ("fast_path_max_output_tokens", 1, 8192),
+                        # 0 = no local cap (provider quota still applies)
+                        ("fast_path_daily_request_cap", 0, 100000)):
+        v = cfg.get(key)
+        if not isinstance(v, int) or isinstance(v, bool) \
+                or not (lo <= v <= hi):
+            errs.append(f"{key} must be an integer {lo}-{hi}")
+    model = cfg.get("fast_path_model")
+    if not isinstance(model, str) or len(model) > 256 \
+            or any(ord(c) < 0x20 for c in model):
+        errs.append("fast_path_model must be a string (<=256 chars)")
+        model = ""
+    base_url = cfg.get("fast_path_base_url")
+    if not isinstance(base_url, str) or len(base_url) > 2048:
+        errs.append("fast_path_base_url must be a string (<=2048 chars)")
+        base_url = ""
+    if base_url:
+        p = urlparse(base_url)
+        host = (p.hostname or "").lower()
+        is_localhost = host in ("localhost", "127.0.0.1", "::1")
+        if p.username or p.password or p.fragment or not host \
+                or any(c.isspace() or ord(c) < 0x20 for c in base_url):
+            errs.append("fast_path_base_url must be a plain URL without "
+                        "credentials or fragment")
+        elif p.scheme == "https":
+            pass
+        elif p.scheme == "http" and is_localhost \
+                and provider == "local":
+            pass  # plaintext only to a local llama-server
+        else:
+            errs.append("fast_path_base_url must be https:// (http:// "
+                        "is allowed only for provider 'local' on "
+                        "localhost/127.0.0.1/::1)")
+    if enabled:
+        if not model.strip():
+            errs.append("fast_path_model must be non-empty when "
+                        "fast_path_enabled is true")
+        if provider in FAST_PATH_PROVIDERS \
+                and not base_url.strip() \
+                and provider not in FAST_PATH_DEFAULT_BASE_URLS:
+            errs.append(f"fast_path_base_url is required for provider "
+                        f"'{provider}' (no default; cloudflare needs "
+                        f"the account id in the URL)")
     return errs

@@ -47,6 +47,10 @@ CONFIG_PATH = Path(os.environ.get("BRIDGE_CONFIG", BRIDGE / "config.json"))
 import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridge_config import DEFAULTS, KNOWN_CONFIG_KEYS, TOKEN_RE as _TOKEN_RE, config_errors, merged_config
+try:
+    import fast_path as _fast_path_mod
+except Exception:  # fast path is optional; Muse path must never break
+    _fast_path_mod = None
 # File-queue protocol version, stamped into every request and wake
 # payload. Replies/outbound may carry it; a higher version is parked
 # (this daemon cannot know its semantics), a missing one is legacy v1.
@@ -143,6 +147,7 @@ THINKING = BRIDGE / "thinking.json"
 ALLOW_USERS = set(CFG["allowed_user_ids"]) if isinstance(CFG.get("allowed_user_ids"), list) else set()
 ALLOW_CHATS = set(CFG["allowed_chat_ids"]) if isinstance(CFG.get("allowed_chat_ids"), list) else set()
 lock = threading.RLock()
+_fast_wake = threading.Event()  # set by _queue_request when fast path on
 thinking_lock = threading.RLock()
 _log_lock = threading.Lock()
 _history_lock = threading.RLock()
@@ -194,6 +199,9 @@ def scrub(text):
     t = str(text)
     if TOKEN:
         t = t.replace(TOKEN, "<redacted>").replace(f"bot{TOKEN}", "bot<redacted>")
+    _fp_key = os.environ.get("FAST_PATH_API_KEY") or ""
+    if _fp_key:
+        t = t.replace(_fp_key, "<redacted>")
     t = re.sub(r"bot\d{5,}:[\w-]{20,}", "bot<redacted>", t)
     # A bare bot token of ANY bot (not only ours, not only bot-prefixed).
     t = re.sub(r"\b\d{5,}:[\w-]{30,}\b", "<redacted>", t)
@@ -2660,6 +2668,494 @@ def cancel_all(chat_id, thread=None):
     return n
 
 
+# ------------------------------------------------------- fast path
+# Zero-cost fast path: a second worker INSIDE the daemon that races
+# the 5s hook for simple text requests using the SAME claim protocol
+# (claims.lock + O_EXCL claim file + claim_token fencing) and writes
+# the reply atomically into queue/replies/, so delivery, chunking,
+# cancel, history and fencing are exactly the existing chain. It
+# never runs before the queue and never sends directly. Any failure
+# releases the claim and the request falls back transparently to the
+# Muse hook worker (never deleted, never parked). Default OFF.
+_FAST_STATE_PATH = BRIDGE / "fast_path_state.json"
+_FAST_SYSTEM_PROMPT = (
+    "تو دستیار فارسی‌زبان این پل تلگرام هستی. کوتاه، دقیق و مفید جواب بده؛ "
+    "به زبان پیام کاربر پاسخ بده. اگر پاسخ را نمی‌دانی یا مطمئن نیستی، "
+    "صریح بگو نمی‌دانی و حدس نزن. ابزار، فایل یا دسترسی به سیستم نداری؛ "
+    "اگر درخواست به آن‌ها نیاز دارد بگو این مسیر سریع نمی‌تواند انجامش دهد.")
+_FAST_MAX_TEXT_CHARS = 8000
+_FAST_RID_COOLDOWN_SECONDS = 600
+_fast_lock = threading.Lock()
+_fast_inflight = set()
+_fast_rid_cooldown = {}       # rid -> monotonic deadline (fast only)
+_fast_provider_cooldown_until = 0.0
+_fast_provider_cache = {"sig": None, "provider": None}
+_fast_provider_override = None  # tests inject a mock provider here
+_FAST_PREFIX_RE = re.compile(r"^/(fast|muse)(?:@\w+)?(?:\s+|$)(.*)$",
+                             re.IGNORECASE | re.DOTALL)
+_FAST_ALLOWED_REQ_KEYS = {
+    "protocol_version", "id", "kind", "chat_id", "user_id",
+    "message_id", "message_thread_id", "text", "history",
+    "instruction", "media", "reply_to", "created_at", "input_kinds",
+    "media_group_id", "update_id", "actor_trust"}
+
+
+class _ClaimsFileLock:
+    """Same advisory lock the hook takes (queue/claims.lock):
+    flock on POSIX, msvcrt byte lock on Windows."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._fd = None
+
+    def acquire(self, timeout=10.0):
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._fd = fd
+                    return True
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        os.close(fd)
+                        return False
+                    time.sleep(0.02)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def release(self):
+        if self._fd is None:
+            return
+        fd, self._fd = self._fd, None
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def _fast_enabled():
+    return bool(CFG.get("fast_path_enabled")) \
+        and CFG.get("fast_path_routing", "auto") != "off" \
+        and _fast_path_mod is not None
+
+
+def _fast_log_event(event):
+    """Timing stages only; never message content, never the key."""
+    parts = [f"fast_path {event.get('stage')}",
+             f"provider={event.get('provider')}",
+             f"model={event.get('model')}"]
+    for k in ("status", "attempts", "elapsed_s", "reply_chars", "kind",
+              "retry_after"):
+        if event.get(k) is not None:
+            parts.append(f"{k}={event[k]}")
+    log(" ".join(parts))
+
+
+def _fast_get_provider():
+    if _fast_provider_override is not None:
+        return _fast_provider_override
+    if _fast_path_mod is None:
+        return None
+    key = _fast_path_mod.api_key_from_env()
+    sig = (CFG.get("fast_path_provider"), CFG.get("fast_path_model"),
+           CFG.get("fast_path_base_url"),
+           CFG.get("fast_path_timeout_seconds"),
+           CFG.get("fast_path_max_output_tokens"), key)
+    with _fast_lock:
+        if _fast_provider_cache["sig"] == sig:
+            return _fast_provider_cache["provider"]
+        try:
+            provider = _fast_path_mod.build_provider(
+                CFG, api_key=key, log_fn=_fast_log_event)
+        except Exception as e:
+            log(f"fast_path provider build failed: {scrub(str(e))[:160]}")
+            provider = None
+        _fast_provider_cache.update(sig=sig, provider=provider)
+        return provider
+
+
+def _fast_eligible(req):
+    """Conservative eligibility. Returns (ok, model_text, reason).
+    Only a plain operator text message with no media, no optional
+    payload fields, no instruction and no reply context qualifies;
+    everything else stays on the Muse path untouched."""
+    if not _fast_enabled():
+        return False, "", "disabled"
+    if not isinstance(req, dict):
+        return False, "", "not_a_request"
+    if set(req) - _FAST_ALLOWED_REQ_KEYS:
+        return False, "", "extra_fields"
+    if req.get("kind") != "message":
+        return False, "", "kind"
+    if req.get("user_id") not in ALLOW_USERS:
+        return False, "", "not_operator"
+    if req.get("actor_trust") not in (None, "operator"):
+        return False, "", "actor_trust"
+    if req.get("media") is not None or req.get("media_group_id"):
+        return False, "", "media"
+    if req.get("input_kinds"):
+        return False, "", "input_kinds"
+    if (req.get("instruction") or "").strip():
+        return False, "", "instruction"
+    if req.get("reply_to") is not None:
+        return False, "", "reply_to"
+    text = req.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return False, "", "empty_text"
+    text = text.strip()
+    routing = CFG.get("fast_path_routing", "auto")
+    m = _FAST_PREFIX_RE.match(text)
+    if m:
+        if m.group(1).lower() == "muse":
+            return False, "", "manual_muse"
+        text = m.group(2).strip()
+        if not text:
+            return False, "", "empty_after_fast_prefix"
+    elif routing == "manual":
+        return False, "", "manual_routing"
+    elif text.startswith("/"):
+        return False, "", "command"
+    if len(text) > _FAST_MAX_TEXT_CHARS:
+        return False, "", "too_long"
+    return True, text, "ok"
+
+
+def _fast_messages(req, text):
+    """System prompt + this chat/thread's history (already separated
+    per chat/thread in the request) + current text. History roles
+    other than user/assistant are dropped, never promoted."""
+    msgs = [{"role": "system", "content": _FAST_SYSTEM_PROMPT}]
+    for entry in req.get("history") or []:
+        if isinstance(entry, dict) \
+                and entry.get("role") in ("user", "assistant") \
+                and isinstance(entry.get("text"), str) \
+                and entry["text"].strip():
+            msgs.append({"role": entry["role"],
+                         "content": entry["text"][:2000]})
+    msgs.append({"role": "user", "content": text})
+    return msgs
+
+
+def _fast_try_claim(rid):
+    """Claim with the hook's exact protocol. Returns claim_token or
+    None (already claimed / replied / cancelled / lock timeout).
+    Never reclaims an existing claim, expired or not: lease-expiry
+    reclaim stays the hook's job, so a slow Muse worker can never
+    be raced by the fast path."""
+    claim_path = QUEUE / "claims" / f"{rid}.claim"
+    file_lock = _ClaimsFileLock(QUEUE / "claims.lock")
+    if not file_lock.acquire():
+        return None
+    try:
+        if is_cancelled(rid):
+            return None
+        if (QUEUE / "replies" / f"{rid}.json").exists():
+            return None
+        if not (QUEUE / "requests" / f"{rid}.json").exists():
+            return None
+        token = uuid.uuid4().hex
+        try:
+            fd = os.open(claim_path,
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return None
+        try:
+            os.write(fd, f"{int(time.time())} {token}\n".encode("ascii"))
+        finally:
+            os.close(fd)
+        return token
+    finally:
+        file_lock.release()
+
+
+def _fast_claim_token_now(rid):
+    try:
+        parts = (QUEUE / "claims" / f"{rid}.claim") \
+            .read_text().strip().split()
+        return parts[1] if len(parts) > 1 else ""
+    except Exception:
+        return ""
+
+
+def _fast_release_claim(rid, token):
+    """Release only our own claim generation (fencing): if the claim
+    was reclaimed by someone else, their file is left alone."""
+    file_lock = _ClaimsFileLock(QUEUE / "claims.lock")
+    if not file_lock.acquire():
+        return False
+    try:
+        if _fast_claim_token_now(rid) != token:
+            return False
+        (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
+        return True
+    finally:
+        file_lock.release()
+
+
+def _fast_write_reply(rid, token, text):
+    """Publish the reply only while we still own the claim and the
+    request is not cancelled; the daemon's delivery fencing then
+    verifies the same token again."""
+    file_lock = _ClaimsFileLock(QUEUE / "claims.lock")
+    if not file_lock.acquire():
+        return False
+    try:
+        if is_cancelled(rid):
+            return False
+        if _fast_claim_token_now(rid) != token:
+            return False
+        if (QUEUE / "replies" / f"{rid}.json").exists():
+            return False
+        atomic_write(QUEUE / "replies" / f"{rid}.json",
+                     {"text": text, "rich": False,
+                      "claim_token": token})
+        return True
+    finally:
+        file_lock.release()
+
+
+def _fast_daily_state(now=None):
+    """(date_str_utc, count, corrupt). Missing file = fresh day."""
+    today = datetime.fromtimestamp(
+        time.time() if now is None else now,
+        tz=timezone.utc).strftime("%Y-%m-%d")
+    status, value = load_json_status(_FAST_STATE_PATH, None)
+    if status == "missing":
+        return today, 0, False
+    if status != "ok" or not isinstance(value, dict) \
+            or not isinstance(value.get("count"), int) \
+            or isinstance(value.get("count"), bool):
+        return today, 0, True
+    if value.get("date") != today:
+        return today, 0, False
+    return today, value["count"], False
+
+
+def _fast_daily_available(cap):
+    if not cap:
+        return True
+    _today, count, corrupt = _fast_daily_state()
+    return not corrupt and count < cap
+
+
+def _fast_daily_reserve(cap):
+    """Count one provider attempt against today's UTC cap (in-process
+    lock + atomic file write). Corrupt state or a failed write fails
+    CLOSED to the Muse path, never to unbounded provider spend.
+    Attempts count even when the provider errors: free quotas count
+    attempts too."""
+    with _fast_lock:
+        today, count, corrupt = _fast_daily_state()
+        if corrupt:
+            log("fast_path daily state corrupt; failing closed to "
+                "Muse path until fast_path_state.json is removed")
+            return False
+        if cap and count >= cap:
+            return False
+        try:
+            atomic_write(_FAST_STATE_PATH,
+                         {"date": today, "count": count + 1})
+        except Exception as e:
+            log(f"fast_path daily state write failed: "
+                f"{scrub(str(e))[:120]}; falling back to Muse")
+            return False
+        return True
+
+
+def _fast_fallback(rid, token, reason, provider_cooldown=0):
+    """Release our claim, cool this rid down for the fast path only,
+    and leave the request for the Muse hook. Nothing is deleted or
+    parked; user-visible behaviour is the pre-fast-path one."""
+    global _fast_provider_cooldown_until
+    with _fast_lock:
+        _fast_rid_cooldown[rid] = \
+            time.monotonic() + _FAST_RID_COOLDOWN_SECONDS
+        if provider_cooldown:
+            _fast_provider_cooldown_until = max(
+                _fast_provider_cooldown_until,
+                time.monotonic() + provider_cooldown)
+    _fast_release_claim(rid, token)
+    log(f"fast_path fallback {rid} reason={reason}; "
+        f"request left for Muse worker")
+
+
+def _fast_process(rid, req, text):
+    """Claim -> provider -> atomic reply. True iff a reply was
+    published; False means fallback/cancel/race (Muse path)."""
+    provider = _fast_get_provider()
+    if provider is None:
+        return False
+    token = _fast_try_claim(rid)
+    if token is None:
+        return False
+    try:
+        if is_cancelled(rid):
+            _fast_release_claim(rid, token)
+            return False
+        cap = CFG.get("fast_path_daily_request_cap", 400)
+        if not _fast_daily_reserve(cap):
+            _fast_fallback(rid, token, "daily_cap")
+            return False
+        try:
+            os.utime(QUEUE / "claims" / f"{rid}.claim", None)
+        except OSError:
+            pass
+        started = time.monotonic()
+        try:
+            reply_text = provider.complete(_fast_messages(req, text))
+        except Exception as e:
+            kind = getattr(e, "kind", type(e).__name__)
+            cooldown = 0
+            if kind == "rate_limited":
+                cooldown = getattr(e, "retry_after", None) or 60
+            _fast_fallback(rid, token, kind,
+                           provider_cooldown=cooldown)
+            return False
+        if not isinstance(reply_text, str) or not reply_text.strip():
+            _fast_fallback(rid, token, "empty_reply")
+            return False
+        if is_cancelled(rid):
+            _fast_release_claim(rid, token)
+            log(f"fast_path reply discarded by /cancel {rid}")
+            return False
+        if not _fast_write_reply(rid, token, reply_text):
+            _fast_fallback(rid, token, "reply_publish_refused")
+            return False
+        log(f"fast_path replied {rid} "
+            f"elapsed_s={time.monotonic() - started:.3f} "
+            f"chars={len(reply_text)}")
+        return True
+    except Exception as e:  # never wedge the queue on a fast-path bug
+        log(f"fast_path error {rid}: {scrub(str(e))[:160]}; "
+            f"falling back to Muse")
+        _fast_fallback(rid, token, "internal_error")
+        return False
+
+
+def _fast_scan_once():
+    """One scan over pending requests; returns replies published.
+    Safe from several worker threads: inflight set + O_EXCL claim
+    make double-processing impossible."""
+    if not _fast_enabled():
+        return 0
+    if time.monotonic() < _fast_provider_cooldown_until:
+        return 0
+    if not _fast_daily_available(
+            CFG.get("fast_path_daily_request_cap", 400)):
+        return 0
+    try:
+        paths = sorted((QUEUE / "requests").glob("*.json"),
+                       key=lambda p: (p.stat().st_mtime, p.name))
+    except OSError:
+        return 0
+    handled = 0
+    now = time.monotonic()
+    for path in paths:
+        rid = path.stem
+        with _fast_lock:
+            if rid in _fast_inflight:
+                continue
+            if _fast_rid_cooldown.get(rid, 0) > now:
+                continue
+        if (QUEUE / "claims" / f"{rid}.claim").exists():
+            continue  # hook (or another fast worker) owns it
+        if (QUEUE / "replies" / f"{rid}.json").exists():
+            continue
+        req = load_json(path, None)
+        ok, text, _reason = _fast_eligible(req)
+        if not ok:
+            continue
+        with _fast_lock:
+            if rid in _fast_inflight:
+                continue
+            _fast_inflight.add(rid)
+        try:
+            if _fast_process(rid, req, text):
+                handled += 1
+        finally:
+            with _fast_lock:
+                _fast_inflight.discard(rid)
+        if time.monotonic() < _fast_provider_cooldown_until:
+            break
+    return handled
+
+
+def _fast_worker_loop():
+    while True:
+        try:
+            _fast_scan_once()
+        except Exception as e:
+            log(f"fast_path worker error: {scrub(str(e))[:160]}")
+        _fast_wake.wait(0.5)  # wake event + short polling backstop
+        _fast_wake.clear()
+
+
+def _start_fast_workers():
+    """Start fast-path threads from main(). Returns [] (Muse path
+    untouched) when disabled, routing=off, module missing, or a
+    required API key is absent from the environment."""
+    if not CFG.get("fast_path_enabled"):
+        return []
+    if CFG.get("fast_path_routing", "auto") == "off":
+        log("fast_path enabled but routing=off; no fast workers")
+        return []
+    if _fast_path_mod is None:
+        log("WARNING: fast_path_enabled but fast_path.py unavailable; "
+            "continuing on Muse path only")
+        return []
+    provider = _fast_get_provider()
+    if provider is None:
+        log("WARNING: fast_path provider unavailable; continuing on "
+            "Muse path only")
+        return []
+    if getattr(provider, "requires_key", True) \
+            and not _fast_path_mod.api_key_from_env() \
+            and _fast_provider_override is None:
+        log("WARNING: fast_path_enabled but FAST_PATH_API_KEY is not "
+            "set in the daemon environment; fast path stays off, "
+            "Muse path untouched")
+        return []
+    if CFG.get("fast_path_timeout_seconds", 20) \
+            >= CFG.get("lease_seconds", 300):
+        log("WARNING: fast_path_timeout_seconds >= lease_seconds; "
+            "the hook may reclaim a slow fast claim and duplicate "
+            "the reply -- lower the timeout or raise the lease")
+    n = CFG.get("fast_path_max_concurrency", 2)
+    if not isinstance(n, int) or isinstance(n, bool):
+        n = 2
+    n = max(1, min(n, 8))
+    threads = []
+    for i in range(n):
+        t = threading.Thread(target=_fast_worker_loop, daemon=True,
+                             name=f"fast-path-{i}")
+        t.start()
+        threads.append(t)
+    log(f"fast_path workers started n={n} "
+        f"provider={CFG.get('fast_path_provider')} "
+        f"model={CFG.get('fast_path_model')} "
+        f"routing={CFG.get('fast_path_routing', 'auto')}")
+    return threads
+
+
 _STRINGS = {
     "start": "Hi \U0001f44b Bridge is connected, send a message.",
     "cancelled": "Cancelled \u2705 ({n} requests)",
@@ -3188,6 +3684,13 @@ def _queue_request(msg, rid, media, extra_instruction=None,
     send_thinking(rid, chat_id, thread,
                   business_connection_id=req.get("business_connection_id"))
     log(f"queued {rid} chat={chat_id}")
+    # Wake the in-daemon fast-path worker (if enabled) so it can claim
+    # before the 5s hook poll; a no-op when disabled (default).
+    try:
+        if CFG.get("fast_path_enabled"):
+            _fast_wake.set()
+    except Exception:
+        pass
     return True
 
 
@@ -5596,6 +6099,7 @@ def main():
                 "the sweeper will retry")
         threading.Thread(target=reply_loop, daemon=True,
                          name="sweeper").start()
+        _start_fast_workers()  # [] unless fast_path_enabled
         _beat("poller")
         _write_heartbeat("poller")
         # systemd Type=notify: ready once polling can start. The

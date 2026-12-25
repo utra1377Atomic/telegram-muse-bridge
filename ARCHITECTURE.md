@@ -443,3 +443,31 @@ Design choices and trust boundary:
 
 Based on [bni016/telegram-muse-bridge](https://github.com/bni016/telegram-muse-bridge),
 used under the MIT License; see [LICENSE](LICENSE).
+
+
+## Zero-cost fast path (branch `feat/fast-path-zero-cost`, default OFF)
+
+A second worker inside the daemon (`fast_path.py` provider adapter +
+`_fast_*` functions in `daemon.py`) races the 5 s hook for simple
+operator text requests. It never runs before the queue and never
+sends directly: `_queue_request` writes the request as usual and
+sets a wake event; fast worker threads (plus a 0.5 s polling
+backstop) scan pending requests, claim with the identical protocol
+(`queue/claims.lock` + `O_EXCL` claim file + `claim_token`), call an
+OpenAI-compatible chat-completions provider (Cloudflare Workers AI /
+Groq / OpenRouter / local llama-server / custom; key only from
+`FAST_PATH_API_KEY` env), and publish the reply atomically into
+`queue/replies/` with the claim token. Delivery, chunking, cancel,
+history and fencing are therefore the existing chain unchanged.
+
+Eligibility is conservative: `kind=message`, operator user, no
+media/optional fields/instruction/reply context, plain text
+(`/fast` forces, `/muse` forbids; routing `auto|manual|off`).
+Existing claims are never reclaimed by the fast path. Any error,
+timeout, 429, or exhausted persistent daily cap
+(`fast_path_state.json`, UTC reset, fail-closed on corruption)
+releases the claim, cools the request/provider down for the fast
+path only, and leaves the request for the Muse hook — fallback is
+transparent and nothing is parked or deleted. See
+PROVIDER_COMPARISON.md, MIGRATION_GUIDE.md, PERFORMANCE_REPORT.md
+(fast-path latency NOT MEASURED without a key).

@@ -9,6 +9,21 @@ All notable changes to this project are documented here. The format follows
 > mocked suites and the CI evidence named in
 > [TEST_REPORT.md](TEST_REPORT.md) — not live verification.
 
+## [Unreleased] - branch `feat/fast-path-zero-cost`
+
+Opt-in zero-cost fast path (default OFF; old configs unchanged and
+still valid). In-daemon worker races the 5 s hook using the same
+claim protocol and reply chain; OpenAI-compatible providers
+(Cloudflare Workers AI / Groq / OpenRouter / local llama-server /
+custom), key only from `FAST_PATH_API_KEY` env, conservative
+eligibility, `/fast`//`/muse` manual routing, daily cap with UTC
+reset, 429/error/timeout fallback to Muse. Tests: **339**
+unittest (306 + 33 new) + 38 offline, PASS locally; CI not run
+(not pushed). Fast-path latency **NOT MEASURED** (no key) — see
+PERFORMANCE_REPORT.md; provider figures UNVERIFIED — see
+PROVIDER_COMPARISON.md. New docs: PROVIDER_COMPARISON.md,
+MIGRATION_GUIDE.md, PERFORMANCE_REPORT.md.
+
 ## [Unreleased] - branch `feat/muse-secure-vm-runtime`
 
 Muse Secure VM deployment. Tests on this branch: **305** unittest

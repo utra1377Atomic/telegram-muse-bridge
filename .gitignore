@@ -1,7 +1,10 @@
 # Secrets and local config (never commit a bot token)
 config.json
 config.json.bak
+config.json.bak.*
 *.bak
+# Fast-path daily counter state (runtime only)
+fast_path_state.json
 .env
 .env.*
 !.env.example

@@ -1,5 +1,19 @@
 # Test Report
 
+> **Branch `feat/fast-path-zero-cost`:** unittest total is now
+> **339** (306 below + 33 new `tests/test_fast_path.py`: config
+> backward compatibility incl. old-schema config validity,
+> provider adapter with injected transport + real local HTTP
+> server, eligibility matrix, claim race vs hook, fencing,
+> fallback/cooldown, 429, timeout, cancel mid-call, daily quota
+> cap/UTC reset/corrupt-state fail-closed, per-request context
+> separation, manual `/fast`//`/muse` routing, default-off
+> untouched behaviour, long-reply chunking via existing delivery),
+> offline still 38 checks. Local run 2026-12-25: **339 OK**,
+> offline **ALL PASS**. No test deleted or weakened. CI not run
+> (branch not pushed); live provider/Telegram behaviour NOT
+> TESTED (no key).
+
 Date: 2026-12-25 (Asia/Tehran). Environment: Linux, Python 3.12. No network
 calls to Telegram and no real bot token were used for the local suites.
 

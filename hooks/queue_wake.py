@@ -28,16 +28,22 @@ Modes:
 
 Daemon lifecycle:
   By default this hook owns the daemon: if the daemon process is dead,
-  or its heartbeat is stale (>75s, after a 90s startup grace period),
+  or any thread heartbeat in status.json is stale (after a 90s startup
+  grace period),
   it is restarted detached, logging to daemon.log. Exactly one poller
   per bot token is enforced via daemon.instance.lock (held by the
   daemon for its lifetime) plus daemon.pid verification; if a daemon
   is running but cannot be identified well enough to kill safely, this
   hook fails loudly instead of spawning a second poller.
   --daemon-managed: a supervisor (systemd / Task Scheduler) owns the
-  daemon. A stale-heartbeat daemon is killed so the supervisor
-  restarts it, but this hook never spawns one itself. Use this flag in
-  the wake hook too when systemd/Task Scheduler runs the daemon.
+  daemon. A stale daemon (any thread heartbeat in status.json past
+  its threshold) is killed -- identity verified from
+  daemon.instance.lock/daemon.pid, creation/start time re-checked
+  before the kill -- so the supervisor restarts it, but this hook
+  never spawns one itself. Use this flag in the wake hook too when
+  systemd/Task Scheduler runs the daemon. Keepalive exits nonzero
+  with an "error" field when the managed daemon is not running or
+  cannot be verified/killed.
   --no-revive: skip all daemon handling (tests, external supervision).
 
 Claims / lease: a claim is queue/claims/<id>.claim, created atomically
@@ -90,10 +96,16 @@ QUEUE_SUBDIRS = ("requests", "replies", "claims", "outbound",
 # so the hook never builds paths/instructions from hostile names.
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _TOKEN_RE = re.compile(r"\d+:[\w-]{30,}")
-HEARTBEAT_STALE_SECS = 75      # daemon rewrites heartbeat every ~15s
+HEARTBEAT_STALE_SECS = 75      # legacy single-file heartbeat threshold
+# Per-thread heartbeat thresholds (status.json): poller long-poll
+# <=35s, delivery single upload <=300s, sweeper writes status ~5s.
+HEARTBEAT_THRESHOLDS = {"poller": 90, "delivery": 360, "sweeper": 90}
 STARTUP_GRACE_SECS = 90        # don't kill a just-started daemon
+INSTANCE_LOCK_OFFSET = 8192    # daemon locks this byte; JSON pid
+                               # record lives before it (see daemon.py)
 SPAWN_GUARD_SECS = 20          # crash-loop guard between spawn attempts
 ORPHAN_CLAIM_SECS = 60         # claim whose request vanished (cancelled)
+PROTOCOL_VERSION = 1           # stamped into every wake payload
 
 
 class BridgeError(Exception):
@@ -247,6 +259,17 @@ def load_bridge(bridge_dir, config_path=None):
     try:
         for sub in QUEUE_SUBDIRS:
             (queue / sub).mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            # Bridge + queue hold plaintext conversation/config: 0700
+            # on POSIX. Windows ACLs are install-task.ps1's job
+            # (chmod there is not an ACL).
+            for d in [bridge, queue] + [queue / sub
+                                        for sub in QUEUE_SUBDIRS]:
+                try:
+                    if d.stat().st_mode & 0o077:
+                        os.chmod(d, 0o700)
+                except OSError:
+                    pass
     except OSError as exc:
         raise BridgeError(f"cannot create queue directories under "
                           f"{queue}: {exc}")
@@ -350,31 +373,98 @@ def _win_process_state(pid):
         kernel32.CloseHandle(handle)
 
 
-def _process_age_secs(pid, pidfile_mtime):
+def _proc_start_epoch(pid):
+    """Linux process start time as epoch seconds, from
+    /proc/<pid>/stat field 22 + /proc/stat btime. None elsewhere."""
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(
+            encoding="utf-8", errors="replace")
+        # comm may contain spaces/parens; fields after the last ')'
+        fields = stat_text[stat_text.rindex(")") + 2:].split()
+        start_ticks = int(fields[19])  # field 22 overall
+        btime = None
+        for line in Path("/proc/stat").read_text(
+                encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("btime "):
+                btime = int(line.split()[1])
+                break
+        if btime is None:
+            return None
+        return btime + start_ticks / os.sysconf("SC_CLK_TCK")
+    except Exception:
+        return None
+
+
+def _process_age_secs(pid, pidfile_mtime, started_at=None):
     now = time.time()
     if os.name == "nt":
         _, created = _win_process_state(pid)
         if created:
             return max(0.0, now - created)
     else:
+        started = _proc_start_epoch(pid)
+        if started:
+            return max(0.0, now - started)
         try:
             return max(0.0, now - Path(f"/proc/{pid}").stat().st_mtime)
         except OSError:
             pass
+    if started_at:
+        return max(0.0, now - started_at)
     if pidfile_mtime:
         return max(0.0, now - pidfile_mtime)
     return None
 
 
-def _is_our_daemon(pid, bridge, pidfile_mtime):
-    """Verify a pid really is this bridge's daemon before trusting or
-    killing it. Linux: exact argv match (a substring match could kill
-    an editor that merely mentions daemon.py). Windows: the process
-    must have been created just before we wrote daemon.pid, which a
-    reused pid (created later) fails. Other POSIX: pidfile trust."""
-    if not _pid_alive(pid):
+_PYTHON_ARGV0 = re.compile(r"python(\d+(\.\d+)?)?(\.exe)?$", re.I)
+
+
+def _argv_is_daemon(argv, bridge, cwd=None):
+    """True only for `<python> [-flags] <bridge>/daemon.py ...`.
+    An editor or grep merely mentioning daemon.py (vim daemon.py,
+    tail -f daemon.py) must never verify: argv[0] has to be a Python
+    interpreter and the first non-flag argument the daemon script."""
+    if not argv:
+        return False
+    if not _PYTHON_ARGV0.fullmatch(Path(argv[0]).name):
+        return False
+    script = None
+    for arg in argv[1:]:
+        if arg.startswith("-"):
+            continue
+        script = arg
+        break
+    if script is None:
         return False
     daemon_py = bridge / "daemon.py"
+    try:
+        if Path(script).is_absolute():
+            return Path(script).resolve() == daemon_py.resolve()
+    except OSError:
+        return False
+    if Path(script).name != "daemon.py":
+        return False
+    if cwd is None:
+        return False
+    try:
+        return (Path(cwd) / script).resolve() == daemon_py.resolve()
+    except OSError:
+        return False
+
+
+def _is_our_daemon(pid, bridge, pidfile_mtime, started_at=None):
+    """Verify a pid really is this bridge's daemon before trusting or
+    killing it (PID-reuse defence):
+    - Linux: argv[0] is a Python interpreter AND the script argument
+      resolves to this bridge's daemon.py, AND (when the daemon
+      recorded started_at) the process start time matches it.
+    - Windows: creation time must sit just before the recorded
+      started_at (or pidfile mtime for legacy pidfiles); a reused
+      pid was created later and fails.
+    - Other POSIX (macOS, no /proc): recorded started_at + pidfile
+      freshness only -- weaker, documented in SECURITY.md."""
+    if not _pid_alive(pid):
+        return False
     if os.name != "nt" and Path(f"/proc/{pid}/cmdline").exists():
         try:
             raw = Path(f"/proc/{pid}/cmdline").read_bytes()
@@ -382,30 +472,50 @@ def _is_our_daemon(pid, bridge, pidfile_mtime):
             return False
         argv = [a.decode("utf-8", "replace")
                 for a in raw.split(b"\0") if a]
-        if not argv:
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = None
+        if not _argv_is_daemon(argv, bridge, cwd):
             return False
-        if str(daemon_py) in argv:
-            return True
-        if "daemon.py" in argv:
-            try:
-                return Path(os.readlink(f"/proc/{pid}/cwd")).resolve() \
-                    == bridge
-            except OSError:
+        if started_at:
+            proc_started = _proc_start_epoch(pid)
+            # Daemon records started_at moments after process start.
+            if proc_started is None or not (
+                    -5 <= started_at - proc_started <= 600):
                 return False
-        return False
+        return True
     if os.name == "nt":
         _, created = _win_process_state(pid)
-        if created is None or not pidfile_mtime:
+        reference = started_at or pidfile_mtime
+        if created is None or not reference:
             return False
-        # We write daemon.pid within seconds of spawning; allow slack
-        # for clock granularity, reject anything created after it.
-        return pidfile_mtime - 300 <= created <= pidfile_mtime + 5
-    return True
+        return -5 <= reference - created <= 600
+    # macOS / other POSIX without /proc: no argv/start-time check is
+    # available, so trust the daemon-written record only when both
+    # pid and started_at are present (weaker; see SECURITY.md).
+    return bool(started_at and pidfile_mtime)
 
 
-def _kill_daemon(pid):
-    """Terminate a verified daemon; True once it is gone."""
+def _kill_daemon(pid, bridge=None, pidfile_mtime=None, started_at=None):
+    """Terminate a verified daemon; True once it is gone. Identity
+    (incl. Windows creation time / Linux start time) is re-verified
+    immediately before the kill, so a pid reused between the stale
+    check and here is never killed."""
+    if bridge is not None and not _is_our_daemon(
+            pid, bridge, pidfile_mtime, started_at):
+        print(f"queue_wake: pid {pid} no longer verifies as this "
+              "bridge's daemon; not killing it", file=sys.stderr)
+        return not _pid_alive(pid)
     if os.name == "nt":
+        # Re-check creation time on the very handle we terminate.
+        _, created = _win_process_state(pid)
+        reference = started_at or pidfile_mtime
+        if created is None or (reference
+                               and not -5 <= reference - created <= 600):
+            print(f"queue_wake: pid {pid} creation time changed; "
+                  "not killing it", file=sys.stderr)
+            return False
         kernel32 = _kernel32()
         handle = kernel32.OpenProcess(0x0001, False, pid)  # TERMINATE
         if handle:
@@ -421,6 +531,9 @@ def _kill_daemon(pid):
             if not _pid_alive(pid):
                 return True
             time.sleep(0.1)
+        if bridge is not None and _pid_alive(pid) and not _is_our_daemon(
+                pid, bridge, pidfile_mtime, started_at):
+            return False
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:
@@ -433,29 +546,87 @@ def _kill_daemon(pid):
 
 
 def _read_pidfile(bridge):
+    """(pid, pidfile_mtime, started_at). daemon.pid format: pid line,
+    optional started_at epoch line (legacy files have only the pid)."""
     pidfile = bridge / "daemon.pid"
     try:
-        pid = int(pidfile.read_text(encoding="utf-8").strip())
-        return pid, pidfile.stat().st_mtime
-    except (OSError, ValueError):
-        return None, None
+        lines = pidfile.read_text(encoding="utf-8").splitlines()
+        pid = int(lines[0].strip())
+        started_at = float(lines[1].strip()) if len(lines) > 1 else None
+        return pid, pidfile.stat().st_mtime, started_at
+    except (OSError, ValueError, IndexError):
+        return None, None, None
 
 
 def _write_pidfile(bridge, pid):
     tmp = bridge / f".daemon.pid.tmp.{os.getpid()}"
-    tmp.write_text(f"{pid}\n", encoding="utf-8")
+    tmp.write_text(f"{pid}\n{time.time()}\n", encoding="utf-8")
     os.replace(tmp, bridge / "daemon.pid")
+
+
+def _read_instance_info(bridge):
+    """Daemon identity from daemon.instance.lock's JSON record
+    (written by the daemon itself after taking the lock), falling
+    back to daemon.pid. Returns dict with pid/started_at/mtime or
+    None. Reading never writes to the lock file."""
+    lock_path = bridge / "daemon.instance.lock"
+    try:
+        raw = lock_path.read_bytes()[:4096]
+        record = json.loads(raw.decode("utf-8", "replace").strip()
+                            .splitlines()[0])
+        if isinstance(record, dict) and isinstance(
+                record.get("pid"), int):
+            return {"pid": record["pid"],
+                    "started_at": record.get("started_at"),
+                    "mtime": lock_path.stat().st_mtime,
+                    "source": "instance.lock"}
+    except Exception:
+        pass
+    pid, mtime, started_at = _read_pidfile(bridge)
+    if pid is not None:
+        return {"pid": pid, "started_at": started_at, "mtime": mtime,
+                "source": "daemon.pid"}
+    return None
 
 
 def _instance_lock_held(bridge):
     """The daemon holds daemon.instance.lock for its lifetime. If the
     lock is held, a poller IS running even when its pid is unknown:
-    never spawn a second one for the same token."""
-    lock = FileLock(bridge / "daemon.instance.lock")
-    if lock.acquire(blocking=False):
-        lock.release()
+    never spawn a second one for the same token.
+
+    The probe NEVER writes to the lock file (no O_CREAT, no padding
+    byte): on Windows a write to a byte-range-locked region fails or
+    corrupts the identity record. It try-locks the daemon's byte at
+    INSTANCE_LOCK_OFFSET and, for pre-upgrade daemons, byte 0."""
+    lock_path = bridge / "daemon.instance.lock"
+    try:
+        fd = os.open(lock_path, os.O_RDWR)
+    except OSError:
         return False
-    return True
+    acquired = []
+    try:
+        for offset in (INSTANCE_LOCK_OFFSET, 0):
+            try:
+                os.lseek(fd, offset, os.SEEK_SET)
+                if os.name == "nt":
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired.append(offset)
+            except OSError:
+                return True  # held by the daemon
+        return False
+    finally:
+        for offset in acquired:
+            try:
+                os.lseek(fd, offset, os.SEEK_SET)
+                if os.name == "nt":
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 def _heartbeat_age(bridge):
@@ -463,6 +634,49 @@ def _heartbeat_age(bridge):
         return max(0.0, time.time() - (bridge / "heartbeat").stat().st_mtime)
     except OSError:
         return None
+
+
+def _daemon_health(bridge, info=None):
+    """(fresh, stale_threads, status_dict). Fresh means every thread
+    heartbeat in status.json is within its threshold (a wedged
+    poller OR delivery thread is stale even if the other beats).
+    Falls back to the legacy heartbeat file when no status.json."""
+    status = None
+    try:
+        data = json.loads((bridge / "status.json").read_text(
+            encoding="utf-8"))
+        if isinstance(data, dict):
+            status = data
+    except Exception:
+        status = None
+    now = time.time()
+    if status is not None:
+        beats = status.get("heartbeats") or {}
+        thresholds = status.get("heartbeat_thresholds") or {}
+        stale = []
+        for name, default in HEARTBEAT_THRESHOLDS.items():
+            threshold = thresholds.get(name, default)
+            ts = beats.get(name)
+            if not isinstance(ts, (int, float)) \
+                    or isinstance(ts, bool) or now - ts > threshold:
+                stale.append(name)
+        if status.get("fatal_error"):
+            stale.append("fatal")
+        # A status.json from a previous daemon (different pid) must
+        # not vouch for the current one -- unless it is being
+        # actively rewritten with fresh heartbeats, in which case
+        # *some* daemon is alive and holding the lock (the caller
+        # still never kills an unverified pid).
+        if info and status.get("pid") not in (None, info.get("pid")):
+            updated = status.get("updated_at")
+            if not stale and isinstance(updated, (int, float)) \
+                    and now - updated <= 30:
+                return True, ["status-pid-mismatch"], status
+            stale.append("status-pid-mismatch")
+        return not stale, stale, status
+    age = _heartbeat_age(bridge)
+    fresh = age is not None and age <= HEARTBEAT_STALE_SECS
+    return fresh, ([] if fresh else ["heartbeat"]), None
 
 
 def _spawn_daemon(bridge):
@@ -503,7 +717,7 @@ def _spawn_daemon(bridge):
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            pid, _ = _read_pidfile(bridge)
+            pid, _, _ = _read_pidfile(bridge)
             if pid == proc.pid:
                 (bridge / "daemon.pid").unlink(missing_ok=True)
             raise BridgeError(
@@ -516,7 +730,14 @@ def _spawn_daemon(bridge):
 def ensure_daemon(info, mode):
     """Revive the daemon if dead/heartbeat-stale. mode: 'spawn' (hook
     owns it), 'managed' (supervisor owns it: kill stale, never spawn),
-    'off' (do nothing). Returns a status string."""
+    'off' (do nothing). Returns a status string.
+
+    A wedged daemon is killed in BOTH modes once its identity is
+    verified from daemon.instance.lock/daemon.pid (pid + start
+    time): in managed mode the supervisor then restarts it, which is
+    the only way a hung (not exited) daemon ever recovers under
+    systemd/Task Scheduler. An unverifiable pid is never killed and
+    a second poller is never spawned; that fails loudly instead."""
     if mode == "off":
         return "skipped"
     bridge = info["bridge"]
@@ -524,20 +745,22 @@ def ensure_daemon(info, mode):
     if not lock.acquire(blocking=False):
         return "revive-in-progress"  # another hook/keepalive is on it
     try:
-        pid, pidfile_mtime = _read_pidfile(bridge)
-        ours = pid is not None and _is_our_daemon(pid, bridge, pidfile_mtime)
-        heartbeat_age = _heartbeat_age(bridge)
-        heartbeat_fresh = heartbeat_age is not None \
-            and heartbeat_age <= HEARTBEAT_STALE_SECS
+        ident = _read_instance_info(bridge)
+        pid = ident["pid"] if ident else None
+        started_at = ident.get("started_at") if ident else None
+        ident_mtime = ident.get("mtime") if ident else None
+        ours = pid is not None and _is_our_daemon(
+            pid, bridge, ident_mtime, started_at)
+        fresh, stale, _status = _daemon_health(bridge, ident)
 
         if ours:
-            age = _process_age_secs(pid, pidfile_mtime)
-            if heartbeat_fresh or (age is not None
-                                   and age <= STARTUP_GRACE_SECS):
+            age = _process_age_secs(pid, ident_mtime, started_at)
+            if fresh or (age is not None and age <= STARTUP_GRACE_SECS):
                 return "running"
-            print(f"queue_wake: daemon pid {pid} heartbeat stale; "
-                  "restarting it", file=sys.stderr)
-            if not _kill_daemon(pid):
+            print(f"queue_wake: daemon pid {pid} stale "
+                  f"({', '.join(stale) or 'heartbeat'}); restarting it",
+                  file=sys.stderr)
+            if not _kill_daemon(pid, bridge, ident_mtime, started_at):
                 raise BridgeError(
                     f"daemon pid {pid} would not die; not spawning a "
                     "second poller; nothing claimed")
@@ -548,22 +771,17 @@ def ensure_daemon(info, mode):
             return "revived"
 
         if _instance_lock_held(bridge):
-            # A daemon we did not spawn (manual start / supervisor).
-            if heartbeat_fresh:
+            # A daemon we cannot verify (other user, pid reuse,
+            # pre-upgrade daemon without identity record).
+            if fresh:
                 return "running"
-            # Wedged but unidentifiable: killing by guess or spawning a
-            # second poller are both worse than failing loudly. In
-            # managed mode the supervisor's own watchdog/restart owns
-            # this; still never claim-block on it there.
-            if mode == "managed":
-                print("queue_wake: daemon heartbeat stale but pid not "
-                      "identifiable; leaving restart to the supervisor",
-                      file=sys.stderr)
-                return "stale-managed"
             raise BridgeError(
-                "daemon instance lock is held but its pid is not "
-                "identifiable and heartbeat is stale; not spawning a "
-                "second poller; nothing claimed")
+                "daemon instance lock is held and heartbeat is stale "
+                f"({', '.join(stale) or 'unknown'}), but its pid "
+                f"({pid}) cannot be verified as this bridge's daemon; "
+                "not killing by guess and not spawning a second "
+                "poller; nothing claimed. Check status.json/"
+                "daemon.log and restart the daemon manually.")
 
         # No daemon at all.
         if mode == "managed":
@@ -575,23 +793,32 @@ def ensure_daemon(info, mode):
     finally:
         lock.release()
 
-
 # ----------------------------------------------------------------- claims
 def _load_cancelled(bridge):
+    """Tombstone ids. FAIL CLOSED on corruption: claiming work whose
+    cancellation state is unknown could resurrect cancelled requests,
+    so an unreadable/malformed cancelled.json (or the daemon's
+    corrupt-marker) claims nothing and fails loudly."""
+    if (bridge / "cancelled.json.corrupt_marker").exists():
+        raise BridgeError(
+            "cancelled.json was corrupt (marker present); claiming "
+            "nothing until the operator inspects it and removes "
+            "cancelled.json.corrupt_marker")
     path = bridge / "cancelled.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return set()
     except Exception as exc:
-        print(f"queue_wake: cancelled.json unreadable ({exc}); "
-              "treating as empty", file=sys.stderr)
-        return set()
+        raise BridgeError(
+            f"cancelled.json unreadable ({exc}); claiming nothing "
+            "(fail-closed)") from exc
     if isinstance(data, dict):
         return {str(k) for k in data}
     if isinstance(data, list):
         return {str(k) for k in data}
-    return set()
+    raise BridgeError("cancelled.json is not an object/list; "
+                      "claiming nothing (fail-closed)")
 
 
 def _claim_once(info, max_workers, lease):
@@ -667,6 +894,13 @@ def _claim_once(info, max_workers, lease):
                 continue
             if not isinstance(data, dict):
                 continue
+            pv = data.get("protocol_version")
+            if isinstance(pv, int) and not isinstance(pv, bool) \
+                    and pv > PROTOCOL_VERSION:
+                print(f"queue_wake: request {rid} protocol_version "
+                      f"{pv} newer than supported {PROTOCOL_VERSION}; "
+                      "not claiming", file=sys.stderr)
+                continue
             if data.get("media_pending") is True:
                 continue  # daemon still downloading; not claimable yet
             claim_path = queue / "claims" / f"{rid}.claim"
@@ -707,7 +941,8 @@ def build_instruction(info, ids, lease):
         f"claim {queue / 'claims' / (rid + '.claim')}"
         for rid in ids)
     return (
-        "Telegram bridge: new request(s) claimed for you: "
+        f"Telegram bridge (protocol_version {PROTOCOL_VERSION}): "
+        "new request(s) claimed for you: "
         + ", ".join(ids) + f" ({per_id}). "
         f"FIRST touch your claim file(s) immediately ({claims}) and keep "
         "touching them at least every 60 seconds while you work - the "
@@ -764,7 +999,7 @@ def run(argv=None):
         def error(self, message):  # keep stdout to exactly one JSON
             self.print_usage(sys.stderr)
             print(f"queue_wake: {message}", file=sys.stderr)
-            print(json.dumps({"wake": False, "error": message}))
+            print(json.dumps({"wake": False, "protocol_version": PROTOCOL_VERSION, "error": message}))
             sys.exit(2)
 
     parser = _Parser(
@@ -791,6 +1026,13 @@ def run(argv=None):
     args = parser.parse_args(argv)
 
     bridge_dir = args.bridge_dir or Path(__file__).resolve().parent.parent
+    if sys.version_info < (3, 11):
+        msg = (f"telegram-muse-bridge requires Python 3.11 or newer, "
+               f"got {sys.version_info[0]}.{sys.version_info[1]} "
+               f"({sys.executable})")
+        print(f"queue_wake: {msg}", file=sys.stderr)
+        return 2, {"wake": False, "protocol_version": PROTOCOL_VERSION,
+                   "error": msg}
     try:
         info = load_bridge(bridge_dir, args.config)
         cfg = info["config"]
@@ -811,7 +1053,21 @@ def run(argv=None):
         status = ensure_daemon(info, mode)
 
         if args.keepalive_only:
-            return 0, {"wake": False, "daemon": status}
+            payload = {"wake": False,
+                       "protocol_version": PROTOCOL_VERSION,
+                       "daemon": status}
+            if status == "not-running-managed":
+                # Supervisor owns the daemon and it is down: that is
+                # an error the operator/scheduler must see (nonzero
+                # exit + error field), not a silent success.
+                payload["error"] = (
+                    "daemon not running in managed mode; the "
+                    "supervisor (systemd/Task Scheduler) has not "
+                    "started it")
+                print(f"queue_wake: {payload['error']}",
+                      file=sys.stderr)
+                return 1, payload
+            return 0, payload
 
         ids = _claim_once(info, max_workers, lease)
         waited = 0
@@ -820,17 +1076,17 @@ def run(argv=None):
             waited += 250
             ids = _claim_once(info, max_workers, lease)
         if not ids:
-            return 0, {"wake": False}
+            return 0, {"wake": False, "protocol_version": PROTOCOL_VERSION}
         try:
             instruction = build_instruction(info, ids, lease)
         except Exception:
             _release_claims(info, ids)
             raise
-        return 0, {"wake": True, "request_ids": ids,
+        return 0, {"wake": True, "protocol_version": PROTOCOL_VERSION, "request_ids": ids,
                    "instruction": instruction}
     except BridgeError as exc:
         print(f"queue_wake: {exc}", file=sys.stderr)
-        return 2, {"wake": False, "error": str(exc)}
+        return 2, {"wake": False, "protocol_version": PROTOCOL_VERSION, "error": str(exc)}
 
 
 def main(argv=None):
@@ -840,6 +1096,7 @@ def main(argv=None):
         import traceback
         traceback.print_exc(file=sys.stderr)
         code, payload = 2, {"wake": False,
+                            "protocol_version": PROTOCOL_VERSION,
                             "error": f"unexpected {type(exc).__name__}: {exc}"}
     print(json.dumps(payload))
     return code

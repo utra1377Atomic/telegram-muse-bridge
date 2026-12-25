@@ -10,7 +10,11 @@
 #   * PATH is set explicitly: cron's default PATH is minimal and may lack
 #     python3/flock/setsid. Add your python's directory if it lives elsewhere.
 #   * Output is appended to keepalive.log (not discarded) so config/token/
-#     daemon-start failures are visible. Rotate/truncate that log yourself.
+#     daemon-start failures are visible. Rotate/truncate that log yourself
+#     (e.g. logrotate); the systemd/Task Scheduler paths rotate it for you.
+#   * Exit code is nonzero with an "error" field when the daemon is down
+#     in --daemon-managed mode or stale-but-unverifiable; cron mail will
+#     surface that instead of a silent success.
 #   * TELEGRAM_BOT_TOKEN: if the token is not in config.json, cron must
 #     provide it in the environment (e.g. from your secret store) or the
 #     revived daemon will fail validation and log why.

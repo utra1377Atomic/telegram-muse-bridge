@@ -17,7 +17,9 @@ Examples:
   Windows task:    see scripts/windows/install-task.ps1
   Supervisor owns the daemon (systemd service / Task Scheduler daemon
   task): add --daemon-managed so a stale daemon is killed for the
-  supervisor to restart, instead of being spawned from here.
+  supervisor to restart, instead of being spawned from here. Exit
+  code is nonzero (with an "error" field) when the managed daemon is
+  not running or is stale but cannot be verified/killed.
 
 All other flags (--bridge-dir, --config, ...) are passed through to
 queue_wake.py. The bot token comes from TELEGRAM_BOT_TOKEN or

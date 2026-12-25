@@ -23,6 +23,8 @@ function mockEnv(overrides = {}) {
     AI_RATE_PER_MIN: "10",
     TG_RATE_PER_MIN: "600",
     TG_DAILY_CAP: "100",
+    TG_ALLOWED_USER_IDS: "1",
+    TG_ALLOWED_CHAT_IDS: "-100",
     LIMITS: limits,
     AI: {
       calls: 0,
@@ -193,15 +195,52 @@ test("TG: method forwards only fixed Telegram origin and never leaks shared secr
   assert.equal(seen.init.redirect, "manual");
   assert.ok(!seen.url.includes(env.TG_SHARED_SECRET));
 });
-test("TG: file download is GET-only and forwards normalized path", async () => {
+test("TG: file downloads require an allowlisted update and prior getFile capability", async () => {
   const env = tgEnv();
+  const now = new Date();
+  const updatePath = "/tg/api/getUpdates";
+  const updateReq = await tgReq(updatePath, env, { now });
+  const updateResp = await handleRequest(updateReq, env, now, async () => new Response(JSON.stringify({
+    ok: true, result: [
+      { update_id: 1, message: { from: { id: 1 }, chat: { id: 1 },
+        document: { file_id: "file-id-authorized" } } },
+      { update_id: 2, message: { from: { id: 2 }, chat: { id: 2 }, text: "private" } },
+    ],
+  }), { status: 200, headers: { "Content-Type": "application/json" } }));
+  const filtered = await updateResp.json();
+  assert.equal(filtered.result.length, 1);
+  assert.equal(filtered.result[0].update_id, 1);
+
+  const getFilePath = "/tg/api/getFile";
+  const getFileReq = await tgReq(getFilePath, env, { now, body: JSON.stringify({ file_id: "file-id-authorized" }) });
+  const getFileResp = await handleRequest(getFileReq, env, now, async (url) => {
+    assert.ok(url.endsWith("/getFile"));
+    return new Response(JSON.stringify({ ok: true, result: { file_path: "photos/x.jpg" } }),
+      { status: 200, headers: { "Content-Type": "application/json" } });
+  });
+  assert.equal(getFileResp.status, 200);
+
   let seen;
   const fetchFn = async (url, init) => { seen = { url, init }; return new Response("bytes", { status: 200 }); };
   const path = "/tg/file/photos/x.jpg";
-  const r = await handleRequest(await tgReq(path, env, { method: "GET" }), env, new Date(), fetchFn);
+  const r = await handleRequest(await tgReq(path, env, { method: "GET", now }), env, now, fetchFn);
   assert.equal(r.status, 200);
   assert.equal(seen.url, "https://api.telegram.org/file/bot123456:REALTOKEN/photos/x.jpg");
   assert.equal(seen.init.method, "GET");
+});
+test("TG: unauthorized file IDs and target chats are denied before upstream", async () => {
+  const env = tgEnv();
+  let calls = 0;
+  const badFile = await tgReq("/tg/api/getFile", env, { body: JSON.stringify({ file_id: "not-observed" }) });
+  assert.equal((await handleRequest(badFile, env, new Date(), async () => { calls++; return new Response("{}"); })).status, 403);
+  const badChat = await tgReq("/tg/api/sendMessage", env, { body: JSON.stringify({ chat_id: -200, text: "no" }) });
+  assert.equal((await handleRequest(badChat, env, new Date(), async () => { calls++; return new Response("{}"); })).status, 403);
+  assert.equal(calls, 0);
+});
+test("TG: missing or malformed allowlist fails closed", async () => {
+  const env = tgEnv({ TG_ALLOWED_USER_IDS: "", TG_ALLOWED_CHAT_IDS: "" });
+  const request = await tgReq("/tg/api/getMe", env);
+  assert.equal((await handleRequest(request, env)).status, 503);
 });
 test("TG: rate and daily limits fail closed", async () => {
   const now = new Date("2026-12-25T12:00:00Z");

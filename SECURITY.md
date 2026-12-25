@@ -69,9 +69,10 @@ loosens in another; full analysis in [MUSE_SECURITY.md](MUSE_SECURITY.md):
   anything under the queue (case-insensitively, so Windows case folding
   cannot bypass it; ADS `file:stream`, trailing dot/space and reserved
   device names are rejected on every platform). The file is re-checked by
-  identity on the opened fd (`O_NOFOLLOW|O_NONBLOCK` on POSIX, final-path
-  and reparse checks), so swapping a symlink/FIFO/hardlink in after
-  validation does not help; hardlinks are refused unless
+  identity on the opened fd (`O_NOFOLLOW|O_NONBLOCK` on POSIX; on Windows
+  the final path comes from the opened file handle and is compared with
+  the canonical directory-handle path, with reparse points rejected), so
+  path swaps do not make the daemon inspect a different object; hardlinks are refused unless
   `allow_hardlinked_attachments` is set, and hardlinks to bridge files
   always. The bot token therefore cannot be exfiltrated as an attachment
   through the normal reply/outbound path.
@@ -106,6 +107,12 @@ loosens in another; full analysis in [MUSE_SECURITY.md](MUSE_SECURITY.md):
 - **Linux env file:** `~/.config/telegram-muse-bridge/env` must be mode
   `0600`; `scripts/linux/install.sh` refuses a wider mode unless you
   pass `--allow-insecure-env`.
+- The optional Fast Path key may be read from a POSIX `.fast-path.env`
+  only when it is a regular non-symlink file owned by the daemon UID and
+  mode 0600 or stricter. Windows intentionally ignores this file. These
+  checks protect against other OS users, **not** same-UID processes. In
+  the current Muse Secure VM profile, daemon and worker share root identity,
+  so the worker can read the key.
 - Never send passwords, tokens or API keys **through the bot itself** — they
   would land in the plaintext queue and history.
 - **One poller per token.** Running the same token in two places causes

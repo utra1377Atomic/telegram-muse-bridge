@@ -12,10 +12,20 @@ code, config, or the VM.
   free quota; it grants no Cloudflare account access. Revoke/rotate
   by changing the Worker secret and the daemon env value.
 - Model is forced server-side (`MODEL` var); client `model` is ignored.
-- Daily cap (`DAILY_CAP`, default 400/UTC day) and per-minute rate
-  limit (`RATE_PER_MIN`, default 20) in KV. KV counters are
-  approximate (eventual consistency) — a quota brake, not a ledger;
-  the daemon's own persistent cap stays primary.
+- Daily request cap (`DAILY_CAP`, default **150/UTC day**) and
+  per-minute cap (`RATE_PER_MIN`, default 20) in KV. KV is eventually
+  consistent and same-key writes are limited to one/second; counters
+  are a best-effort brake, **not an atomic ledger**. If KV throttles or
+  is unavailable, the Worker returns 503 without calling the model and
+  the bridge falls back to Muse. The daemon's persistent local cap stays
+  primary.
+- This is a request-count limit, not a Neuron/billing ceiling. Workers AI
+  currently documents a 10,000-Neuron daily free allocation. Above that,
+  a Paid Workers plan is billed; prompt/output size changes consumption.
+  No request-count cap can guarantee $0. Keep the Cloudflare account on
+  the Free plan and monitor usage if paid use is unacceptable.
+- The current model ID is `@cf/qwen/qwen3.8-27b`; verify the live model
+  catalog and price before deployment.
 - Input validation: ≤40 messages, roles system/user/assistant,
   ≤16000 chars/message, ≤64000 total, body ≤256 KiB, no streaming,
   `max_tokens` clamped to ≤4096. Model thinking is ON by default;

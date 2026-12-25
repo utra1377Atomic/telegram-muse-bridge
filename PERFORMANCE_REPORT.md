@@ -1,6 +1,6 @@
 # Performance Report — Fast Path
 
-Date: 2026-12-25. Branch: `feat/fast-path-zero-cost`.
+Date: 2026-12-25. Release candidate branch: `release/v1.2.0-rc.1`.
 
 ## Current path (Muse worker) — MEASURED
 
@@ -9,14 +9,20 @@ VM deployment: **~28 s** per message (dominated by hook poll
 interval + worker wake + model time; single-operator observation,
 not a controlled benchmark).
 
-## Fast path — NOT MEASURED
+## Fast path — smoke-tested once; NOT BENCHMARKED
 
-No provider API key was available during implementation, so
-**no fast-path latency number exists yet**. Any claim like "replies
-in ~2 s" would be fabricated. What is verified locally is only the
-mechanics: claim race vs the 5 s hook, fallback, cooldown, quota
-cap, fencing and cancel — against mock providers and a local HTTP
-server (`tests/test_fast_path.py`, 33 tests).
+The earlier deployment report records a successful Cloudflare Worker
+health check, wrong-secret rejection and one Persian completion: ~3.7 s
+through curl and ~2.7 s through the bridge adapter, using ~41.9 Neurons.
+These are inherited single-request smoke measurements, **not repeated
+independently in this release pass and not a controlled benchmark**.
+They do not establish median/p95 performance, sustained throughput or
+quality across representative prompts.
+
+The release candidate verifies adapter mechanics against mocked providers
+and a local HTTP server: eligibility/routing, claim fencing, fallback,
+cooldown, 429/timeout, cancellation and local quota state. Run the
+20-request protocol below before enabling automatic routing.
 
 Local model data point (2026-12-25 research): llama.cpp in the VM
 is fast, but the tested 0.5B model's Persian quality was poor;

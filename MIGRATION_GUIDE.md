@@ -1,22 +1,24 @@
 # Migration Guide — Enabling the Zero-Cost Fast Path
 
-The fast path is **off by default**; an existing `config.json`
+The optional fast path is **off by default**; an existing `config.json`
 without any `fast_path_*` fields stays valid and behaviour is
 unchanged (covered by tests). Code changes take effect only on
 daemon restart. Nothing here requires touching the hook.
 
 ## 1. Get a free key (pick one provider)
 
-- **Cloudflare Workers AI via Worker proxy (recommended, no API
-  token in the VM):** deploy `cloudflare-worker/` (see its README).
-  The Worker calls the model through the internal AI binding; the
-  daemon only holds a random shared secret for that Worker.
-  Model `@cf/qwen/qwen3.8-27b` (the earlier Qwen3-30B-A3B class was
-  deprecated/removed from the catalog, verified 2026-12-25).
-  Free allocation at research time: 10,000 Neurons/day
-  (UNVERIFIED — see [PROVIDER_COMPARISON.md](PROVIDER_COMPARISON.md)).
-  A Workers AI API token is **not** needed for this route and any
-  previously created one can be deleted.
+- **Cloudflare Workers AI via Worker proxy:** deploy
+  `cloudflare-worker/` (see its README). The Worker calls the model
+  through Cloudflare internal AI binding; the daemon holds only a
+  random Worker-specific shared secret, not a Cloudflare account token.
+  The current model ID is `@cf/qwen/qwen3.8-27b` (see the
+  [official model page](https://developers.cloudflare.com/workers-ai/models/qwen3.8-27b/)).
+  Cloudflare currently documents 10,000 Neurons/day as the free
+  Workers AI allocation; usage above that on a Paid Workers plan is
+  billed. Neuron cost varies with prompt/output, so the 150-request/day
+  sample cap is only a safety brake, not a billing guarantee. Keep the
+  account on the Workers Free plan and monitor usage if paid usage is
+  unacceptable. A Workers AI API token is not needed for this proxy.
 - **Cloudflare Workers AI direct (alternative):** dashboard → AI →
   Workers AI → create an API token with Workers AI permission; note
   your **Account ID** (part of the base URL). This puts a real
@@ -41,19 +43,18 @@ export FAST_PATH_API_KEY="<your key>"
   `fast_path_api_key` and friends), never in the hook script,
   never in git.
 - The variable must be present in the environment of the
-  **daemon process**. systemd: `EnvironmentFile=` (0600 file).
-  Windows Task Scheduler: set it in the task's environment /
-  user environment and restart the task.
-  Muse Secure VM: the hook spawns the daemon, so the key must be
-  in that spawn environment — the exact persistent mechanism is
-  **UNVERIFIED**; after restart check `daemon.log` for
-  `fast_path workers started` vs the `FAST_PATH_API_KEY is not
-  set` warning. If the warning appears, the fast path stays off
-  and the Muse path is untouched (fail-safe, by design).
-- In this VM everything runs as root, so the key is readable by
-  any same-identity process (`/proc/<pid>/environ`); see
-  [SECURITY_AUDIT.md](SECURITY_AUDIT.md). Use a dedicated,
-  revocable, quota-limited free key — nothing else.
+  **daemon process**. On POSIX the daemon also accepts a `.fast-path.env`
+  file next to the bridge, but only if it is a regular non-symlink file,
+  owned by the daemon UID and mode `0600` or stricter. Use `umask 077`
+  before creating it, then `chmod 600 .fast-path.env`.
+- On Windows, `.fast-path.env` is deliberately ignored; inject the key
+  into the daemon process through a protected launcher/task environment.
+  A regular user environment variable is plaintext in the user profile.
+- In Muse Secure VM the daemon and worker run as the same root identity;
+  the worker can still read the file or environment. This is not a secret
+  isolation boundary. Use only a dedicated, revocable, low-quota Worker
+  secret. If the key is absent or unsafe, Fast Path stays off and Muse
+  remains available.
 
 ## 3. Configure (start in manual routing)
 
@@ -70,7 +71,7 @@ Worker-proxy route:
 "fast_path_max_concurrency": 2,
 "fast_path_max_output_tokens": 1024,
 "fast_path_routing": "manual",
-"fast_path_daily_request_cap": 400
+"fast_path_daily_request_cap": 150
 ```
 
 Direct Cloudflare route instead uses `"fast_path_provider":
@@ -86,7 +87,7 @@ Direct Cloudflare route instead uses `"fast_path_provider":
 "fast_path_max_concurrency": 2,
 "fast_path_max_output_tokens": 1024,
 "fast_path_routing": "manual",
-"fast_path_daily_request_cap": 400
+"fast_path_daily_request_cap": 150
 ```
 
 Groq/OpenRouter may omit `fast_path_base_url` (preset default).

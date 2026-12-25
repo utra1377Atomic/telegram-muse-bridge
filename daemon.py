@@ -2746,11 +2746,17 @@ def _purge_pending_plaintext_media(req):
         if isinstance(item, dict) and isinstance(item.get("path"), str):
             candidates.append(Path(item["path"]))
     removed = 0
+    key = storage_crypto.load_key()
     for plain in candidates:
         encrypted = plain.with_name(plain.name + ".enc")
-        if encrypted.is_file() and plain.is_file():
-            plain.unlink(missing_ok=True)
-            removed += 1
+        if not plain.is_file():
+            continue
+        if not encrypted.is_file():
+            # Legacy plaintext from an older bridge version: migrate it
+            # before dropping the pending request's compatibility copy.
+            storage_crypto.seal_file(plain, encrypted, key, "queue-media")
+        plain.unlink(missing_ok=True)
+        removed += 1
     return removed
 
 

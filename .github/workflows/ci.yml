@@ -83,8 +83,28 @@ jobs:
         id: scan
         continue-on-error: true
         run: |
+          set +e
           docker run --rm -v "$GITHUB_WORKSPACE:/repo" zricethezav/gitleaks:v8.24.2 git --log-opts="--all" --redact --report-format json --report-path /repo/gitleaks-report.json /repo
-          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          rc=$?
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Sanitize report before artifact upload
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os
+          p = "gitleaks-report.json"
+          if os.path.exists(p):
+              with open(p, encoding="utf-8") as f:
+                  raw = json.load(f)
+              safe_keys = ("RuleID", "File", "Commit", "StartLine", "EndLine",
+                           "Author", "Date", "Fingerprint", "Tags")
+              safe = [{k: item.get(k) for k in safe_keys if k in item}
+                      for item in raw]
+              with open(p, "w", encoding="utf-8") as f:
+                  json.dump(safe, f, ensure_ascii=False, indent=2)
+          PY
 
       - name: Summarize findings without printing secret material
         if: always()
@@ -121,6 +141,8 @@ jobs:
           python - <<'PY'
           import json, os, sys
           p = "gitleaks-report.json"
+          if "${{ steps.scan.outputs.exit_code }}" != "0":
+              sys.exit("Gitleaks scanner failed; history scan is not verified.")
           if not os.path.exists(p):
               sys.exit("Gitleaks did not produce a report.")
           with open(p, encoding="utf-8") as f:

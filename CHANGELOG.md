@@ -11,7 +11,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased] - branch `feat/muse-secure-vm-runtime`
 
-Muse Secure VM deployment. Tests on this branch: **294** unittest
+Muse Secure VM deployment. Tests on this branch: **305** unittest
 (120 + 49 + 65 + 44 + 16 new `tests/test_muse_runtime.py`) + 38 offline
 checks. Final branch [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115) (head `aab82e7`) passed
 all 9 jobs (history: run #29 failed the 3 Windows jobs on the WSL
@@ -69,7 +69,7 @@ nor at-least-once (transient retry, ambiguous park for operator).
 - `hook_interval_seconds` is display-only in the Muse deployment; the
   hook's `poll_interval_secs` is authoritative.
 - README/README.fa/INSTALL/SECURITY/RECOVERY_GUIDE/ARCHITECTURE/
-  TEST_REPORT/BUG_LEDGER updated for the Muse path and 294 tests.
+  TEST_REPORT/BUG_LEDGER updated for the Muse path and 305 tests.
 
 ## [1.1.0] - 2026-12-25
 

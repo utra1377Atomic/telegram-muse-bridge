@@ -44,45 +44,9 @@ class _FatalExit(SystemExit):
 
 BRIDGE = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("BRIDGE_CONFIG", BRIDGE / "config.json"))
-DEFAULTS = {
-    "allowed_user_ids": [], "allowed_chat_ids": [],
-    "bot_token": "", "queue_dir": "./queue",
-    "history_limit": 4, "history_char_cap": 600,
-    "thinking_text": "thinking...", "rich_rtl": False,
-    "attachment_root": "outbox",
-    "max_download_mb": 20, "max_upload_mb": 50,
-    "max_workers": 2, "lease_seconds": 300, "hook_interval_seconds": 5,
-    "history_max_total_chars": 20000, "history_retention_days": 30,
-    "media_retention_days": 7, "failed_retention_days": 7,
-    "album_debounce_ms": 1200, "album_max_items": 10,
-    "edited_message_mode": "ignore", "inline_mode": "disabled",
-    "inline_answer_timeout_seconds": 8,
-    "streaming_enabled": True, "draft_can_stop": True,
-    "store_raw_updates": False,
-    # Transient delivery failures (Telegram 5xx, DNS/refused/unreachable
-    # before the request could be sent) retry with backoff+jitter up to
-    # this many attempts / this long, instead of dying at the generic
-    # 8-attempt cap during an internet outage.
-    "delivery_transient_max_attempts": 60,
-    "delivery_transient_max_seconds": 86400,
-    # Hardlinked attachments are refused by default (a hardlink can
-    # alias config/state into the outbox); opt in only if you really
-    # share files into the outbox via hardlinks. Hardlinks to bridge
-    # state/config are refused regardless.
-    "allow_hardlinked_attachments": False,
-    # Optional https URL of your Telegram game; callback queries with
-    # game_short_name are answered with this URL (answerCallbackQuery
-    # url). Empty = games are answered "not configured", never queued.
-    "game_url": "",
-    "bot_commands": [
-        {"command": "start", "description": "Start"},
-        {"command": "help", "description": "Help"},
-        {"command": "status", "description": "Bridge status"},
-        {"command": "cancel", "description": "Cancel queue"},
-        {"command": "rich", "description": "Render text as Rich"}],
-}
-KNOWN_CONFIG_KEYS = set(DEFAULTS)
-_TOKEN_RE = re.compile(r"\d+:[\w-]{30,}")
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bridge_config import DEFAULTS, KNOWN_CONFIG_KEYS, TOKEN_RE as _TOKEN_RE, config_errors, merged_config
 # File-queue protocol version, stamped into every request and wake
 # payload. Replies/outbound may carry it; a higher version is parked
 # (this daemon cannot know its semantics), a missing one is legacy v1.
@@ -144,73 +108,16 @@ def load_config(path=CONFIG_PATH):
         if unknown:
             print(f"WARNING: unknown config keys ignored: {unknown}",
                   file=sys.stderr, flush=True)
-        cfg.update({k: v for k, v in data.items() if k in KNOWN_CONFIG_KEYS})
+        cfg = merged_config(data)
     cfg["bot_token"] = os.environ.get("TELEGRAM_BOT_TOKEN") or cfg.get("bot_token") or ""
     return cfg
 
 
 def validate_config(cfg):
-    """Loud startup validation; exits with every problem listed."""
-    errs = []
-    tok = cfg.get("bot_token")
-    if not isinstance(tok, str) or not _TOKEN_RE.fullmatch(tok or ""):
-        errs.append("bot_token missing/placeholder/malformed: set a real token "
-                    "via TELEGRAM_BOT_TOKEN env (preferred) or config bot_token, "
-                    "format '<digits>:<30+ chars>'")
-    for key in ("allowed_user_ids", "allowed_chat_ids"):
-        v = cfg.get(key)
-        if not isinstance(v, list) or any(
-                not isinstance(x, int) or isinstance(x, bool) for x in v):
-            errs.append(f"{key} must be a list of integer ids "
-                        f"(numeric strings like \"123\" are rejected; use 123)")
-    if isinstance(cfg.get("allowed_user_ids"), list) and not cfg["allowed_user_ids"]:
-        errs.append("allowed_user_ids must be non-empty (your numeric Telegram user id)")
-    for key in ("queue_dir", "thinking_text", "attachment_root"):
-        if not isinstance(cfg.get(key), str) or not cfg[key].strip():
-            errs.append(f"{key} must be a non-empty string")
-    for key, lo in (("history_limit", 0), ("history_char_cap", 0),
-                    ("max_download_mb", 1), ("max_upload_mb", 1)):
-        v = cfg.get(key)
-        if not isinstance(v, int) or isinstance(v, bool) or v < lo:
-            errs.append(f"{key} must be an integer >= {lo}")
-    for key in ("rich_rtl",):
-        if not isinstance(cfg.get(key), bool):
-            errs.append(f"{key} must be true or false")
-    for key, lo, hi in (("max_workers",1,32),("lease_seconds",60,86400),
-                        ("hook_interval_seconds",1,3600),
-                        ("history_max_total_chars",0,10_000_000),
-                        ("history_retention_days",0,3650),
-                        ("media_retention_days",0,3650),
-                        ("failed_retention_days",0,3650),
-                        ("album_debounce_ms",0,60000),
-                        ("album_max_items",1,50),
-                        ("delivery_transient_max_attempts",1,1000),
-                        ("delivery_transient_max_seconds",60,604800),
-                        ("inline_answer_timeout_seconds",1,60)):
-        v=cfg.get(key)
-        if not isinstance(v,int) or isinstance(v,bool) or not (lo<=v<=hi):
-            errs.append(f"{key} must be an integer {lo}-{hi}")
-    if cfg.get("edited_message_mode") not in ("ignore","queue"):
-        errs.append("edited_message_mode must be 'ignore' or 'queue'")
-    if cfg.get("inline_mode") not in ("echo","queue","disabled"):
-        errs.append("inline_mode must be 'echo', 'queue' or 'disabled'")
-    for key in ("streaming_enabled","draft_can_stop","store_raw_updates",
-                "allow_hardlinked_attachments"):
-        if not isinstance(cfg.get(key), bool):
-            errs.append(f"{key} must be true or false")
-    gu = cfg.get("game_url")
-    if not isinstance(gu, str) or (gu and not (
-            gu.startswith("https://") and len(gu) <= 2048
-            and not any(c.isspace() or ord(c) < 0x20 for c in gu))):
-        errs.append("game_url must be empty or an https:// URL")
-    bc = cfg.get("bot_commands")
-    if not isinstance(bc, list) or any(
-            not isinstance(c, dict)
-            or not re.fullmatch(r"[a-z0-9_]{1,32}", str(c.get("command", "")))
-            or not isinstance(c.get("description"), str)
-            or not (1 <= len(c["description"]) <= 256) for c in bc):
-        errs.append("bot_commands must be a list of {command: [a-z0-9_]{1,32}, "
-                    "description: 1-256 chars}")
+    """Loud startup validation; exits with every problem listed.
+    Rules live in bridge_config.config_errors, shared with the hook
+    load/check paths and the installer (Finding B)."""
+    errs = config_errors(cfg)
     if errs:
         raise SystemExit("FATAL: invalid bridge config:\n- " + "\n- ".join(errs))
     return cfg
@@ -455,7 +362,7 @@ def _scrub_payload(value):
     if isinstance(value, str):
         return scrub(value)
     if isinstance(value, dict):
-        return {k: _scrub_payload(v) for k, v in value.items()}
+        return {scrub(str(k)): _scrub_payload(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_scrub_payload(v) for v in value]
     return value
@@ -1356,9 +1263,13 @@ def send_file(chat_id, kind, file_path, caption=None, thread=None,
              "audio": "audio", "animation": "animation",
              "sticker": "sticker", "video_note": "video_note"}.get(kind, "document")
     boundary = uuid.uuid4().hex
-    safe_name = re.sub(r'[^\w.\- ]', "_", p.name).strip() or "file"
+    safe_name = re.sub(r'[^\w.\- ]', "_", scrub(p.name)).strip() or "file"
     parts = []
     def add(name, value):
+        # Central outbound scrubbing covers multipart text fields too
+        # (caption, ids, parse_mode, ...), not only JSON payloads:
+        # a caption must not exfiltrate the bot token (Finding A).
+        value = scrub(str(value))
         parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
                      f'name="{name}"\r\n\r\n{value}\r\n'.encode())
     add("chat_id", str(chat_id))
@@ -4124,6 +4035,21 @@ def deliver_reply(path):
         _park_failed(path, rid, str(e))
         (QUEUE / "requests" / f"{rid}.json").unlink(missing_ok=True)
         (QUEUE / "claims" / f"{rid}.claim").unlink(missing_ok=True)
+        return False
+    # Claim fencing: a reply must carry the generation token of the
+    # current claim. A stale worker whose lease expired and was
+    # reclaimed cannot publish over the new owner. Legacy replies
+    # with no claim file (or a pre-fencing claim) are accepted.
+    _claim_path = QUEUE / "claims" / f"{rid}.claim"
+    try:
+        _claim_body = _claim_path.read_text().strip().split()
+    except Exception:
+        _claim_body = []
+    _claim_token = _claim_body[1] if len(_claim_body) > 1 else None
+    if _claim_token and reply.get("claim_token") != _claim_token:
+        _park_failed(path, rid, "stale worker reply: claim_token does "
+                                "not match current claim generation; "
+                                "parked, not delivered")
         return False
     if req.get("kind") == "inline_query":
         payload = req.get("payload") or {}

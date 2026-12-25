@@ -1,0 +1,75 @@
+# Security Audit — Telegram–Muse Bridge (remediation pass)
+
+Date: 2026-12-25. Branch: `feat/muse-secure-vm-runtime`.
+Baseline verified before changes: HEAD `1f53123` (GitHub `8a33c70`),
+294 unittest + 38 offline PASS on Linux; branch CI run #31 attempt 2
+and run #32 green (9 jobs). Production bot `@utra_muse_bot` untouched;
+no real token requested or used; no Test Bot available, so live
+Telegram E2E is NOT VERIFIED.
+
+## Threat model
+
+Assets: bot token, Telegram messages/attachments, allowlists, queue,
+worker requests/responses, outbox, history, config + backups, logs.
+Attackers: unauthorized Telegram user; authorized user or forwarded/
+media content carrying prompt injection; malicious filenames/links;
+replay/duplicate claim; crash between claim/delivery; another process
+under the same OS identity; network timeout after remote success;
+malformed queue/config causing misleading health.
+Prompt instructions are NOT security controls.
+
+## Same-UID / token isolation assessment (decisive)
+
+Measured in this Secure VM (2026-12-25): the agent/worker shell runs
+as `uid=0(root)`; no non-system user exists except `nobody`;
+`/proc` is mounted without `hidepid`; `bwrap`/`systemd-run` binaries
+exist but a root worker with arbitrary shell can read any file,
+inspect any process, and undo any sandbox the daemon sets up.
+Therefore **no technically enforceable isolation between Worker and
+bot token exists in this environment**: `config.json` 0600 / dir 0700
+does not protect against the same (root) identity. Moving/encrypting
+the token with a worker-readable key would be cosmetic and was not
+done. Residual risk accepted only for a dedicated throwaway bot;
+never the production token, never sensitive data through this bot,
+outbox kept free of confidential files. **Security score cap 6/10
+applies** (see FINAL_ENGINEERING_ASSESSMENT.md).
+
+## Findings fixed this pass
+
+- A (P1) Multipart caption/filename/metadata bypassed JSON scrubbing.
+  Fixed: every multipart text field and the filename pass the central
+  `scrub()` in `send_file`; JSON dict keys scrubbed too. Binary bytes
+  untouched. Tests MUSE-REG-009/010 capture actual request bytes.
+- B (P2) Inconsistent config validation. Fixed: single authoritative
+  `bridge_config.py` (`DEFAULTS`, `merged_config`, `config_errors`)
+  used by daemon, hook load, hook `--check`, installer check.
+  MUSE-REG-011.
+- C (P2) Hook dry-run mutated state (mkdir, truncated last-error.txt,
+  `__pycache__`). Fixed: dry-run branch before any mutation,
+  diagnostics in memory, `PYTHONDONTWRITEBYTECODE=1`.
+  MUSE-REG-012/013 snapshot-compare success and failure.
+- D (P1 conditional) Installer backup preserved readable modes.
+  Fixed: `umask 077`, bridge dir 0700 before backup, `install -m 600`
+  backups, mode verification, fail-closed chmod, bounded rotation
+  (5), pre-existing backups locked down. MUSE-REG-014/015.
+- E (P2 docs) Stale CI status in BUG_LEDGER and elsewhere corrected;
+  counts unified at 305 tests.
+- Queue fencing: claim files carry a generation token; instruction
+  gives it to the worker; a reply without the current token is
+  parked, never delivered (stale-worker publication prevented).
+  MUSE-REG-016/017/018.
+- Hook error branch no longer maps errors to silent idle: rate-limited
+  error wake (1/30min), stamp written only on actual wake.
+  MUSE-REG-019. Outbox traversal/symlink denial MUSE-REG-020;
+  ambiguous delivery parked, never auto-retried MUSE-REG-021.
+
+## Residual risks
+
+Same-root worker token/workspace access (cap above); prompt injection
+mitigated only by allowlist, trust marking, scrubbing, attachment
+denylist — not eliminated; delivery neither exactly-once nor
+at-least-once (ambiguous outcomes parked for operator); real Muse
+wake, Telegram E2E, PC-off, VM restart NOT VERIFIED; Windows/macOS
+runtime beyond CI NOT VERIFIED; queue TTL still deferred (retention
+for failed/media/history exists; unresolved requests never deleted
+by cleanup).

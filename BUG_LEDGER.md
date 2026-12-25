@@ -60,9 +60,8 @@ Full root-cause / reproduction / impact analysis per item:
 ## Muse Secure VM register (branch `feat/muse-secure-vm-runtime`)
 
 Regression items MUSE-REG-001…008, covered by
-`tests/test_muse_runtime.py` (16 tests; branch total **294** unittest +
-38 offline). Branch CI has **not run yet** — CI #22/#23 green cover the
-pre-branch tree. Runtime-probe evidence (Secure VM, 2026-12-25) and the
+`tests/test_muse_runtime.py` (16 tests; branch total **305** unittest +
+38 offline). Branch CI run #31 attempt 2 and run #32 green (9 jobs each); remediation pass added MUSE-REG-009…021 (305 tests). Runtime-probe evidence (Secure VM, 2026-12-25) and the
 four-level matrix: [MUSE_TEST_MATRIX.md](MUSE_TEST_MATRIX.md). Real
 worker wake, live Telegram end-to-end, PC-off operation, logout/sleep,
 24/7 and VM-restart recovery remain NOT TESTED/UNVERIFIED; secret
@@ -86,9 +85,11 @@ same-user worker can read it — accepted limitation,
 - A–U: 21 items — 20 Verified/Fixed in code+docs, 1 Deferred by design (N).
 - Deferred register: D-1…D-8 above (D-5…D-8 are verification gaps, not
   code gaps; they must not be reported as PASS).
-- Tests: **294** on branch `feat/muse-secure-vm-runtime` (120 baseline +
+- Tests: **305** on branch `feat/muse-secure-vm-runtime` (120 baseline +
   49 input/recovery + 65 output/security + 44 supervisor/update/status +
   16 Muse runtime, MUSE-REG-001…008) and `test_offline.py` **ALL PASS**
   (38 checks), all with a mocked Telegram API. Final branch [CI run #31, attempt 2](https://github.com/utra1377Atomic/telegram-muse-bridge/actions/runs/51766640115)
   (head `aab82e7`) passed all 9 jobs; CI #22/#23 green are pre-branch
   evidence and main CI #24 passed all 9 jobs.
+
+- Remediation pass (2026-12-25): Findings A–E fixed and regression-tested; see SECURITY_AUDIT.md / REMEDIATION_REPORT.md / FINAL_ENGINEERING_ASSESSMENT.md. Same-root worker token access remains an accepted, score-capping limitation.

@@ -378,7 +378,7 @@ it yourself, never use the production bot/token for experiments:
 API entirely and need no network or real token:
 
 ```bash
-python3 -m unittest discover -s tests   # 294 tests on this branch
+python3 -m unittest discover -s tests   # 305 tests on this branch
                                         # (278 pre-branch + 16 Muse runtime)
 python3 tests/test_offline.py           # 38 checks, ALL PASS expected
 ```

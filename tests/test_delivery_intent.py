@@ -263,6 +263,24 @@ class DeliveryIntentTests(unittest.TestCase):
         with self.assertRaises(storage_crypto.StorageKeyMismatch):
             delivery_intent.rotate_key(key1, bytes([9]) * 32)
 
+    def test_journal_key_rotation_interruption_preserves_old_file(self):
+        key1 = bytes(range(32))
+        key2 = bytes(reversed(range(32)))
+        with mock.patch.dict(os.environ, {
+                storage_crypto.KEY_ENV: base64.b64encode(key1).decode()}):
+            delivery_intent.configure(self.journal, encrypt=True)
+            with delivery_intent.scope("reply:rotate-crash"):
+                delivery_intent.call("sendMessage", {"text": "x"}, None,
+                                     lambda: {"ok": True})
+        original = self.journal.read_bytes()
+        with mock.patch.object(delivery_intent.os, "replace",
+                               side_effect=OSError("simulated replace failure")):
+            with self.assertRaises(OSError):
+                delivery_intent.rotate_key(key1, key2)
+        self.assertEqual(self.journal.read_bytes(), original)
+        self.assertEqual(list(self.journal.parent.glob(
+            ".delivery-intents.rotate.*.tmp")), [])
+
     def test_draft_prepared_intent_resumes_after_restart_with_stable_key(self):
         sent = []
 

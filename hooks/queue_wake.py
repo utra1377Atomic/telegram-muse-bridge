@@ -83,7 +83,11 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from bridge_config import config_errors, merged_config  # noqa: E402
 
 if os.name == "nt":
     import msvcrt
@@ -251,29 +255,19 @@ def load_bridge(bridge_dir, config_path=None):
         raise BridgeError("config.json must contain a JSON object; "
                           "nothing claimed")
 
-    allowed = cfg.get("allowed_user_ids")
-    if not isinstance(allowed, list) or not allowed or any(
-            not isinstance(i, int) or isinstance(i, bool) for i in allowed):
-        raise BridgeError(
-            "allowed_user_ids must be a non-empty list of integer Telegram "
-            "user ids (JSON numbers, not strings); nothing claimed")
-    allowed_chats = cfg.get("allowed_chat_ids", [])
-    if not isinstance(allowed_chats, list) or any(
-            not isinstance(i, int) or isinstance(i, bool)
-            for i in allowed_chats):
-        raise BridgeError(
-            "allowed_chat_ids must be a list of integer chat ids; "
-            "nothing claimed")
-
-    # Token: presence/shape validation only. The value is never stored
-    # in the returned dict, printed, or logged.
-    token = os.environ.get("TELEGRAM_BOT_TOKEN") or cfg.get("bot_token") or ""
-    if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token):
-        raise BridgeError(
-            "no valid bot token - set TELEGRAM_BOT_TOKEN in the hook/daemon "
-            "environment (preferred) or replace the placeholder bot_token "
-            "in config.json; nothing claimed")
-    del token
+    # One authoritative validator for daemon, hook load, hook
+    # --check and installer (Finding B). Token from env wins, as in
+    # daemon.load_config; the value is never stored or printed.
+    merged = merged_config(cfg)
+    merged["bot_token"] = os.environ.get("TELEGRAM_BOT_TOKEN") \
+        or merged.get("bot_token") or ""
+    errs = config_errors(merged)
+    if errs:
+        raise BridgeError("invalid config.json: " + "; ".join(errs)
+                          + "; nothing claimed")
+    allowed = merged["allowed_user_ids"]
+    allowed_chats = merged["allowed_chat_ids"]
+    cfg = merged
     # The returned config must not carry the secret either (callers
     # log/serialize info dicts); the daemon re-reads config.json or
     # inherits TELEGRAM_BOT_TOKEN itself.
@@ -961,7 +955,7 @@ def _claim_once(info, max_workers, lease):
             except OSError as exc:
                 raise BridgeError(f"cannot create claim for {rid}: {exc}")
             try:
-                os.write(fd, f"{int(now)}\n".encode("ascii"))
+                os.write(fd, f"{int(now)} {uuid.uuid4().hex}\n".encode("ascii"))
             finally:
                 os.close(fd)
             claimed_ids.append(rid)
@@ -979,8 +973,14 @@ def build_instruction(info, ids, lease):
     queue = info["queue"]
     bridge = info["bridge"]
     claims = ", ".join(str(queue / "claims" / f"{rid}.claim") for rid in ids)
+    def _claim_token(rid):
+        try:
+            parts = (queue / "claims" / f"{rid}.claim").read_text().split()
+            return parts[1] if len(parts) > 1 else ""
+        except Exception:
+            return ""
     per_id = "; ".join(
-        f"{rid}: request {queue / 'requests' / (rid + '.json')}, "
+        f"{rid} (claim_token {_claim_token(rid)}): request {queue / 'requests' / (rid + '.json')}, "
         f"reply {queue / 'replies' / (rid + '.json')}, "
         f"draft {queue / 'drafts' / (rid + '.json')}, "
         f"claim {queue / 'claims' / (rid + '.claim')}"
@@ -1063,15 +1063,13 @@ def check_bridge(bridge_dir, config_path=None):
         raise BridgeError(f"config.json is not valid JSON ({exc})")
     if not isinstance(cfg, dict):
         raise BridgeError("config.json must contain a JSON object")
-    allowed = cfg.get("allowed_user_ids")
-    if not isinstance(allowed, list) or not allowed or any(
-            not isinstance(i, int) or isinstance(i, bool) for i in allowed):
-        raise BridgeError("allowed_user_ids must be a non-empty list of "
-                          "integer Telegram user ids")
-    token = os.environ.get("TELEGRAM_BOT_TOKEN") or cfg.get("bot_token") or ""
-    if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token):
-        raise BridgeError("no valid bot token configured")
-    del token
+    merged = merged_config(cfg)
+    merged["bot_token"] = os.environ.get("TELEGRAM_BOT_TOKEN") \
+        or merged.get("bot_token") or ""
+    errs = config_errors(merged)
+    if errs:
+        raise BridgeError("invalid config.json: " + "; ".join(errs))
+    cfg = merged
     queue_raw = cfg.get("queue_dir")
     queue = Path(queue_raw).expanduser() \
         if isinstance(queue_raw, str) and queue_raw.strip() \

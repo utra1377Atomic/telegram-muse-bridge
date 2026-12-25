@@ -139,6 +139,7 @@ def config_errors(cfg):
                         ("album_max_items", 1, 50),
                         ("delivery_transient_max_attempts", 1, 1000),
                         ("delivery_transient_max_seconds", 60, 604800),
+                        ("delivery_intent_retention_days", 1, 3650),
                         ("inline_answer_timeout_seconds", 1, 60)):
         v = cfg.get(key)
         if not isinstance(v, int) or isinstance(v, bool) \

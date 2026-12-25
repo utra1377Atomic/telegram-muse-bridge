@@ -18,21 +18,25 @@ under the same OS identity; network timeout after remote success;
 malformed queue/config causing misleading health.
 Prompt instructions are NOT security controls.
 
-## Same-UID / token isolation assessment (decisive)
+## Same-UID / token isolation assessment (historical direct-token mode; superseded for the supplied live topology)
 
 Measured in this Secure VM (2026-12-25): the agent/worker shell runs
 as `uid=0(root)`; no non-system user exists except `nobody`;
 `/proc` is mounted without `hidepid`; `bwrap`/`systemd-run` binaries
 exist but a root worker with arbitrary shell can read any file,
 inspect any process, and undo any sandbox the daemon sets up.
-Therefore **no technically enforceable isolation between Worker and
-bot token exists in this environment**: `config.json` 0600 / dir 0700
-does not protect against the same (root) identity. Moving/encrypting
-the token with a worker-readable key would be cosmetic and was not
-done. Residual risk accepted only for a dedicated throwaway bot;
-never the production token, never sensitive data through this bot,
-outbox kept free of confidential files. **Security score cap 6/10
-applies** (see FINAL_ENGINEERING_ASSESSMENT.md).
+That measurement still means there is **no enforceable same-UID isolation
+for files and daemon environment variables**. However, the operator has
+now supplied the operational Worker source and reports that the real
+`TELEGRAM_BOT_TOKEN` is a Cloudflare Worker Secret, not present in the
+VM. Therefore the old conclusion that the same-root Muse process can
+read the bot token from `config.json` is **historical and does not
+describe the supplied live topology**. A same-root process can still
+read the daemon's two shared secrets and all plaintext queue/history/
+media files. The old 6/10 cap is not carried forward as a score for the
+new topology; current overall security remains **unverified** until
+the supplied live Worker is replaced by the reviewed PR Worker and
+runtime abuse tests pass.
 
 ## Findings fixed this pass
 
@@ -65,14 +69,14 @@ applies** (see FINAL_ENGINEERING_ASSESSMENT.md).
 
 ## Residual risks
 
-Same-root worker token/workspace access (cap above); prompt injection
-mitigated only by allowlist, trust marking, scrubbing, attachment
-denylist — not eliminated; delivery neither exactly-once nor
-at-least-once (ambiguous outcomes parked for operator); real Muse
-wake, Telegram E2E, PC-off, VM restart NOT VERIFIED; Windows/macOS
-runtime beyond CI NOT VERIFIED; queue TTL still deferred (retention
-for failed/media/history exists; unresolved requests never deleted
-by cleanup).
+Same-root access to the daemon's shared secrets and plaintext
+workspace remains; prompt injection is mitigated by scoped Worker
+capabilities and the existing allowlist/trust/scrubbing chain, but is
+not eliminated; delivery is neither exactly-once nor at-least-once
+(the Telegram send/receipt crash window remains); real Muse wake,
+Telegram E2E, PC-off, VM restart NOT VERIFIED; Windows/macOS runtime
+beyond CI NOT VERIFIED; local at-rest encryption and crash-injection
+delivery tests remain open.
 
 
 ## Addendum — zero-cost fast path (2026-12-25, branch `feat/fast-path-zero-cost`)
@@ -84,12 +88,11 @@ by cleanup).
   message content), and redirects are refused so the Authorization
   header cannot be forwarded. Base URL must be https (http only for
   provider `local` on localhost), without credentials/fragment.
-- **Root/env risk (unchanged cap):** the daemon runs as uid=0 in
-  this VM, so the env key is readable by any same-identity process
-  (e.g. `/proc/<pid>/environ`) exactly like the bot token in
-  config.json. No enforceable isolation exists; the 6/10 security
-  cap stands. Mitigation is scope: a dedicated, revocable,
-  free-quota key whose compromise costs quota, not money or data.
+- **Root/env risk:** the daemon runs as uid=0 in this VM, so a
+  same-identity process can read the fast-path shared secret (for
+  example via process environment inspection). This does not grant
+  the Telegram bot token or Cloudflare account access; it grants only
+  the capped AI inference endpoint. This remains a same-UID residual.
 - **Data egress:** eligible request text + per-chat/thread history
   are sent to the chosen provider (except `local`). Eligibility is
   operator-only plain text; media, forwards, replies, instructions
@@ -107,26 +110,55 @@ by cleanup).
   valid (regression-tested). Live provider behaviour NOT TESTED
   (no key); mock + local-HTTP tests only.
 
-## Addendum — Worker proxy, no Cloudflare token in the VM (2026-12-25)
+## Addendum — supplied single Worker and PR hardening (2026-12-25)
 
-- **Design:** `cloudflare-worker/` (`telegram-bridge-ai`) exposes
-  OpenAI-compatible `POST /v1/chat/completions` and calls
-  `@cf/qwen/qwen3.8-27b` through the internal Workers AI binding
-  (`env.AI`). No Cloudflare API token exists in code, config, the VM,
-  or reports. The earlier Qwen3-30B-A3B candidate was deprecated and
-  absent from the live catalog (verified via the account models API
-  2026-12-25); qwen3.8-27b is its catalog successor.
-- **Daemon credential:** only a random shared secret for this one
-  Worker (`FAST_PATH_API_KEY` env). Same-root readability in the VM
-  is unchanged, but compromise now costs only this Worker's capped
-  free quota — no account access. Rotate by changing the Worker
-  secret + daemon env; revoke by deleting the Worker/secret.
-- **Worker-side brakes:** constant-time secret comparison, forced
-  server-side model, daily cap (400/UTC day) + per-minute rate limit
-  (20) in KV (approximate counters; daemon cap stays primary),
-  input size/role validation, `max_tokens` ≤1024, no streaming.
-- **Logging:** message content is never logged by the Worker;
-  errors never echo content or secrets. Request text still leaves
-  the VM to Cloudflare Workers AI (data-egress note above stands).
-- The previously created Workers AI API token is unnecessary under
-  this design and should be deleted in the dashboard.
+### Supplied operational source: `d2f19ea`
+
+The operator supplied `cloudflare-worker/worker.js` at
+`feat/fast-path-zero-cost:d2f19ea` and reported the VM daemon as
+`f9c1725`, content-identical to the uploaded `daemon.py`. The real
+Telegram bot token is held as a Cloudflare Worker Secret; the VM has
+no reported bot token or Cloudflare API token. The Worker uses the
+internal Workers AI binding for `/ai/v1` and proxies Telegram through
+`/tg`.
+
+The supplied live Worker source has a critical residual: its Telegram
+shared secret is carried in the URL path, there is no HMAC/nonce
+verification, no explicit Telegram method allowlist and no Worker-side
+user/chat allowlist. A same-UID process that reads `TG_SHARED_SECRET`
+can therefore exercise broad Bot API proxy authority. The bot token
+itself remains outside the VM, but the shared secret is a powerful
+capability. This is a source review; the live VM process and deployed
+Worker were not independently queried.
+
+### PR branch replacement (not deployed)
+
+The PR branch selectively integrates the supplied topology and
+replaces the old proxy protocol with:
+- `AI_SHARED_SECRET`: only the AI chat-completion route, forced
+  server-side model, bounded message/body/output sizes, atomic
+  per-minute and daily quota state.
+- `TG_SHARED_SECRET`: signed Authorization header with timestamp,
+  HMAC-SHA256 and one-use nonce; no secret in URL.
+- explicit Bot API method allowlist; `TG_ALLOWED_USER_IDS` and
+  `TG_ALLOWED_CHAT_IDS`; filtered updates with update-id-only
+  placeholders; cursor jump guard; observed file/query/join
+  capabilities; scoped source/destination chats.
+- a SQLite-backed Durable Object for atomic replay, quota, cursor and
+  capability state; no per-request KV write dependency.
+- the actual `TELEGRAM_BOT_TOKEN` remains only in the Worker Secret.
+
+The PR Worker is not deployed. The old live Worker remains broad until
+the operator approves a coordinated Worker + daemon upgrade; the new
+daemon signature protocol is not wire-compatible with the old path
+secret route. Same-UID access to the two daemon shared secrets remains
+a residual even after the PR Worker restrictions.
+
+### Current evidence boundary
+
+Worker tests and Python proxy regressions run in CI, but live Telegram/
+Cloudflare E2E, actual Durable Object runtime acceptance, prompt-
+injection abuse tests against Muse, local queue/history/media
+encryption and crash-injection delivery tests remain unverified.
+Do not assign an overall security score above 9.5 (or claim release
+readiness) from source review alone.

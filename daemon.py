@@ -14,7 +14,7 @@ Token is injected via TELEGRAM_BOT_TOKEN (preferred, from a secret store)
 or config.json. It is never logged.
 Idle cost is zero agent tokens: no AI API is called by this daemon.
 """
-import hashlib, html, json, os, queue as _queue_mod, random, re, stat, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+import hashlib, hmac, html, json, os, queue as _queue_mod, random, re, stat, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -215,7 +215,10 @@ try:
         os.chmod(ATTACHMENT_ROOT, 0o700)
 except Exception:
     pass
-TOKEN = CFG["bot_token"] if isinstance(CFG.get("bot_token"), str) else ""
+API_BASE = (CFG.get("telegram_api_base") or "https://api.telegram.org").rstrip("/")
+PROXY_MODE = API_BASE != "https://api.telegram.org"
+TOKEN = ((os.environ.get("TELEGRAM_PROXY_SECRET") or "") if PROXY_MODE
+         else (CFG["bot_token"] if isinstance(CFG.get("bot_token"), str) else ""))
 LOG_PATH = BRIDGE / "daemon.log"
 STATUS_PATH = BRIDGE / "status.json"
 CANCELLED_PATH = BRIDGE / "cancelled.json"
@@ -251,9 +254,10 @@ def scrub(text):
     t = str(text)
     if TOKEN:
         t = t.replace(TOKEN, "<redacted>").replace(f"bot{TOKEN}", "bot<redacted>")
-    _fp_key = os.environ.get("FAST_PATH_API_KEY") or ""
-    if _fp_key:
-        t = t.replace(_fp_key, "<redacted>")
+    for _secret_name in ("FAST_PATH_API_KEY", "TELEGRAM_PROXY_SECRET"):
+        _secret = os.environ.get(_secret_name) or ""
+        if _secret:
+            t = t.replace(_secret, "<redacted>")
     t = re.sub(r"bot\d{5,}:[\w-]{20,}", "bot<redacted>", t)
     # A bare bot token of ANY bot (not only ours, not only bot-prefixed).
     t = re.sub(r"\b\d{5,}:[\w-]{30,}\b", "<redacted>", t)
@@ -428,17 +432,40 @@ def _scrub_payload(value):
     return value
 
 
+def _telegram_proxy_headers(method, path):
+    """Short-lived signed proxy request. Secret never appears in URL.
+    KV nonce replay protection is best-effort (KV is not linearizable)."""
+    ts = str(int(time.time()))
+    nonce = uuid.uuid4().hex
+    canonical = "\\n".join((ts, nonce, method, path))
+    signature = hmac.new(TOKEN.encode(), canonical.encode(),
+                         hashlib.sha256).hexdigest()
+    return {
+        "Authorization": f"Bearer {TOKEN}",
+        "X-Bridge-Timestamp": ts,
+        "X-Bridge-Nonce": nonce,
+        "X-Bridge-Signature": signature,
+        "User-Agent": "telegram-muse-bridge/daemon",
+    }
+
+
 def api(method, payload=None, timeout=35, multipart=None):
-    url = f"https://api.telegram.org/bot{TOKEN}/{method}"
+    if PROXY_MODE:
+        url = f"{API_BASE}/api/{method}"
+        headers = _telegram_proxy_headers("POST", urllib.parse.urlsplit(url).path)
+    else:
+        url = f"{API_BASE}/bot{TOKEN}/{method}"
+        headers = {"User-Agent": "telegram-muse-bridge/daemon"}
     if payload is not None:
         payload = _scrub_payload(payload)
     if multipart:
         data, ctype = multipart
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": ctype})
+        headers["Content-Type"] = ctype
+        req = urllib.request.Request(url, data=data, headers=headers)
     else:
         data = json.dumps(payload or {}).encode()
-        req = urllib.request.Request(url, data=data,
-                                     headers={"Content-Type": "application/json"})
+        headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers)
     try:
         with _OPENER.open(req, timeout=timeout) as r:
             body = r.read(_API_MAX_BYTES + 1)
@@ -2475,7 +2502,13 @@ def _download_media_unreserved(msg, rid):
         if ext not in _MEDIA_EXTS:
             ext = ".bin"
         dest = QUEUE / "media" / f"{rid}{ext}"
-        url = f"https://api.telegram.org/file/bot{TOKEN}/{fp}"
+        if PROXY_MODE:
+            url = f"{API_BASE}/file/{fp}"
+            dl_headers = _telegram_proxy_headers(
+                "GET", urllib.parse.urlsplit(url).path)
+        else:
+            url = f"{API_BASE}/file/bot{TOKEN}/{fp}"
+            dl_headers = {"User-Agent": "telegram-muse-bridge/daemon"}
         total = 0
         # Stream to a tmp file in the SAME directory, fsync, then
         # os.replace: a crash mid-download never leaves a partial file
@@ -2486,7 +2519,8 @@ def _download_media_unreserved(msg, rid):
             if remaining <= 0:
                 return {"kind": kind, "file_id": fid,
                         "error": "media download deadline exceeded"}
-            with _OPENER.open(url, timeout=min(60, remaining)) as resp:
+            dl_req = urllib.request.Request(url, headers=dl_headers)
+            with _OPENER.open(dl_req, timeout=min(60, remaining)) as resp:
                 # Tighten the socket timeout as the deadline nears so
                 # a slow-drip sender cannot hold a download slot past
                 # the overall deadline one tiny chunk at a time.
@@ -6802,6 +6836,10 @@ def main():
         validate_config(CFG)  # loud exit on placeholder/malformed config
     except SystemExit as e:
         print(e, file=sys.stderr, flush=True)
+        return 78
+    if PROXY_MODE and not TOKEN:
+        print("FATAL: proxy mode requires TELEGRAM_PROXY_SECRET in the daemon environment.",
+              file=sys.stderr, flush=True)
         return 78
     try:
         if CONFIG_PATH.exists():

@@ -35,9 +35,33 @@ def prepare(source, queue_root, key, request_id, index):
     root = _private_dir(Path(queue_root) / "outbox-owned")
     item_dir = _private_dir(root / str(request_id))
     destination = item_dir / (str(int(index)) + ".enc")
-    # Atomic write + fsync inside seal_file. Re-running after a crash before
-    # descriptor persistence safely replaces the orphan sidecar.
-    storage_crypto.seal_file(source, destination, key, STORAGE_KIND)
+    # Open the exact source object without following a last-component
+    # symlink. Encrypt bytes read from that descriptor, then atomically
+    # persist ciphertext. Re-running after a crash before descriptor
+    # persistence safely replaces the orphan sidecar.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(source, flags)
+    try:
+        st = os.fstat(fd)
+        import stat
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise OutboxDescriptorError("Outbox source identity is unsafe")
+        chunks = []
+        remaining = st.st_size
+        while remaining:
+            chunk = os.read(fd, min(1024 * 1024, remaining))
+            if not chunk:
+                raise OutboxDescriptorError("Outbox source changed while reading")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if os.read(fd, 1):
+            raise OutboxDescriptorError("Outbox source grew while reading")
+        if os.fstat(fd).st_ino != st.st_ino or os.fstat(fd).st_dev != st.st_dev:
+            raise OutboxDescriptorError("Outbox source identity changed")
+    finally:
+        os.close(fd)
+    ciphertext = storage_crypto.seal(b"".join(chunks), key, STORAGE_KIND)
+    storage_crypto.atomic_replace_bytes(destination, ciphertext, mode=0o600)
     try:
         os.chmod(destination, 0o600)
     except OSError:
@@ -74,6 +98,9 @@ def validate_descriptor(descriptor, queue_root):
         raise OutboxDescriptorError("Encrypted Outbox path escaped daemon storage") from exc
     if candidate.suffix != ".enc" or not candidate.is_file():
         raise OutboxDescriptorError("Encrypted Outbox object is missing")
+    st = candidate.stat()
+    if not st.st_mode & 0o170000 == 0o100000 or st.st_nlink != 1:
+        raise OutboxDescriptorError("Encrypted Outbox object identity is unsafe")
     return candidate
 
 
